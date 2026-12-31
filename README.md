@@ -24,7 +24,7 @@ the dependency versions Cairn ships.
 | `cairn-judgment` | Automatic judgments below the engine: token forecasts at filing and check-in risk scoring, with their answerers, calibration and backfill |
 | `cairn-tenets` | Tenet proposals, verdicts, revisions, the tenet tree, and tenet evidence |
 | [`cairn-core-base`](src-tauri/os/cairn-core-base/README.md) | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
-| [`cairn-checks`](src-tauri/os/cairn-checks/README.md) | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, lane bookkeeping, and the main cadence |
+| [`cairn-checks`](src-tauri/os/cairn-checks/README.md) | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, lane bookkeeping, sealed check execution and recording, lane status and settlement, and the main cadence |
 | [`cairn-fleet`](src-tauri/os/cairn-fleet/README.md) | Executor connections and admission, executor and model placement, execution queue and journal, durable check recovery, and project service infrastructure below the engine |
 | [`cairn-resources`](src-tauri/os/cairn-resources/README.md) | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
 | [`cairn-pages`](src-tauri/os/cairn-pages/README.md) | Thread pages and the database browser above the engine: page storage, gated reads and row writes, badges, and headless rendering |

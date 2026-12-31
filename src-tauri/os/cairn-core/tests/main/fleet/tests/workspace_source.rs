@@ -565,8 +565,8 @@ fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
 
 #[tokio::test]
 async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inputs() {
+    use cairn_checks::run::verdict_request::{job_verdict_request, JobVerdictTarget};
     use cairn_core::execution::check_identity::runner_inputs_json;
-    use cairn_core::execution::checks::planning::{job_verdict_request, JobVerdictTarget};
     use cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV;
 
     let temp = tempfile::tempdir().unwrap();
@@ -595,7 +595,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
     let store = ProjectConfigStore::initialize(&home, "gate", &creator()).unwrap();
     let checkpoint = |coordinate: &str| {
         job_verdict_request(
-            &orch,
+            &*orch,
             &orch.db.local,
             JobVerdictTarget {
                 project_id: "gate".into(),
@@ -654,7 +654,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
             }],
         )
         .unwrap();
-    let wire = cairn_core::execution::wire::build_check_batch_wire(
+    let wire = cairn_checks::run::wire::build_check_batch_wire(
         &request.into_batch(MutationPolicy::PureVerdict),
         "checkpoint-request".into(),
         "attempt".into(),

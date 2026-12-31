@@ -6,7 +6,7 @@ pub(crate) async fn execute_programmatic_checkpoint(
     node_name: &str,
     command: &str,
 ) -> Result<ExecutedCheckpoint, String> {
-    crate::execution::checks::execute_job_verdict(orch, job_id, node_name, command)
+    cairn_checks::run::verdict_request::execute_job_verdict(orch, job_id, node_name, command)
         .await
         .map(|result| ExecutedCheckpoint {
             coordinate: result.coordinate,

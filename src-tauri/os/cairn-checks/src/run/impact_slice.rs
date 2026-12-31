@@ -7,18 +7,17 @@ use cairn_codec::objects::{ObjectReadLimits, ObjectStore, TreeEntryKind};
 use cairn_common::executor_protocol::{CellExecutionMeta, ExecutorSelector};
 use tokio::sync::Semaphore;
 
-use super::checks::{
-    CheckExecutionFailure, PlannedCheckBatchItem, PlannedCheckBatchRequest, SubstrateFailureShape,
-};
-use super::inputs::{impact_tree_config_error, tree_in_force, InputSelector};
-use super::selection::selected_entries;
+use super::batch::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
 use super::wire::CheckResourceIdentityInput;
-use crate::config::project_settings::CheckTree;
-use crate::runs::batches::checks::CheckExecResult;
+use crate::failure::CheckExecResult;
+use crate::failure::{CheckExecutionFailure, SubstrateFailureShape};
+use crate::inputs::{impact_tree_config_error, tree_in_force, InputSelector};
+use crate::selection::selected_entries;
+use cairn_config::project_settings::CheckTree;
 
 #[doc(hidden)]
 pub const MAX_SLICE_FILES: usize = 5_000;
-pub(crate) const MAX_SLICE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SLICE_BYTES: u64 = 64 * 1024 * 1024;
 const RUNNER_LANES: usize = 4;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const OUTPUT_TAIL_BYTES: usize = 256 * 1024;
@@ -29,7 +28,7 @@ fn lanes() -> &'static Semaphore {
     LANES.get_or_init(|| Semaphore::new(RUNNER_LANES))
 }
 
-pub(crate) fn runner_globs(item: &PlannedCheckBatchItem) -> Option<Vec<String>> {
+pub fn runner_globs(item: &PlannedCheckBatchItem) -> Option<Vec<String>> {
     let CheckResourceIdentityInput::Configured { check, .. } = &item.resource_identity else {
         return None;
     };
@@ -177,7 +176,7 @@ pub enum SliceError {
     Read(String),
 }
 
-pub(crate) fn materialize(
+pub fn materialize(
     repository: &Path,
     commit: &str,
     selector: &InputSelector,
@@ -280,7 +279,7 @@ fn lane_env(
             overlay(&mut env, file_env, path.to_string_lossy().into_owned());
         }
     }
-    overlay(&mut env, "PATH", crate::env::agent_shell_path());
+    overlay(&mut env, "PATH", cairn_platform::env::agent_shell_path());
     overlay(
         &mut env,
         "CAIRN_HOME",
@@ -482,7 +481,7 @@ fn runner_account(
         load_context: None,
         cell_origin: None,
         checkout_commit: None,
-        executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.to_string(),
+        executor_id: cairn_config::fleet::COLOCATED_EXECUTOR_ID.to_string(),
         executor_device_id: String::new(),
         executor_connection_generation: 0,
         cell_id: RUNNER_CELL_ID.to_string(),

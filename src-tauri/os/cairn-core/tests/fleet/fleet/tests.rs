@@ -1,5 +1,6 @@
 use super::serialize_process_batch;
 use super::*;
+use cairn_checks::run::batch::PureVerdictBatchItem;
 use cairn_core::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::candidate::HostedWork;
@@ -573,12 +574,8 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
             warmth: false,
         })
     );
-    let held = cairn_core::execution::checks::describe_queued_hold(
-        &declines,
-        Some(&account),
-        turn.as_ref(),
-    )
-    .unwrap();
+    let held = cairn_checks::render::describe_queued_hold(&declines, Some(&account), turn.as_ref())
+        .unwrap();
     for phrase in [
         "pinned to local, so not offered to bginf-studio, bgsrv-mac",
         "local: no announced room fits: needs ",
@@ -588,12 +585,11 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
     }
     for mac in ["bginf-studio", "bgsrv-mac"] {
         assert_eq!(
-            cairn_core::execution::checks::describe_machine_standing(&account, mac).as_deref(),
+            cairn_checks::render::describe_machine_standing(&account, mac).as_deref(),
             Some("not offered it: the request is pinned to local")
         );
     }
-    let local =
-        cairn_core::execution::checks::describe_machine_standing(&account, "local").unwrap();
+    let local = cairn_checks::render::describe_machine_standing(&account, "local").unwrap();
     assert!(local.starts_with("no announced room fits"), "{local}");
 }
 
@@ -729,12 +725,9 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             .iter()
             .map(|machine| (machine.executor_name.as_str(), status_kind(&machine.status)))
             .collect();
-        let held = cairn_core::execution::checks::describe_queued_hold(
-            &declines,
-            Some(&account),
-            turn.as_ref(),
-        )
-        .unwrap();
+        let held =
+            cairn_checks::render::describe_queued_hold(&declines, Some(&account), turn.as_ref())
+                .unwrap();
         for ((name, kind), phrase) in expected.iter().zip(phrases) {
             let named = pin.is_none_or(|pin| {
                 pin == *name || (pin == "private-away" && *name == "public-away")
@@ -792,8 +785,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                 .unwrap();
             assert_eq!(status_kind(&refuser.status), "declined");
             assert!(refuser.superseded.is_none());
-            cairn_core::execution::checks::describe_queued_hold(&declines, Some(&account), None)
-                .unwrap();
+            cairn_checks::render::describe_queued_hold(&declines, Some(&account), None).unwrap();
 
             pool.announce_room_with_memory_for_test("refuser", 1, Some((0, 256 << 30)));
             let Some(CheckDispatchPhase::Placing {
@@ -817,8 +809,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                     .map(|old| (old.decline.room_seq, old.current_seq)),
                 Some((Some(1), Some(3)))
             );
-            cairn_core::execution::checks::describe_queued_hold(&declines, Some(&account), None)
-                .unwrap();
+            cairn_checks::render::describe_queued_hold(&declines, Some(&account), None).unwrap();
         }
     }
 }
@@ -4142,7 +4133,7 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
         ),
         "the only recordable delivery is an infrastructure storage failure"
     );
-    let result = cairn_core::execution::checks::failure::check_result_from_cell_outcome(
+    let result = cairn_checks::run::delivery::check_result_from_cell_outcome(
         delivered.outcome,
         &delivered.account,
         None,

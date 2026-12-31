@@ -155,6 +155,9 @@ pub struct LintBaselineSource<'a> {
     pub base_label: Option<&'a str>,
 }
 
+pub type InTreeContract =
+    fn(&LintBaselineSource<'_>, &LocalDb, &str) -> Result<ChecksContract, String>;
+
 pub fn lint_baseline_for<'n>(
     source: &LintBaselineSource<'_>,
     db: Arc<LocalDb>,

@@ -329,7 +329,7 @@ async fn validate(
         &prospect.commit_id,
     )
     .await;
-    match cairn_core::execution::checks::verify_review_tree(
+    match cairn_checks::run::review_tree::verify_review_tree(
         orch,
         db.clone(),
         &merge_context.project_id,
@@ -345,20 +345,20 @@ async fn validate(
     )
     .await
     {
-        cairn_core::execution::checks::ReviewTreeGateResult::Green => Ok(preview_relevant),
-        cairn_core::execution::checks::ReviewTreeGateResult::CheckFailed { name, detail } => {
+        cairn_checks::run::review_tree::ReviewTreeGateResult::Green => Ok(preview_relevant),
+        cairn_checks::run::review_tree::ReviewTreeGateResult::CheckFailed { name, detail } => {
             Err(format!("Combined-tree check '{name}' failed: {detail}"))
         }
-        cairn_core::execution::checks::ReviewTreeGateResult::InfrastructureFailure(error) => Err(
+        cairn_checks::run::review_tree::ReviewTreeGateResult::InfrastructureFailure(error) => Err(
             format!("Combined-tree verification infrastructure failure: {error}. Retry the merge."),
         ),
-        cairn_core::execution::checks::ReviewTreeGateResult::ConfigurationWarning {
+        cairn_checks::run::review_tree::ReviewTreeGateResult::ConfigurationWarning {
             name,
             warning,
         } => Err(format!(
             "Combined-tree check '{name}' did not run. {warning}"
         )),
-        cairn_core::execution::checks::ReviewTreeGateResult::Cancelled(detail) => Err(format!(
+        cairn_checks::run::review_tree::ReviewTreeGateResult::Cancelled(detail) => Err(format!(
             "Combined-tree verification was cancelled ({detail}); retry the merge."
         )),
     }

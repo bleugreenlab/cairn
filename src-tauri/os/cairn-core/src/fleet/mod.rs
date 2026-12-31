@@ -83,14 +83,13 @@ pub const fn desktop_executor() -> &'static str {
 }
 
 use cairn_common::executor_protocol::executor_names_match;
-pub(crate) use cairn_common::executor_protocol::PublicationCustody;
 use cairn_common::executor_protocol::PublishIsolationEvidence;
 use cairn_common::executor_protocol::{
     ExecutorMessage, ExecutorSelector, ObjectTransferCoordinate, PlacementDecision,
-    PlacementOutcome, PlacementRejection, ProcessBatchItem, RemoteConnectionTransition,
-    RepositoryLocator, ResidencyAcquireRequest, ResidencyFailureKind, ResidencyHolder,
-    ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig, EXECUTOR_PROGRESS_FRESHNESS_MS,
-    LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
+    PlacementOutcome, PlacementRejection, RemoteConnectionTransition, RepositoryLocator,
+    ResidencyAcquireRequest, ResidencyFailureKind, ResidencyHolder, ResidencyOperation,
+    ResidencyResult, ResidencyRuntimeConfig, EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME,
+    RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use cairn_common::wire_vocabulary::CellAdmissionKind;
 #[cfg(any(test, feature = "test-utils"))]
@@ -105,8 +104,7 @@ use tokio::sync::mpsc;
 
 use cairn_common::executor_protocol::CellUnavailableReason;
 pub(crate) use cairn_common::executor_protocol::{
-    CellOutcome, CellRequest, CommandResourceIdentity, MutationDelta, MutationPolicy,
-    PlacementWorkClass,
+    CellOutcome, CellRequest, MutationDelta, MutationPolicy, PlacementWorkClass,
 };
 pub(crate) use cairn_common::wire_vocabulary::CellPriority;
 
@@ -119,7 +117,6 @@ mod requirements;
 mod residency_routes;
 mod selection;
 
-pub(crate) use cairn_fleet::candidate_survey::UnplaceableReason;
 #[doc(hidden)]
 pub use selection::PlacementStall;
 
@@ -151,14 +148,11 @@ use cairn_fleet::callback_sink::check_index_from_stream_id;
 
 use cairn_fleet::RequestIdentity;
 
-use cairn_domain::CheckResultIdentity;
-
 #[doc(hidden)]
 pub type CoalescedSubscriber = coalescing::CoalescedSubscriber<CoalescedDelivery>;
 
 #[doc(hidden)]
 pub type PublicationCoordination = coalescing::PublicationCoordination<CheckConsumerGuard>;
-pub(crate) type PublicationRole = coalescing::PublicationRole<CheckConsumerGuard>;
 
 #[doc(hidden)]
 pub type CoalescedDelivery = coalescing::CoalescedDelivery<()>;
@@ -176,13 +170,6 @@ pub struct KnownMachinePlatform {
     pub publish_isolation: Option<PublishIsolationEvidence>,
     pub effective_isolation: Option<cairn_fleet::publishers::EffectivePublishIsolation>,
     pub publish_kinds: Vec<cairn_common::executor_protocol::PublicationKind>,
-}
-
-#[doc(hidden)]
-pub struct PureVerdictBatchItem {
-    pub manual_request_id: Option<String>,
-    pub result_identity: CheckResultIdentity,
-    pub process: ProcessBatchItem,
 }
 
 #[cfg(any(test, feature = "test-utils"))]

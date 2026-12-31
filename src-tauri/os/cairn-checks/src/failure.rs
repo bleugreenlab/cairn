@@ -10,6 +10,9 @@ pub struct CheckExecResult {
     pub provenance: Option<CellExecutionMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unapplied_changes: Vec<String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub publication: Option<crate::run::batch::PublicationCoordination>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Copy)]
@@ -1942,6 +1945,7 @@ fn outcome_result(
                 timed_out,
                 duration_ms,
                 provenance: Some(metadata),
+                publication: None,
             })
         }
         CellOutcome::FailedAfterExecution { diagnostic, .. } => {
@@ -2614,8 +2618,9 @@ pub fn infrastructure_failure_log_line(
 
 #[cfg(test)]
 pub(crate) mod git_credential_fetch_specimens;
-#[cfg(test)]
-mod host_ended_compile_specimens;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod host_ended_compile_specimens;
 
 pub fn tail(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();

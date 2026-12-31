@@ -2087,6 +2087,15 @@ pub struct BuildServiceDiagnosticSnapshot {
 
 impl BuildServiceDiagnosticSnapshot {
     #[doc(hidden)]
+    pub fn report(&self) -> cairn_checks::host::BuildServiceReport {
+        cairn_checks::host::BuildServiceReport {
+            failure: self.current_failure().map(str::to_string),
+            advisory: self.agent_advisory(),
+            diagnostic: serde_json::json!(self),
+        }
+    }
+
+    #[doc(hidden)]
     pub fn current_failure(&self) -> Option<&str> {
         (self.enabled && self.runtime.failure_config == self.config_fingerprint)
             .then_some(self.runtime.current_failure.as_deref())

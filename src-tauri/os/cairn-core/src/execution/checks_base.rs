@@ -17,8 +17,9 @@ use cairn_core_base::storage::LocalDb;
 
 use crate::config::project_settings::CheckCommand;
 use crate::execution::cache::CheckResultCacheEntry;
-use crate::execution::checks::{load_checks_contract_at_commit_detailed, CheckOutcome};
+use crate::execution::checks::load_checks_contract_at_commit_detailed;
 use crate::orchestrator::Orchestrator;
+use cairn_checks::outcome::CheckOutcome;
 
 fn attribution_host<'a>(orch: &'a Orchestrator, names: ExecutorNames<'a>) -> AttributionHost<'a> {
     AttributionHost {

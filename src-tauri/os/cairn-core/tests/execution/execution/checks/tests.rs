@@ -13,15 +13,69 @@ use cairn_checks::check_identity::{
 use cairn_checks::check_placement::unknown_executor_name_warning;
 use cairn_checks::check_placement::ObservedOn;
 use cairn_checks::contract::{CommitChecksContract, CommitChecksContractError};
+use cairn_checks::failure::CheckExecResult;
+use cairn_checks::failure::CheckFailureKind;
 use cairn_checks::failure::{
     attach_executor_provenance, classified_output_excerpt, classify_check_failure,
     failure_cause_and_evidence, stopped_command_failure, CheckExecutionFailure, ImpliedRequirement,
     SubstrateFailure, SubstrateFailureShape, OUTPUT_TAIL_CHARS,
 };
+use cairn_checks::outcome::holds_no_verdict;
+use cairn_checks::outcome::CheckOutcome;
+use cairn_checks::render::unix_time_ms_for_checks;
+use cairn_checks::render::GroupWait;
+use cairn_checks::render::{format_check_summary, narrate_dispatch};
+use cairn_checks::run::batch::{
+    CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckGroupCompletion,
+    CheckGroupResults, CheckGroupUnrecorded, CheckProducer, PlannedCheckBatchItem,
+    PlannedCheckBatchOutcome, PlannedCheckBatchRequest, PlannedCheckRequest,
+};
+use cairn_checks::run::delivery::{
+    active_build_service_failure, check_result_from_cell_outcome, check_result_from_delivery,
+    StopEnding,
+};
+use cairn_checks::run::delivery::{split_write_check_batch_outcome, stamp_substrate_elapsed};
+use cairn_checks::run::execute::{require_snapshot_command, UNCACHED_RETRY_PREFIX};
+use cairn_checks::run::lane_claims::{ClaimedElsewhere, LaneKey};
+use cairn_checks::run::merge::merge_batch_executor;
+use cairn_checks::run::observation::needs_execution;
+use cairn_checks::run::observation::{
+    check_environment_fingerprint, fresh_observation_write, plan_environment_fingerprint,
+};
+use cairn_checks::run::placement::{
+    head_infra_scopes, refuse_unplaceable_items, reserve_batch_items,
+};
+use cairn_checks::run::refs::{
+    check_ref_is_held, delete_check_refs, hold_check_ref, publish_check_commit_ref,
+    publish_check_commit_ref_with_verifier, queue_check_ref_retirement, retire_check_ref,
+    retiring_check_refs, CheckRefRetirement, TemporaryCheckRef, CHECK_REF_RETIRE_DEBOUNCE,
+    CHECK_REF_RETIRE_TRANSACTIONS,
+};
+use cairn_checks::run::result::{
+    manual_check_no_verdict, manual_configured_check_result, manual_progress_update,
+    ManualCheckProgressUpdate, NO_VERDICT_LEFT_RUNNING,
+};
+use cairn_checks::run::review_tree::{review_tree_gate_result, ReviewTreeGateResult};
+use cairn_checks::run::runner::{
+    run_planned_checks_at_commit_with_env_and_coordinates, run_planned_checks_with_board,
+    sealed_coordinates, CheckRunCommit,
+};
+use cairn_checks::run::submit::{attribute_capacity_wait, complete_each_member_once};
+use cairn_checks::run::unrun::record_cancelled_check;
+use cairn_checks::run::wire::{batch_command_class, resource_identity, CheckResourceIdentityInput};
 use cairn_checks::selection::{
     applicable_write_checks, effective_verdict_environment_hash, key_review_tree_plans,
     manual_check_plan, not_applicable_to_change, observed_verdict_environment_hash,
 };
+use cairn_checks::write_wave::lanes::{
+    lane_key, lanes_left_to_run, split_write_wave, LaneAt, WriteWaveSplit,
+};
+use cairn_checks::write_wave::plan::{fix_is_attributed_to_declared_fixers, verdict_survives_fix};
+use cairn_checks::write_wave::waiting::{
+    await_write_check_wave, hand_off_wave_outcome, InlineWaitBounds, OfferedOutcome,
+    WRITE_CHECK_INLINE_WAIT,
+};
+use cairn_checks::write_wave::wording::{late_write_check_message, LateWave};
 use cairn_common::executor_protocol::CommandResourceIdentity;
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, ExecutorSelector, MutationPolicy, ProjectCapability,
@@ -36,49 +90,16 @@ use cairn_core::execution::cache::{
     CheckResultCacheWrite, FreshCheckObservationWrite, InfraScopes,
 };
 use cairn_core::execution::check_parsers::ParsedCheckResult;
-use cairn_core::execution::checks::failure::{
-    active_build_service_failure, check_result_from_cell_outcome, check_result_from_delivery,
-    CheckFailureKind, StopEnding,
-};
-use cairn_core::execution::checks::manual::{
-    manual_check_no_verdict, manual_configured_check_result, manual_progress_update,
-    require_snapshot_command, ManualCheckProgressUpdate, NO_VERDICT_LEFT_RUNNING,
-    UNCACHED_RETRY_PREFIX,
-};
-use cairn_core::execution::checks::planning::{
-    attribute_capacity_wait, complete_each_member_once, head_infra_scopes, holds_no_verdict,
-    merge_batch_executor, needs_execution, record_cancelled_check, refuse_unplaceable_items,
-    reserve_batch_items, review_tree_gate_result,
-    run_planned_checks_at_commit_with_env_and_coordinates, run_planned_checks_with_board,
-    sealed_coordinates, CheckRunCommit, GroupWait, ReviewTreeGateResult,
-};
-use cairn_core::execution::checks::render::{format_check_summary, narrate_dispatch};
 use cairn_core::execution::checks::write_wave::{
-    await_write_check_wave, fix_is_attributed_to_declared_fixers, hand_off_wave_outcome, lane_key,
-    lanes_left_to_run, late_write_check_message, split_write_check_batch_outcome, split_write_wave,
-    stamp_substrate_elapsed, verdict_survives_fix, write_check_wait_bounds, InlineWaitBounds,
-    LaneAt, LateWave, OfferedOutcome, WriteChecksInFlightGuard, WriteWaveRequests, WriteWaveSplit,
-    WRITE_CHECK_INLINE_WAIT,
+    write_check_wait_bounds, WriteChecksInFlightGuard, WriteWaveRequests,
 };
 use cairn_core::execution::checks::{
-    check_environment_fingerprint, check_ref_is_held, checks_contract_at_commit,
-    checks_contract_at_commit_detailed, delete_check_refs, fresh_observation_write, hold_check_ref,
+    checks_contract_at_commit, checks_contract_at_commit_detailed,
     load_checks_contract_at_commit_detailed, load_checks_contract_at_revision,
-    plan_environment_fingerprint, publish_check_commit_ref, publish_check_commit_ref_with_verifier,
-    queue_check_ref_retirement, retire_check_ref, retiring_check_refs, unix_time_ms_for_checks,
-    CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckGroupCompletion,
-    CheckGroupResults, CheckGroupUnrecorded, CheckOutcome, CheckProducer, CheckRefRetirement,
-    PlannedCheckBatchItem, PlannedCheckBatchOutcome, PlannedCheckBatchRequest, PlannedCheckRequest,
-    TemporaryCheckRef, CHECK_REF_RETIRE_DEBOUNCE, CHECK_REF_RETIRE_TRANSACTIONS,
 };
 use cairn_core::execution::inputs::{InputSelector, ResolvedInputs, TreeBlobs, TreeSnapshot};
-use cairn_core::execution::lane_claims::{ClaimedElsewhere, LaneKey};
 use cairn_core::execution::selection::{plan_checks, CheckPlan};
-use cairn_core::execution::wire::{
-    batch_command_class, resource_identity, CheckResourceIdentityInput,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::runs::batches::checks::CheckExecResult;
 use cairn_core::runs::batches::types::CheckStatusEntry;
 use cairn_core_base::jj::{GraphFileChange, JjEnv};
 use cairn_core_base::run_context::RunContext;
@@ -840,8 +861,8 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
     let temp = TempDir::new().unwrap();
     let request = PlannedCheckBatchRequest {
         project_caches: None,
-        producer: cairn_core::execution::checks::CheckProducer::new(
-            cairn_core::execution::checks::CheckConsumer::Write,
+        producer: cairn_checks::run::batch::CheckProducer::new(
+            cairn_checks::run::batch::CheckConsumer::Write,
             "job",
         ),
         project_id: "project".into(),
@@ -869,7 +890,7 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
         publication: None,
     };
 
-    let results = cairn_core::execution::impact_slice::run_lanes(
+    let results = cairn_checks::run::impact_slice::run_lanes(
         &request,
         vec![(
             batch_item("true", CheckResourceClass::Shared),
@@ -1536,7 +1557,7 @@ async fn only_a_complete_full_selection_green_answers_a_scoped_lane() {
 
 #[test]
 fn related_selection_label_never_reads_as_the_whole_suite() {
-    let related = cairn_core::execution::checks::manual::RelatedSelection {
+    let related = cairn_checks::run::snapshot::RelatedSelection {
         files: 2,
         base: "0123456789abcdef0123".into(),
     };
@@ -1846,7 +1867,7 @@ async fn a_check_ref_whose_cleanup_gives_up_is_left_for_the_sweep() {
     assert!(check_ref_is_held(&reference));
 
     drop(TemporaryCheckRef {
-        orch: orch.clone(),
+        host: orch.checks_host(),
         repository: temp.path().join("not-a-repository"),
         store_dir: temp.path().join("store"),
         reference: reference.clone(),
@@ -1876,7 +1897,7 @@ async fn dropped_temporary_check_ref_retries_cleanup_under_store_lock() {
         .await;
 
     drop(TemporaryCheckRef {
-        orch: orch.clone(),
+        host: orch.checks_host(),
         repository: repo.clone(),
         store_dir: store,
         reference: reference.clone(),
@@ -2761,7 +2782,7 @@ fn a_wave_sends_each_suite_only_its_transports_and_shares_one_payload() {
             }
         }
 
-        let wire = cairn_core::execution::wire::build_check_batch_wire(
+        let wire = cairn_checks::run::wire::build_check_batch_wire(
             &batch,
             "request".into(),
             "attempt".into(),
@@ -2966,7 +2987,7 @@ fn an_earlier_fixer_never_carries_a_later_fixers_rewrite() {
 
 #[test]
 fn a_compiler_output_write_the_os_refused_outside_a_build_slot_is_not_a_verdict() {
-    use cairn_core::execution::checks::host_ended_compile_specimens::*;
+    use cairn_checks::failure::host_ended_compile_specimens::*;
     let command = "bun run check:external-host";
     let classify =
         |output: &str| classify_check_failure(command, Some(101), false, false, None, output);
@@ -3596,8 +3617,8 @@ fn a_check_held_behind_a_cancelled_run_says_so_and_where() {
         joined: None,
     };
     let wait = GroupWait::from_occupancy(predicted(292_000, 1));
-    let status = cairn_core::execution::checks::render::DispatchNarrator::new(wait, PARKED_AT)
-        .render(&dispatch, PARKED_AT);
+    let status =
+        cairn_checks::render::DispatchNarrator::new(wait, PARKED_AT).render(&dispatch, PARKED_AT);
     assert_eq!(status.phase.as_deref(), Some("queued"));
     let line = status.diagnostic.unwrap();
     assert!(
@@ -7254,7 +7275,7 @@ async fn cache_miss_persists_structured_results() {
 async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_running_it() {
     for (fix_commit, fix_tree) in [("commit-h2", "tree-h2"), ("commit-fix", "tree-fix")] {
         let db = cache_db().await;
-        let registry = Arc::new(cairn_core::execution::lane_claims::LaneClaims::default());
+        let registry = Arc::new(cairn_checks::run::lane_claims::LaneClaims::default());
         let keyed = vec![(
             plan("migrations", "bun run check:migrations"),
             "IH2".to_string(),
@@ -7376,7 +7397,7 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
 #[serial_test::serial]
 async fn a_fold_runs_the_lane_another_wave_left_without_a_verdict() {
     let db = cache_db().await;
-    let registry = Arc::new(cairn_core::execution::lane_claims::LaneClaims::default());
+    let registry = Arc::new(cairn_checks::run::lane_claims::LaneClaims::default());
     let keyed = vec![(
         plan("migrations", "bun run check:migrations"),
         "IH2".to_string(),
@@ -7862,17 +7883,17 @@ fn active_build_service_failure_preflights_without_relabeling_spawn_outcomes() {
                 },
         };
     assert_eq!(
-        active_build_service_failure(&snapshot).as_deref(),
+        active_build_service_failure(&snapshot.report()).as_deref(),
         Some("sccache port conflict: sccache: error: Address already in use (os error 48)")
     );
 
     let mut disabled = snapshot.clone();
     disabled.enabled = false;
-    assert_eq!(active_build_service_failure(&disabled), None);
+    assert_eq!(active_build_service_failure(&disabled.report()), None);
 
     let mut replaced = snapshot.clone();
     replaced.config_fingerprint = Some("replacement-config".to_string());
-    assert_eq!(active_build_service_failure(&replaced), None);
+    assert_eq!(active_build_service_failure(&replaced.report()), None);
 
     let outcome = CellOutcome::Unavailable {
         reason: cairn_common::executor_protocol::CellUnavailableReason::Spawn,
@@ -8033,14 +8054,14 @@ fn retained_recording_requires_known_immutable_governing_revision() {
 #[test]
 fn a_cancelled_run_carries_its_cause_to_the_reply() {
     use cairn_fleet::execution_lifetime::CancelCause;
-    let reply = cairn_core::execution::checks::manual::manual_configured_check_result(
+    let reply = cairn_checks::run::result::manual_configured_check_result(
         "rust-tests",
         "cairn",
         "commit".into(),
         "tree".into(),
         "inputs".into(),
         Some("bun run test:rust"),
-        cairn_core::execution::checks::planning::record_cancelled_check(
+        cairn_checks::run::unrun::record_cancelled_check(
             "job",
             "rust-tests",
             CancelCause::OperatorRetracted,
@@ -8308,13 +8329,13 @@ pub(super) async fn run_planned_checks_at_commit<F, Fut, N, E>(
     plans: &[(CheckPlan, String)],
     tool_use_id: &str,
     mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
+    diagnostic_orch: Option<&dyn cairn_checks::host::ChecksHost>,
     execute: F,
     notify: N,
 ) -> Vec<CheckOutcome>
 where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    F: Fn(usize, String, String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>> + Send,
     E: Into<CheckExecutionFailure>,
     N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
 {
@@ -8348,14 +8369,14 @@ pub(super) async fn run_planned_checks_at_commit_with_env<F, Fut, N, E>(
     plans: &[(CheckPlan, String)],
     tool_use_id: &str,
     mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
+    diagnostic_orch: Option<&dyn cairn_checks::host::ChecksHost>,
     effective_env: &[(String, String)],
     execute: F,
     notify: N,
 ) -> Vec<CheckOutcome>
 where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    F: Fn(usize, String, String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>> + Send,
     E: Into<CheckExecutionFailure>,
     N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
 {
@@ -8390,13 +8411,13 @@ pub(super) async fn run_planned_checks<F, Fut, N, E>(
     plans: &[(CheckPlan, String)],
     tool_use_id: &str,
     mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
+    diagnostic_orch: Option<&dyn cairn_checks::host::ChecksHost>,
     execute: F,
     notify: N,
 ) -> Vec<CheckOutcome>
 where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    F: Fn(usize, String, String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>> + Send,
     E: Into<CheckExecutionFailure>,
     N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
 {
@@ -8436,13 +8457,13 @@ pub(super) async fn run_planned_checks_at_commit_with_coordinates<F, Fut, N, E>(
     infra_scopes: &[InfraScopes],
     tool_use_id: &str,
     mode: CheckExecMode,
-    diagnostic_orch: Option<&Orchestrator>,
+    diagnostic_orch: Option<&dyn cairn_checks::host::ChecksHost>,
     execute: F,
     notify: N,
 ) -> Vec<CheckOutcome>
 where
-    F: Fn(usize, String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<CheckExecResult, E>>,
+    F: Fn(usize, String, String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<CheckExecResult, E>> + Send,
     E: Into<CheckExecutionFailure>,
     N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
 {

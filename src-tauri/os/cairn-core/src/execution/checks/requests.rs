@@ -44,7 +44,7 @@ pub enum CheckRequestInput {
     Requested(Box<CheckRequestSpec>),
     Planned {
         key: String,
-        request: Box<super::PlannedCheckRequest>,
+        request: Box<cairn_checks::run::batch::PlannedCheckRequest>,
         phase: WriteLanePhase,
     },
 }
@@ -248,7 +248,7 @@ pub enum CheckRequestAnswer {
         refusals: Option<u64>,
     },
     Complete {
-        result: Box<crate::execution::checks::ManualConfiguredCheckResult>,
+        result: Box<cairn_checks::run::result::ManualConfiguredCheckResult>,
     },
     ConflictsWithBase {
         branch: String,
@@ -340,7 +340,7 @@ fn answer_from_error(error: ManualCheckError) -> CheckRequestAnswer {
 
 #[derive(Debug, Clone)]
 pub struct CheckRequestSpec {
-    pub consumer: super::CheckConsumer,
+    pub consumer: cairn_checks::run::batch::CheckConsumer,
     pub priority: cairn_common::wire_vocabulary::CellPriority,
     pub project_id: String,
     pub project_key: String,
@@ -1627,7 +1627,7 @@ pub fn driving_for_test(id: &str) -> bool {
 }
 
 enum Drive {
-    Planned(Option<Box<super::PlannedCheckRequest>>),
+    Planned(Option<Box<cairn_checks::run::batch::PlannedCheckRequest>>),
     Fresh(Option<ManualCheckRevision>),
     Adopt(
         Box<cairn_core_base::storage::check_lane_adoptions::Claim>,
@@ -1998,7 +1998,9 @@ async fn drive_adopted(
     let lane_db = request_db(orch, &claim.project_id)
         .await
         .unwrap_or_else(|_| db.clone());
-    let result = super::execute_adopted_check_item(orch, lane_db, &claim, item_index).await;
+    let result =
+        cairn_checks::run::execute::execute_adopted_check_item(orch, lane_db, &claim, item_index)
+            .await;
     let mut delivered = false;
     let answer = match result {
         Ok(result) => {
@@ -2165,7 +2167,7 @@ pub fn progress_writer(
     id: String,
     pin_bump_job: Option<String>,
 ) -> (
-    super::manual::ManualCheckProgress,
+    cairn_checks::run::result::ManualCheckProgress,
     tokio::task::JoinHandle<()>,
 ) {
     let orch = orch.clone();
@@ -2191,7 +2193,7 @@ fn coalescing_progress_writer<W, F>(
     interval: std::time::Duration,
     write: W,
 ) -> (
-    super::manual::ManualCheckProgress,
+    cairn_checks::run::result::ManualCheckProgress,
     tokio::task::JoinHandle<()>,
 )
 where
@@ -2477,7 +2479,7 @@ fn fleet_cancelled(answer: &CheckRequestAnswer) -> Option<String> {
     };
     let no_verdict = result.no_verdict.as_ref()?;
     if result.observation_id.is_some()
-        || no_verdict.kind != super::CheckFailureKind::Cancelled.as_str()
+        || no_verdict.kind != cairn_checks::failure::CheckFailureKind::Cancelled.as_str()
     {
         return None;
     }
@@ -3162,7 +3164,7 @@ pub async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow)
         return;
     }
     if row.observation_id.is_some() {
-        match crate::execution::checks::recover_manual_check_result(
+        match cairn_checks::run::result::recover_manual_check_result(
             orch,
             db.clone(),
             &row.project_id,
@@ -3335,10 +3337,10 @@ pub async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow)
             settle(orch, db, &row, CheckRequestAnswer::Cancelled { reason }).await;
         }
         _ if ![
-            super::CheckConsumer::Requested,
-            super::CheckConsumer::Write,
-            super::CheckConsumer::TurnEnd,
-            super::CheckConsumer::MainCadence,
+            cairn_checks::run::batch::CheckConsumer::Requested,
+            cairn_checks::run::batch::CheckConsumer::Write,
+            cairn_checks::run::batch::CheckConsumer::TurnEnd,
+            cairn_checks::run::batch::CheckConsumer::MainCadence,
         ]
         .iter()
         .any(|consumer| consumer.as_str() == row.consumer) =>
@@ -3373,7 +3375,7 @@ pub(crate) async fn judged_answer(
     project_id: &str,
     answer: CheckRequestAnswer,
 ) -> CheckRequestAnswer {
-    use crate::execution::checks_status::VerdictState;
+    use cairn_checks::verdict::VerdictState;
     let CheckRequestAnswer::Complete { mut result } = answer else {
         return answer;
     };
@@ -3383,7 +3385,7 @@ pub(crate) async fn judged_answer(
                 && result.placement_unmet.is_none()
                 && crate::execution::lint_baseline::subtracts_base_findings(&result.check_name) =>
         {
-            crate::execution::checks_status::observation_verdict_by_id(db, project_id, id)
+            cairn_checks::verdict::observation_verdict_by_id(db, project_id, id)
                 .await
                 .inspect_err(|error| {
                     log::debug!("check request answer judged as recorded: {error}")
@@ -3421,7 +3423,7 @@ async fn request_answer_as_recorded(
         });
     }
     if row.observation_id.is_some() || row.publication_id.is_some() {
-        if let Ok(result) = crate::execution::checks::recover_manual_check_result(
+        if let Ok(result) = cairn_checks::run::result::recover_manual_check_result(
             orch,
             db,
             &row.project_id,
@@ -3514,7 +3516,9 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
             if let Some(unmet) = &result.placement_unmet {
                 format!("no verdict for the requested placement: {unmet}")
             } else if let Some(no_verdict) = &result.no_verdict {
-                if no_verdict.kind == super::CheckFailureKind::UnknownExecutorName.as_str() {
+                if no_verdict.kind
+                    == cairn_checks::failure::CheckFailureKind::UnknownExecutorName.as_str()
+                {
                     no_verdict.cause.clone()
                 } else {
                     format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
@@ -3657,7 +3661,7 @@ pub async fn request_value(
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn projected_seat_reason_for_test(
-    lane: crate::execution::checks_status::NodeCheckStatus,
+    lane: cairn_checks::status::lane::NodeCheckStatus,
 ) -> &'static str {
     seat::lane_reason(lane, None).code()
 }
@@ -3672,7 +3676,7 @@ pub mod testing {
 
     pub fn spec(suite: &str, revision: Option<&str>) -> CheckRequestSpec {
         CheckRequestSpec {
-            consumer: super::super::CheckConsumer::Requested,
+            consumer: cairn_checks::run::batch::CheckConsumer::Requested,
             cadence: Some("requested"),
             priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
             project_id: "p".into(),

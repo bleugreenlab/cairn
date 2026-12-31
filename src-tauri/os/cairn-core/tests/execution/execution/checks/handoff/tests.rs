@@ -125,7 +125,7 @@ fn a_lane_owed_at_the_head_refiles_over_a_recorded_lane_but_not_an_open_one() {
 
 #[test]
 fn a_handoff_owes_only_the_write_lanes_its_head_reads_as_absent() {
-    use cairn_core::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
+    use cairn_checks::status::lane::{test_status, NodeCheckState, WaveCadence};
     let statuses = [
         test_status("w-absent", "advisory", "write", NodeCheckState::Pending),
         test_status("w-passed", "advisory", "write", NodeCheckState::Passed),

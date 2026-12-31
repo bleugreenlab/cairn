@@ -236,12 +236,12 @@ pub async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
                     .fleet
                     .check_claim(&(request_id.clone(), attempt_id.clone()))
                     .is_some()
-                && crate::execution::checks::recordable_without_adopter(&claim)
+                && cairn_checks::run::execute::recordable_without_adopter(&claim)
             {
                 orch.fleet.hold_check_adoption(result);
                 let recorder = orch.clone();
                 cairn_common::task::spawn(async move {
-                    crate::execution::checks::record_unowned_adoption(&recorder, claim).await;
+                    cairn_checks::run::execute::record_unowned_adoption(&recorder, claim).await;
                 });
                 return Adoption::HeldForCheckLane;
             }

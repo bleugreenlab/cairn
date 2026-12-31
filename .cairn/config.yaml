@@ -2187,8 +2187,7 @@ extraInputs:
   - src-tauri/os/cairn-core/tests/main/watch_attention_fixtures.rs
   rust:cairn-core:
   - src-tauri/os/cairn-checks/src/fixtures/rust_lint_result.json
-  - src-tauri/os/cairn-checks/src/failure/git_credential_fetch_specimens.rs
-  - src-tauri/os/cairn-checks/src/failure/host_ended_compile_specimens.rs
+  - src-tauri/os/cairn-checks/src/run/execute.rs
   # Handoff audits compare the stored projections with the engine's transition sites.
   - src-tauri/os/cairn-core-base/src/jobs/queries.rs
   - src-tauri/os/cairn-fleet/src/project_services/rows.rs

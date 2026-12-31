@@ -1,3 +1,8 @@
+use cairn_checks::status::lane::test_status;
+use cairn_checks::status::lane::NodeCheckState;
+use cairn_checks::status::lane::NodeCheckStatus;
+use cairn_checks::status::range::current_verdict_rows;
+use cairn_checks::status::wording::format_status_annotation;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core::execution::cache::OwnedHeadVerdictKeys;
 use cairn_core::execution::checks_status::projection_testing::{
@@ -162,7 +167,8 @@ async fn exact_base_conflict_hides_a_cached_green_but_coordinate_mismatches_do_n
 
 #[tokio::test]
 async fn an_own_checks_wait_follows_its_wave_through_its_own_open_turn() {
-    use cairn_core::execution::checks_settlement::{ChecksTarget, Settlement};
+    use cairn_checks::status::settlement::Settlement;
+    use cairn_core::execution::checks_settlement::ChecksTarget;
     use cairn_core::internal::runs::durable_suspend::{Condition, Record};
     use cairn_core::internal::runs::owned_wait::{own_checks_condition, trigger};
     let Some(bin) = jj_bin() else { return };

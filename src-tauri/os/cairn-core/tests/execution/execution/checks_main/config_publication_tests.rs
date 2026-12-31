@@ -1082,7 +1082,7 @@ async fn published_head_and_pending_intent_survive_lost_notification() {
                 Ok(seal_lane(
                     orch,
                     db.clone(),
-                    cairn_core::execution::checks::CheckContractSnapshot::for_cadence_test(
+                    cairn_checks::run::snapshot::CheckContractSnapshot::for_cadence_test(
                         orch, "linux",
                     ),
                 )),
@@ -1227,7 +1227,7 @@ async fn published_head_and_pending_intent_survive_lost_notification() {
         .await
         .unwrap();
     let mut later_contract =
-        cairn_core::execution::checks::CheckContractSnapshot::for_cadence_test(orch, "linux");
+        cairn_checks::run::snapshot::CheckContractSnapshot::for_cadence_test(orch, "linux");
     later_contract.context.input_hash = "later-baseline-findings".into();
     assert!(cairn_checks::main_cadence::workspace_complete_row(
         &orch.checks_host(),

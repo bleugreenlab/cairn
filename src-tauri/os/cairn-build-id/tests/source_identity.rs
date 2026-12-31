@@ -207,7 +207,7 @@ fn edits_to_check_semantics_move_both_identities() {
         "os/cairn-checks/src/check_parsers.rs",
         "os/cairn-checks/src/lint_baseline.rs",
         "os/cairn-core/src/execution/checks_turn_end.rs",
-        "os/cairn-core/src/execution/checks/planning.rs",
+        "os/cairn-checks/src/run/submit.rs",
         "os/cairn-checkenv/src/lib.rs",
         "os/cairn-db/src/storage/check_transports.rs",
         "os/cairn-core/src/execution/checks/new_runtime_module.rs",

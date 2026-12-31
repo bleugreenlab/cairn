@@ -1,3 +1,6 @@
+use cairn_checks::verdict::{
+    declared_observation_verdict, observation_verdict, ObservationVerdict,
+};
 use cairn_common::query::{encode_query_params, QueryParam};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::cache::{
@@ -5,9 +8,6 @@ use cairn_core::internal::execution::cache::{
     get_check_result_observation_by_id, CheckResultObservationProjection,
 };
 use cairn_core::internal::execution::checks::requests;
-use cairn_core::internal::execution::checks_status::{
-    declared_observation_verdict, observation_verdict, ObservationVerdict,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::branch::resolve_for_read;
 use cairn_core_base::run_context::project_id_by_key;
@@ -555,9 +555,7 @@ pub(super) async fn read_project_check_results_page(
         };
         query.environment_fingerprint =
             cairn_core::internal::execution::check_identity::local_environment_identity(
-                vec![
-                    cairn_core::internal::execution::checks::check_toolchain_identity().to_string(),
-                ],
+                vec![cairn_checks::check_identity::check_toolchain_identity().to_string()],
                 cairn_core::internal::execution::check_identity::verdict_environment_names(check),
             )
             .fingerprint;

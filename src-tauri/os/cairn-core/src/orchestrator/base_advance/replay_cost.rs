@@ -338,7 +338,7 @@ pub(crate) fn host_context() -> (Option<String>, Option<f64>) {
     let host = hostname::get()
         .ok()
         .and_then(|name| name.into_string().ok());
-    let load = crate::pressure::platform::host_load_average().map(|load| load[0]);
+    let load = cairn_procmem::resources::host_load_average().map(|load| load[0]);
     (host, load)
 }
 

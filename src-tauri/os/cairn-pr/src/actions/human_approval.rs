@@ -11,13 +11,14 @@ use cairn_common::approvals::{
 };
 use cairn_db::models::HumanBaseMergePolicy;
 
+use cairn_checks::status::lane::{
+    is_gate_policy, lane_existence, NodeCheckState, NodeCheckStatus, WaveCadence,
+};
+use cairn_checks::verdict::LaneExistence;
 use cairn_core::approvals_client::{
     digest_hex, ApprovalAdvisory, ApprovalCheckCounts, ApprovalsClient, ApprovalsError,
     AssertionExpectation, ClaimOutcome, CompletionOutcome, EnrollmentState, InvalidationOutcome,
     ReportOutcome,
-};
-use cairn_core::execution::checks_status::{
-    is_gate_policy, lane_existence, LaneExistence, NodeCheckState, NodeCheckStatus, WaveCadence,
 };
 use cairn_core_base::storage::LocalDb;
 

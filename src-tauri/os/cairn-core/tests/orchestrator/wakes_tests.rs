@@ -1307,9 +1307,9 @@ fn terminal_exit_message_carries_slug_code_runtime_uri_and_tail() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed() {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use cairn_core::messages::delivery::HeadTurn;
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1418,10 +1418,10 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
 
 fn handoff_lane(
     name: &str,
-    state: cairn_core::execution::checks_status::NodeCheckState,
+    state: cairn_checks::status::lane::NodeCheckState,
     observation: Option<&str>,
-) -> cairn_core::execution::checks_status::NodeCheckStatus {
-    cairn_core::execution::checks_status::NodeCheckStatus {
+) -> cairn_checks::status::lane::NodeCheckStatus {
+    cairn_checks::status::lane::NodeCheckStatus {
         observation_id: observation.map(str::to_string),
         citation: None,
         job_id: "b".to_string(),
@@ -1460,14 +1460,14 @@ fn handoff_lane(
 }
 
 fn handoff_snapshot(
-    statuses: Vec<cairn_core::execution::checks_status::NodeCheckStatus>,
+    statuses: Vec<cairn_checks::status::lane::NodeCheckStatus>,
     wave_in_flight: bool,
-) -> cairn_core::execution::checks_settlement::ChecksSnapshot {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+) -> cairn_checks::status::settlement::ChecksSnapshot {
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
     ChecksSnapshot {
         settlement: classify(
             &statuses,
-            cairn_core::messages::delivery::HeadTurn::Idle,
+            cairn_checks::status::settlement::HeadTurn::Idle,
             wave_in_flight,
         ),
         statuses,
@@ -1494,15 +1494,14 @@ fn handoff_wave(head: &str) -> HandoffWave {
 async fn route_handoff_snapshot(
     orch: &Orchestrator,
     wave: &HandoffWave,
-    snapshot: &cairn_core::execution::checks_settlement::ChecksSnapshot,
+    snapshot: &cairn_checks::status::settlement::ChecksSnapshot,
 ) -> Result<WakeRouteAction, String> {
     route_handoff_checks(orch, wave, &HandoffSettlement::of(snapshot)).await
 }
 
 fn reading(
-    snapshot: cairn_core::execution::checks_settlement::ChecksSnapshot,
-) -> impl FnOnce() -> std::future::Ready<Option<cairn_core::execution::checks_settlement::ChecksSnapshot>>
-{
+    snapshot: cairn_checks::status::settlement::ChecksSnapshot,
+) -> impl FnOnce() -> std::future::Ready<Option<cairn_checks::status::settlement::ChecksSnapshot>> {
     move || std::future::ready(Some(snapshot))
 }
 
@@ -1536,7 +1535,7 @@ async fn handoff_messages(db: &LocalDb) -> Vec<String> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
-    use cairn_core::execution::checks_status::NodeCheckState::{NotApplicable, Passed, Pending};
+    use cairn_checks::status::lane::NodeCheckState::{NotApplicable, Passed, Pending};
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1579,9 +1578,7 @@ async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_wave_is_told_from_its_kept_settlement_whatever_its_lanes_later_read() {
-    use cairn_core::execution::checks_status::NodeCheckState::{
-        Failed, NotApplicable, Passed, Pending,
-    };
+    use cairn_checks::status::lane::NodeCheckState::{Failed, NotApplicable, Passed, Pending};
     use std::sync::atomic::{AtomicBool, Ordering};
     const HEAD: &str = "67dc390a1894a5e1c0de";
 
@@ -1659,7 +1656,7 @@ async fn a_handoff_wave_is_told_from_its_kept_settlement_whatever_its_lanes_late
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_wave_announced_before_its_settlement_was_kept_reaches_only_reviewers_it_missed() {
-    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Pending};
+    use cairn_checks::status::lane::NodeCheckState::{Failed, Pending};
     const HEAD: &str = "41120e742198a5e1c0de";
 
     let db = migrated_db().await;
@@ -1725,7 +1722,7 @@ async fn a_wave_announced_before_its_settlement_was_kept_reaches_only_reviewers_
 
 #[test]
 fn a_handoff_notice_leaves_the_earlier_build_sentence_to_the_checks_page() {
-    use cairn_core::execution::checks_status::NodeCheckState::Passed;
+    use cairn_checks::status::lane::NodeCheckState::Passed;
     let earlier = "recorded at this head by an earlier Cairn build (source-v1:37564ffaf8752a17); a \
                    verdict is reused only by the build that recorded it, so a new wave on this head \
                    runs the lane again";
@@ -1783,7 +1780,7 @@ async fn the_announced_handoff_lookup_seeks_the_receipt_key_index() {
 #[test]
 fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
     use cairn_checks::lint_baseline::{ShownLintFinding, UnattributedLintFindings};
-    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Passed, Unverified};
+    use cairn_checks::status::lane::NodeCheckState::{Failed, Passed, Unverified};
     let finding = |file: &str, in_branch_diff: bool| ShownLintFinding {
         file: file.to_string(),
         rule: Some("rule".to_string()),
@@ -1852,7 +1849,7 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_red_wave_and_each_new_head_are_their_own_wake() {
-    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Passed};
+    use cairn_checks::status::lane::NodeCheckState::{Failed, Passed};
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1898,7 +1895,7 @@ async fn a_red_wave_and_each_new_head_are_their_own_wake() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
-    use cairn_core::execution::checks_status::NodeCheckState::Passed;
+    use cairn_checks::status::lane::NodeCheckState::Passed;
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -1973,7 +1970,7 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_conflict() {
-    use cairn_core::execution::checks_status::NodeCheckState::Pending;
+    use cairn_checks::status::lane::NodeCheckState::Pending;
     const PATH: &str = "src-tauri/os/cairn-workspace-hack/Cargo.toml";
 
     let db = migrated_db().await;
@@ -2080,9 +2077,9 @@ async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_con
 
 #[tokio::test(flavor = "current_thread")]
 async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot, Settlement};
-    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use cairn_core::messages::delivery::HeadTurn;
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot, Settlement};
 
     let db = migrated_db().await;
     seed_job(&db).await;
@@ -2177,10 +2174,10 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
 
 #[test]
 fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
-    use cairn_core::execution::checks_settlement::{classify, Settlement};
-    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, Settlement};
     use cairn_core::internal::orchestrator::wakes::checks::immediate_fire;
-    use cairn_core::messages::delivery::HeadTurn;
 
     let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
         observation_id: None,
@@ -2239,9 +2236,9 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
 
 #[test]
 fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use cairn_core::messages::delivery::HeadTurn;
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
 
     let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
         observation_id: None,
@@ -2299,11 +2296,11 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
 
 #[test]
 fn compile_hold_settlement_reports_no_review_yet_only_for_an_all_held_wave() {
-    use cairn_core::execution::checks::CheckFailureKind;
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-    use cairn_core::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
+    use cairn_checks::failure::CheckFailureKind;
+    use cairn_checks::status::lane::{test_status, NodeCheckState, WaveCadence};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
     use cairn_core::execution::checks_turn_end::format_checks_section;
-    use cairn_core::messages::delivery::HeadTurn;
 
     let mut held = test_status(
         "rust-tests",
@@ -2350,10 +2347,11 @@ fn compile_hold_settlement_reports_no_review_yet_only_for_an_all_held_wave() {
 
 #[test]
 fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-    use cairn_core::execution::checks_status::{observation_citation, test_status, NodeCheckState};
+    use cairn_checks::status::lane::{test_status, NodeCheckState};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
+    use cairn_checks::status::wording::observation_citation;
     use cairn_core::execution::checks_turn_end::format_checks_section;
-    use cairn_core::messages::delivery::HeadTurn;
 
     let passed_citation = observation_citation("cairn", "api", &"0a".repeat(20), 269245);
     let failed_citation = observation_citation(
@@ -2382,7 +2380,7 @@ fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
 
     let block = format_checks_section(
         &statuses,
-        cairn_core::execution::checks_status::WaveCadence::default(),
+        cairn_checks::status::lane::WaveCadence::default(),
     )
     .unwrap();
     let snapshot = ChecksSnapshot {
@@ -2426,9 +2424,9 @@ fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
 
 #[test]
 fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_run() {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus, MAIN_ONLY_NOTICE};
-    use cairn_core::messages::delivery::HeadTurn;
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus, MAIN_ONLY_NOTICE};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
 
     let lane = |name: &str, state: NodeCheckState, when: &str| NodeCheckStatus {
         observation_id: None,
@@ -2589,7 +2587,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
 
 #[test]
 fn a_reason_every_lane_shares_is_said_once() {
-    use cairn_core::execution::checks_status::NodeCheckState::Pending;
+    use cairn_checks::status::lane::NodeCheckState::Pending;
 
     const NAMES: [&str; 46] = [
         "agy-pin",
@@ -2678,7 +2676,7 @@ fn a_reason_every_lane_shares_is_said_once() {
 
 #[test]
 fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
-    use cairn_core::execution::checks_status::NodeCheckState::{Failed, Passed, Pending};
+    use cairn_checks::status::lane::NodeCheckState::{Failed, Passed, Pending};
 
     let mut statuses = Vec::new();
     for name in ["rust-tests", "frontend-tests"] {
@@ -2729,8 +2727,8 @@ fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
 
 #[test]
 fn a_node_merged_before_any_plan_wakes_with_one_line() {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot, Retirement};
-    use cairn_core::messages::delivery::HeadTurn;
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot, Retirement};
 
     let snapshot = ChecksSnapshot {
         settlement: classify(&[], HeadTurn::Idle, false),
@@ -5626,7 +5624,7 @@ mod settled_endings {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_handed_off_builder_is_woken_by_the_settle_wakes_it_armed() {
-        use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
+        use cairn_checks::status::settlement::{classify, ChecksSnapshot};
         const REQUEST: &str = "cairn://p/p/check-requests/7";
         let orch = fixture().await;
         orch.db
@@ -5655,7 +5653,7 @@ mod settled_endings {
         );
 
         let snapshot = ChecksSnapshot {
-            settlement: classify(&[], cairn_core::messages::delivery::HeadTurn::Idle, false),
+            settlement: classify(&[], cairn_checks::status::settlement::HeadTurn::Idle, false),
             statuses: Vec::new(),
             terminal_reason: None,
             wave_state: Some("completed".to_string()),
@@ -5757,12 +5755,12 @@ mod settled_endings {
 
     #[test]
     fn a_wave_that_did_not_answer_says_how_it_ended() {
-        use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-        use cairn_core::execution::checks_status::NodeCheckState;
-        use cairn_core::messages::delivery::HeadTurn;
+        use cairn_checks::status::lane::NodeCheckState;
+        use cairn_checks::status::settlement::HeadTurn;
+        use cairn_checks::status::settlement::{classify, ChecksSnapshot};
 
         let snapshot = |state: NodeCheckState, wave: &str, reason: &str| {
-            let lane = cairn_core::execution::checks_status::NodeCheckStatus {
+            let lane = cairn_checks::status::lane::NodeCheckStatus {
                 observation_id: None,
                 citation: None,
                 job_id: TARGET.to_string(),

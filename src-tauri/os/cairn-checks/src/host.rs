@@ -1,27 +1,41 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use cairn_common::executor_protocol::ExecutorSelector;
-use cairn_config::project_settings::ProjectSettingsFile;
+use cairn_common::executor_protocol::{
+    CellRequest, ExecutorSelector, ProcessBatchItem, ProjectPlacementRequirements,
+    WorkspaceCheckConfig,
+};
+use cairn_config::project_settings::{ExecutionProjectPolicy, ProjectSettingsFile};
 use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::db::DbState;
 use cairn_core_base::issues::authorship::IssueAuthorship;
+use cairn_core_base::run_context::RunContext;
 use cairn_core_base::services::Services;
 use cairn_core_base::storage::check_lane_adoptions::Claim;
 use cairn_core_base::storage::{DbResult, LocalDb};
+use cairn_domain::CheckResultIdentity;
 use cairn_fleet::check_adoptions::CheckConsumerGuard;
-use cairn_fleet::execution_lifetime::{CancelCause, LeftRunningAttempt};
+use cairn_fleet::eligibility::PlacementScope;
+use cairn_fleet::execution_lifetime::{
+    CancelCause, ExecutedRequest, LeftRunningAttempt, PlacementStop,
+};
+use cairn_fleet::occupancy::MachineOccupancy;
 use cairn_fleet::purpose::PurposeKey;
+use cairn_fleet::seat::CheckSeat;
 use cairn_platform::stack::BoxFuture;
 
+use crate::base_attribution::JobCoords;
 use crate::cadence_rows::CadenceLane;
 use crate::check_placement::{CheckPlacementOverride, EffectiveCheckPlacement};
 use crate::contract::{
     CheckCapture, CommitChecksContract, CommitChecksContractError, ManualCheckNoVerdict,
 };
 use crate::incident_evidence::{IncidentDraft, IncidentLink};
+use crate::lint_baseline::InTreeContract;
 use crate::main_cadence::restart_streaks::RestartStamp;
 use crate::main_cadence::{CadenceSlots, PassContext};
+use crate::outcome::CheckOutcome;
+use crate::run::batch::{CoalescedDelivery, PureVerdictBatchItem};
 
 // WHY: a trait object, never a type parameter. Generic cadence functions would be compiled again
 // inside cairn-core, whose compile memory this crate exists to keep down.
@@ -102,6 +116,115 @@ pub trait ChecksHost: Send + Sync {
     ) -> BoxFuture<'a, Result<bool, String>>;
     fn issue_has_live_work<'a>(&'a self, issue_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
     fn close_issue<'a>(&'a self, issue_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+
+    fn handle(&self) -> Host;
+    fn spawn_detached(&self, task: BoxFuture<'static, ()>);
+    fn lock_store_for_check_refs<'a>(
+        &'a self,
+        store_dir: &'a Path,
+    ) -> BoxFuture<'a, Box<dyn StoreLock>>;
+
+    fn submit_pure_verdict<'a>(
+        &'a self,
+        identity: CheckResultIdentity,
+        request: CellRequest,
+    ) -> BoxFuture<'a, CoalescedDelivery>;
+    fn submit_pure_verdict_check<'a>(
+        &'a self,
+        request: CellRequest,
+        item: PureVerdictBatchItem,
+        run_context: Option<RunContext>,
+        board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        seat: CheckSeat,
+    ) -> BoxFuture<'a, CoalescedDelivery>;
+    fn submit_write_check_batch<'a>(
+        &'a self,
+        request: CellRequest,
+        items: Vec<ProcessBatchItem>,
+        run_context: Option<RunContext>,
+        board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        stop: Option<&'a PlacementStop>,
+    ) -> BoxFuture<'a, ExecutedRequest>;
+    fn project_requirements(
+        &self,
+        project_id: &str,
+        project_path: &Path,
+    ) -> Result<ProjectPlacementRequirements, String>;
+    fn project_requirements_under(
+        &self,
+        project_id: &str,
+        policy: &ExecutionProjectPolicy,
+        project_path: &Path,
+    ) -> ProjectPlacementRequirements;
+    fn occupancy_for(&self, scope: PlacementScope<'_>) -> MachineOccupancy;
+
+    fn build_service(&self) -> BuildServiceReport;
+    fn report_compile_cache_corruption(&self, evidence: &str) -> Vec<PathBuf>;
+
+    fn invalidate_project_check_results(&self, project_id: &str);
+    fn observation_recorded(&self, project_id: &str, observation_id: &str);
+    fn set_turn_end_check_request_id(&self, job_id: &str, check: String, request_id: String);
+
+    fn job_coords<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<JobCoords>, String>>;
+    fn attribute_review_compile<'a>(
+        &'a self,
+        red: ReviewCompile<'a>,
+    ) -> BoxFuture<'a, Option<CheckOutcome>>;
+    fn request_placement_stop(&self, request_id: &str) -> Option<Arc<PlacementStop>>;
+    fn requested_upstream_check<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        project_id: &'a str,
+        name: &'a str,
+        revision: Option<&'a ConfigRevision>,
+    ) -> BoxFuture<'a, Result<(String, ConfigRevision), String>>;
+
+    fn checks_contract_at_commit<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        project_id: &'a str,
+        object_repository: &'a Path,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<CommitChecksContract, CommitChecksContractError>>;
+    fn seal_workspace_command<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        project_id: &'a str,
+        object_repository: &'a Path,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WorkspaceCheckConfig>, String>>;
+    fn unsealed_config_readable<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
+    fn in_tree_contract(&self) -> InTreeContract;
+}
+
+pub trait StoreLock: Send {
+    fn phase(&self, name: String) -> Box<dyn Send>;
+}
+
+pub struct BuildServiceReport {
+    pub failure: Option<String>,
+    pub advisory: Option<String>,
+    pub diagnostic: serde_json::Value,
+}
+
+pub struct ReviewCompile<'a> {
+    pub db: Arc<LocalDb>,
+    pub job_id: &'a str,
+    pub project_id: &'a str,
+    pub commit: &'a str,
+    pub attempt: &'a str,
+    pub check_name: &'a str,
+    pub input_hash: &'a str,
+    pub platform: &'a str,
+    pub output: &'a str,
+    pub publication: Option<&'a str>,
 }
 
 pub trait IncidentFiling: Send + Sync {

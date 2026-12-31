@@ -2,9 +2,8 @@ use super::merge::{
     enforce_human_base_merge_policy, load_stored_base_merge_policy, resolve_project_default_branch,
     unsettled_approval_refusal, BaseMergeGate,
 };
-use cairn_core::execution::checks_status::{
-    gate_lane, is_gate_policy, landing_check_read, GateLane, LandingCheckRead, NodeCheckStatus,
-};
+use cairn_checks::status::lane::{gate_lane, is_gate_policy, GateLane, NodeCheckStatus};
+use cairn_core::execution::checks_status::{landing_check_read, LandingCheckRead};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{MergeableState, PrState};
 use cairn_core::runs::batches::held::{blocking_rows, PrBarrier};
@@ -406,10 +405,10 @@ pub async fn landing_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::execution::checks_status::NodeCheckState;
+    use cairn_checks::status::lane::NodeCheckState;
 
     fn lane(name: &str, policy: &str, state: NodeCheckState) -> NodeCheckStatus {
-        cairn_core::execution::checks_status::test_status(name, policy, "review", state)
+        cairn_checks::status::lane::test_status(name, policy, "review", state)
     }
 
     pub(super) fn open_with(checks: Vec<NodeCheckStatus>) -> ReadinessInputs {

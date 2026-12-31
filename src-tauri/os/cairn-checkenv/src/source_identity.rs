@@ -22,11 +22,13 @@ pub const CHECK_SEMANTICS_ROOTS: &[&str] = &[
     "os/cairn-checks/src/render.rs",
     "os/cairn-checks/src/selection.rs",
     "os/cairn-checks/src/inputs.rs",
-    "os/cairn-core/src/execution/impact_slice.rs",
+    "os/cairn-checks/src/run.rs",
+    "os/cairn-checks/src/run/",
+    "os/cairn-checks/src/write_wave.rs",
+    "os/cairn-checks/src/write_wave/",
     "os/cairn-checks/src/lint_baseline.rs",
     "os/cairn-core/src/execution/lint_baseline.rs",
     "os/cairn-core/src/execution/checks_turn_end.rs",
-    "os/cairn-core/src/execution/wire.rs",
     "os/cairn-db/src/storage/check_transports.rs",
 ];
 

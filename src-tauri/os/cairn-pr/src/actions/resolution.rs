@@ -3618,7 +3618,7 @@ mod tests {
     }
 
     fn lanes_at_resolution() -> Vec<LaneAtResolution> {
-        use cairn_core::execution::checks_status::{test_status, NodeCheckState};
+        use cairn_checks::status::lane::{test_status, NodeCheckState};
         let mut failed = test_status("rust-tests", "advisory", "review", NodeCheckState::Failed);
         failed.passed = Some(120);
         failed.failed = Some(3);
@@ -3685,7 +3685,7 @@ mod tests {
 
     #[test]
     fn an_older_waves_reading_never_answers_for_the_merged_head() {
-        use cairn_core::execution::checks_status::{test_status, NodeCheckState};
+        use cairn_checks::status::lane::{test_status, NodeCheckState};
         let wave = ReviewWaveAtResolution {
             attempt: "att-old".to_string(),
             head: Some("0ld0ld0ld0ld0ld0".to_string()),
@@ -3774,13 +3774,13 @@ mod tests {
         ]
         .into_iter()
         .map(|(name, when, state, no_verdict)| {
-            let mut status = cairn_core::execution::checks_status::test_status(
+            let mut status = cairn_checks::status::lane::test_status(
                 name,
                 "advisory",
                 when,
-                cairn_core::execution::checks_status::NodeCheckState::Passed,
+                cairn_checks::status::lane::NodeCheckState::Passed,
             );
-            status.state = cairn_core::execution::checks_status::NodeCheckState::Passed;
+            status.state = cairn_checks::status::lane::NodeCheckState::Passed;
             let mut lane = crate::lane_snapshot::lane_from_status(&status).unwrap();
             lane.state = state.to_string();
             lane.no_verdict = no_verdict;
@@ -3855,7 +3855,8 @@ mod tests {
     #[tokio::test]
     async fn carry_credit_keeps_nearest_passes_even_when_the_read_times_out() {
         use crate::lane_snapshot::{apply_carry_credit, CarryCoordinate};
-        use cairn_core::execution::checks_status::{test_status, NodeCheckState::*};
+        use cairn_checks::status::lane::test_status;
+        use cairn_checks::status::lane::NodeCheckState::*;
         let mut snapshot = LaneSnapshot::parse(
             r#"{"systematicChecks":[
           {"name":"queued","state":"pending","when":"review","noVerdict":{"reason":"queued"}},
@@ -3988,7 +3989,7 @@ mod tests {
 
     #[test]
     fn a_lane_the_resolution_cancels_is_named_as_cancelled_not_inapplicable() {
-        use cairn_core::execution::checks_status::{test_status, NodeCheckState};
+        use cairn_checks::status::lane::{test_status, NodeCheckState};
         let mut snapshot = LaneSnapshot {
             unverified: None,
             credited: None,
@@ -4151,7 +4152,7 @@ mod tests {
 
     #[test]
     fn provenance_stays_under_its_size_bound() {
-        use cairn_core::execution::checks_status::{test_status, NodeCheckState};
+        use cairn_checks::status::lane::{test_status, NodeCheckState};
         let lanes = (0..200)
             .map(|n| {
                 let mut lane = test_status(

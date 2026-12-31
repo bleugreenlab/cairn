@@ -220,7 +220,7 @@ async fn arm(
     let owed = match crate::execution::checks_status::node_check_statuses(orch, job_id).await {
         Some(statuses) => owed_write_lanes(
             &statuses,
-            crate::execution::checks_status::WaveCadence::of(orch, job_id),
+            crate::execution::checks_status::wave_cadence(orch, job_id),
         ),
         None => Vec::new(),
     };
@@ -256,10 +256,11 @@ async fn arm(
 
 #[doc(hidden)]
 pub fn owed_write_lanes(
-    statuses: &[crate::execution::checks_status::NodeCheckStatus],
-    cadence: crate::execution::checks_status::WaveCadence,
+    statuses: &[cairn_checks::status::lane::NodeCheckStatus],
+    cadence: cairn_checks::status::lane::WaveCadence,
 ) -> Vec<String> {
-    use crate::execution::checks_status::{lane_existence, LaneExistence};
+    use cairn_checks::status::lane::lane_existence;
+    use cairn_checks::verdict::LaneExistence;
     let mut names: Vec<String> = statuses
         .iter()
         .filter(|status| {
@@ -377,7 +378,7 @@ pub(crate) async fn file_wave(
                     requests::file_check_request(
                         orch,
                         CheckRequestSpec {
-                            consumer: super::CheckConsumer::Requested,
+                            consumer: cairn_checks::run::batch::CheckConsumer::Requested,
                             priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
                             project_id: coords.project_id.clone(),
                             project_key: coords.project_key.clone(),
@@ -530,14 +531,14 @@ async fn deliver(
 
 fn outcome_of(
     suite: &str,
-    result: &crate::execution::checks::ManualConfiguredCheckResult,
+    result: &cairn_checks::run::result::ManualConfiguredCheckResult,
     entry: Option<crate::execution::cache::CheckResultCacheEntry>,
-) -> crate::execution::checks::CheckOutcome {
+) -> cairn_checks::outcome::CheckOutcome {
     let parsed = entry
         .as_ref()
         .and_then(|entry| entry.target_results_json.as_deref())
         .and_then(|json| serde_json::from_str(json).ok());
-    crate::execution::checks::CheckOutcome {
+    cairn_checks::outcome::CheckOutcome {
         consumer_guard: None,
         cancelled: None,
         left_running: None,

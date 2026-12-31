@@ -364,21 +364,21 @@ note: function defined here
         use cairn_checks::board::CheckStatusBoard;
         use cairn_checks::cadence_rows::CadenceLane;
         use cairn_checks::failure::CheckExecutionFailure;
+        use cairn_checks::failure::CheckFailureKind;
         use cairn_checks::main_cadence::{try_report_lane, Attempted};
         use cairn_checks::main_report::{CadenceRow, CadenceVerdict, LaneVerdict};
+        use cairn_checks::run::batch::{
+            CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckGroupCompletion,
+            CheckProducer, PlannedCheckBatchItem, PlannedCheckRequest,
+        };
+        use cairn_checks::run::placement::head_infra_scopes;
+        use cairn_checks::run::runner::run_planned_checks_with_board;
+        use cairn_checks::run::runner::CheckRunCommit;
+        use cairn_checks::run::submit::{submit_planned_check, SUBMISSION_GATES};
         use cairn_config::project_source::ConfigRevision;
         use cairn_core::config::project_settings::CheckResourceClass;
         use cairn_core::execution::cache::{InfraScopes, SealedCheckCoordinate};
-        use cairn_core::execution::checks::planning::head_infra_scopes;
-        use cairn_core::execution::checks::planning::run_planned_checks_with_board;
-        use cairn_core::execution::checks::planning::submit_turn_end_check_with_compile_gate;
-        use cairn_core::execution::checks::planning::{
-            submit_planned_check, CheckRunCommit, SUBMISSION_GATES,
-        };
-        use cairn_core::execution::checks::{
-            CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckFailureKind,
-            CheckGroupCompletion, CheckProducer, PlannedCheckBatchItem, PlannedCheckRequest,
-        };
+        use cairn_core::execution::checks::branch_advance::submit_turn_end_check_with_compile_gate;
         use cairn_core::execution::selection::{CheckPlan, CheckScope};
         use cairn_core::internal::fleet::{CoreFleetExt, DispatchFleetExt, TestingFleetExt};
         use cairn_core_base::storage::RowExt;
@@ -580,7 +580,7 @@ note: function defined here
                     name: plan.name.clone(),
                     input_hash,
                     resource_identity:
-                        cairn_core::execution::wire::CheckResourceIdentityInput::Checkpoint {
+                        cairn_checks::run::wire::CheckResourceIdentityInput::Checkpoint {
                             name: plan.name.clone(),
                             command: plan.command.clone(),
                         },
@@ -855,7 +855,7 @@ note: function defined here
         assert_eq!(record.evidence.observation_id, "main-break");
         assert_eq!(record.evidence.merge_base, base);
         assert_eq!(
-            cairn_core::execution::checks_base_compile::review::hold_line(record).as_deref(),
+            cairn_checks::compile_hold::hold_line(record).as_deref(),
             Some(held.output_tail.as_str())
         );
         assert_eq!(observations("rust-tests").await, 0);
@@ -922,7 +922,7 @@ note: function defined here
                     move |index, _command, _stream| {
                         record.lock().unwrap().push(plans[index].0.name.clone());
                         async {
-                            Ok::<_, String>(cairn_core::runs::batches::checks::CheckExecResult {
+                            Ok::<_, String>(cairn_checks::failure::CheckExecResult {
                                 exit_code: Some(0),
                                 output: "ok".into(),
                                 timed_out: false,
@@ -1123,15 +1123,14 @@ note: function defined here
 
     #[tokio::test]
     async fn a_coalesced_explicit_request_gets_the_red_while_review_keeps_the_hold() {
+        use cairn_checks::failure::CheckFailureKind;
+        use cairn_checks::run::batch::{CheckConsumer, CheckExecMode, CheckProducer};
+        use cairn_checks::run::placement::head_infra_scopes;
+        use cairn_checks::run::runner::run_planned_checks_with_board;
+        use cairn_checks::run::runner::CheckRunCommit;
         use cairn_config::project_source::ConfigRevision;
         use cairn_core::config::project_settings::CheckResourceClass;
         use cairn_core::execution::cache::SealedCheckCoordinate;
-        use cairn_core::execution::checks::planning::head_infra_scopes;
-        use cairn_core::execution::checks::planning::run_planned_checks_with_board;
-        use cairn_core::execution::checks::planning::CheckRunCommit;
-        use cairn_core::execution::checks::{
-            CheckConsumer, CheckExecMode, CheckFailureKind, CheckProducer,
-        };
         use cairn_core::execution::selection::{CheckPlan, CheckScope};
         use cairn_core_base::storage::RowExt;
         use std::sync::Arc;
@@ -1261,7 +1260,7 @@ note: function defined here
                     &[],
                     consumer != CheckConsumer::TurnEnd,
                     move |_, _, _| async move {
-                        Ok::<_, String>(cairn_core::runs::batches::checks::CheckExecResult {
+                        Ok::<_, String>(cairn_checks::failure::CheckExecResult {
                             exit_code: Some(101),
                             output: output.clone(),
                             timed_out: false,
@@ -1767,21 +1766,18 @@ error: script \"test:rust:full\" exited with code 101
     async fn run_lanes(
         db: &std::sync::Arc<LocalDb>,
         orch: Option<&cairn_core::internal::orchestrator::Orchestrator>,
-        consumer: cairn_core::execution::checks::CheckConsumer,
+        consumer: cairn_checks::run::batch::CheckConsumer,
         commit: &str,
         attempt: &str,
         lanes: &[FakeLane],
         platform: &str,
-    ) -> (
-        Vec<cairn_core::execution::checks::CheckOutcome>,
-        Vec<String>,
-    ) {
+    ) -> (Vec<cairn_checks::outcome::CheckOutcome>, Vec<String>) {
+        use cairn_checks::run::batch::{CheckConsumer, CheckExecMode, CheckProducer};
+        use cairn_checks::run::placement::head_infra_scopes;
+        use cairn_checks::run::runner::run_planned_checks_with_board;
+        use cairn_checks::run::runner::CheckRunCommit;
         use cairn_config::project_source::ConfigRevision;
         use cairn_core::execution::cache::SealedCheckCoordinate;
-        use cairn_core::execution::checks::planning::head_infra_scopes;
-        use cairn_core::execution::checks::planning::run_planned_checks_with_board;
-        use cairn_core::execution::checks::planning::CheckRunCommit;
-        use cairn_core::execution::checks::{CheckConsumer, CheckExecMode, CheckProducer};
         use std::sync::{Arc, Mutex};
 
         let revision = ConfigRevision::InTreeCommit(commit.to_string());
@@ -1815,7 +1811,7 @@ error: script \"test:rust:full\" exited with code 101
             "turn-checks:j",
             &CheckProducer::new(consumer, attempt),
             CheckExecMode::Isolated,
-            orch,
+            orch.map(|orch| orch as &dyn cairn_checks::host::ChecksHost),
             None,
             &[],
             consumer != CheckConsumer::TurnEnd,
@@ -1824,7 +1820,7 @@ error: script \"test:rust:full\" exited with code 101
                 record.lock().unwrap().push(name);
                 let provenance = provenance(&platform);
                 async move {
-                    Ok::<_, String>(cairn_core::runs::batches::checks::CheckExecResult {
+                    Ok::<_, String>(cairn_checks::failure::CheckExecResult {
                         exit_code: Some(exit),
                         output,
                         timed_out: false,
@@ -1844,9 +1840,10 @@ error: script \"test:rust:full\" exited with code 101
 
     #[tokio::test]
     async fn main_lib_test_breaks_hold_review_rust_lint_and_attribute_rust_tests() {
+        use cairn_checks::failure::CheckFailureKind;
         use cairn_checks::failure::CompileTarget;
         use cairn_checks::failure::StoredCompileEvidence;
-        use cairn_core::execution::checks::{CheckConsumer, CheckFailureKind};
+        use cairn_checks::run::batch::CheckConsumer;
         use cairn_core_base::storage::RowExt;
         use std::sync::Arc;
 

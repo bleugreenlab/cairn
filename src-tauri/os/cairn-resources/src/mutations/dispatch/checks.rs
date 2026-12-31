@@ -211,7 +211,7 @@ async fn file(
     let mut refused = Vec::new();
     for suite in suites {
         let spec = CheckRequestSpec {
-            consumer: cairn_core::internal::execution::checks::CheckConsumer::Requested,
+            consumer: cairn_checks::run::batch::CheckConsumer::Requested,
             cadence: Some("requested"),
             priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
             project_id: project_id.clone(),

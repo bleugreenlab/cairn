@@ -2,8 +2,8 @@ use super::*;
 use crate::execution::cache::{
     record_fresh_check_observation, FreshCheckObservationWrite, SealedCheckCoordinate,
 };
-use crate::execution::checks::check_input_hashes;
 use crate::orchestrator::TurnEndSlot;
+use cairn_checks::check_identity::check_input_hashes;
 use cairn_common::identity::PrincipalRef;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
@@ -290,7 +290,7 @@ pub fn captured_whole_suite_keys(
         store,
         head,
         base,
-        crate::execution::checks::whole_suite_input_hashes,
+        cairn_checks::check_identity::whole_suite_input_hashes,
     )
 }
 

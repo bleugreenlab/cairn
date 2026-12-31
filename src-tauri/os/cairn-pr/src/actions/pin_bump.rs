@@ -7,9 +7,9 @@ use cairn_common::wire_vocabulary::{intersect_platforms, PlatformSpec};
 use cairn_db::models::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
 use cairn_db::turso::params;
 
+use cairn_checks::verdict::{verdict_evidence, VerdictEvidence};
 use cairn_core::config::project_settings::{CheckCommand, PinBumpSpec};
 use cairn_core::execution::check_parsers::ParsedCheckResult;
-use cairn_core::execution::checks_status::{verdict_evidence, VerdictEvidence};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::jj::GraphFileChange;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -698,7 +698,7 @@ pub(crate) async fn head_verdicts(
 }
 
 fn answers_the_lane(verdict: &CollectedVerdict) -> bool {
-    cairn_core::execution::checks_status::row_existence(
+    cairn_checks::verdict::row_existence(
         verdict.passed,
         verdict.failure_kind.as_deref(),
         None,

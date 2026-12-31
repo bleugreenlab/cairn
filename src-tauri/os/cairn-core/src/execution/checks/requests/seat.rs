@@ -1,10 +1,11 @@
 use super::{CheckRequestRow, ManualCheckRevision};
 use crate::config::project_settings::CheckWhen;
-use crate::execution::checks_status::{self, NodeCheckState, NodeCheckStatus};
+use crate::execution::checks_status::{self};
 use crate::execution::lane_classification::classify_lane;
 use crate::orchestrator::Orchestrator;
 use cairn_checks::contract::{ExactRevisionKind, RevisionAuthority};
 use cairn_checks::lane_snapshot::{NoVerdict, LANE_SNAPSHOT_BOUND};
+use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::seat::CheckSeat;
 
@@ -298,7 +299,8 @@ pub(super) fn lane_reason(mut status: NodeCheckStatus, own_request: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::checks_status::{test_status, LaneProgress};
+    use crate::execution::checks_status::LaneProgress;
+    use cairn_checks::status::lane::test_status;
 
     #[tokio::test]
     async fn an_expired_projection_is_unreadable() {
@@ -342,7 +344,7 @@ mod tests {
 
         let mut held = test_status("rust-lint", "advisory", "review", Unverified);
         held.failure_kind = Some(
-            crate::execution::checks::CheckFailureKind::BaseCompileHeld
+            cairn_checks::failure::CheckFailureKind::BaseCompileHeld
                 .as_str()
                 .into(),
         );

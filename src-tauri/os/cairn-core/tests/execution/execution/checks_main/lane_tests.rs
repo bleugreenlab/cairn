@@ -1,5 +1,5 @@
+use cairn_checks::run::snapshot::CheckContractSnapshot;
 use cairn_core::checks_host::{dispatched, seal_lane};
-use cairn_core::execution::checks::CheckContractSnapshot;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::path::Path;

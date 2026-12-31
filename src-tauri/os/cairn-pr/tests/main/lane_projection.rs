@@ -1,8 +1,7 @@
+use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+use cairn_core::execution::checks_status::node_check_statuses_at_head;
 use cairn_core::execution::checks_status::projection_testing::{
     captured_keys, captured_whole_suite_keys, Fixture,
-};
-use cairn_core::execution::checks_status::{
-    node_check_statuses_at_head, NodeCheckState, NodeCheckStatus,
 };
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 use cairn_core_base::storage::RowExt;

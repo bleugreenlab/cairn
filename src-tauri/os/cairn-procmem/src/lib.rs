@@ -4,6 +4,7 @@ pub mod fd_census;
 pub mod identity;
 mod membership;
 pub mod platform;
+pub mod resources;
 mod sampler;
 
 pub use census::{Census, CensusFn, CensusRow, SchedulingTimes, WriteEvidence};

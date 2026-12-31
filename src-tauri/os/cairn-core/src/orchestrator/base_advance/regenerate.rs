@@ -10,14 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::project_settings::{CheckCommand, CheckResourceClass, LandingRegenerateRule};
 use crate::execution::cache::InfraScopes;
-use crate::execution::checks::{
-    submit_regeneration_lease, CheckExecutionFailure, PlannedCheckBatchItem,
-    PlannedCheckBatchRequest,
-};
-use crate::execution::wire::CheckResourceIdentityInput;
 use crate::fleet::{CellPriority, MutationPolicy};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
+use cairn_checks::failure::CheckExecutionFailure;
+use cairn_checks::run::batch::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
+use cairn_checks::run::submit::submit_regeneration_lease;
+use cairn_checks::run::wire::CheckResourceIdentityInput;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub(crate) const PENDING: &str = "pending";
@@ -854,7 +853,7 @@ async fn passing_lanes(
     };
     statuses
         .into_iter()
-        .filter(|lane| lane.state == crate::execution::checks_status::NodeCheckState::Passed)
+        .filter(|lane| lane.state == cairn_checks::status::lane::NodeCheckState::Passed)
         .map(|lane| lane.name)
         .collect()
 }
@@ -986,7 +985,7 @@ pub async fn merge_notes(
     head: Option<&str>,
     lanes_of: &str,
 ) -> Vec<MergeNote> {
-    use crate::execution::checks_status::NodeCheckState;
+    use cairn_checks::status::lane::NodeCheckState;
     let rows = match stale_failures(db, project_id, branch).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -2207,7 +2206,7 @@ fn note_submission(
     db: Arc<LocalDb>,
     id: i64,
     submitted: Submitted,
-) -> crate::execution::checks::CheckBatchSubmitted {
+) -> cairn_checks::run::batch::CheckBatchSubmitted {
     Arc::new(move |identity| {
         let (db, submitted) = (db.clone(), submitted.clone());
         Box::pin(async move {
@@ -2306,8 +2305,8 @@ async fn prepare_lease(
     };
     Ok(PlannedCheckBatchRequest {
         project_caches: None,
-        producer: crate::execution::checks::CheckProducer::new(
-            crate::execution::checks::CheckConsumer::Requested,
+        producer: cairn_checks::run::batch::CheckProducer::new(
+            cairn_checks::run::batch::CheckConsumer::Requested,
             lease.requester,
         ),
         project_id: job.project_id.clone(),

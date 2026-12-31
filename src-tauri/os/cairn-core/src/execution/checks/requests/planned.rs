@@ -140,7 +140,7 @@ impl Snapshot {
         transport: ContentTransport,
     ) -> PlannedCheckRequest {
         let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let env = super::super::slot_check_env(jj.shell_env());
+        let env = cairn_checks::run::runner::slot_check_env(jj.shell_env());
         let mut item = self.item.clone();
         item.env = env.clone();
         item.transport = transport;
@@ -184,7 +184,7 @@ impl Snapshot {
         let avoid = request.item.avoid_executor_ids.clone();
         let mut batch = request.into_batch(self.phase.mutation_policy());
         batch.project_caches = self.project_caches.clone();
-        super::super::build_check_batch_wire(
+        cairn_checks::run::wire::build_check_batch_wire(
             &batch,
             identity.0.clone(),
             identity.1.clone(),
@@ -266,9 +266,9 @@ pub struct Context {
     #[serde(default)]
     pub fold: Option<Result<Fold, String>>,
     #[serde(default)]
-    pub final_recording: Option<super::super::CheckAdoptionRecordingPlan>,
+    pub final_recording: Option<cairn_checks::run::batch::CheckAdoptionRecordingPlan>,
     #[serde(default)]
-    pub terminal: Option<super::super::ManualConfiguredCheckResult>,
+    pub terminal: Option<cairn_checks::run::result::ManualConfiguredCheckResult>,
     #[serde(default)]
     pub delivery_refused: Option<String>,
 }
@@ -281,7 +281,7 @@ impl Context {
         if fold.withheld.is_empty() {
             return outcome;
         }
-        let Some(note) = super::super::write_wave::format_withheld_fixes(&[(
+        let Some(note) = cairn_checks::write_wave::wording::format_withheld_fixes(&[(
             self.write_lane.item.name.clone(),
             fold.withheld.clone(),
         )]) else {
@@ -1273,16 +1273,17 @@ async fn drive_prepared(
                     .as_ref()
                     .ok_or("granted lane lacks its recording contract")?;
                 let (result, delta) = match recording.result_shape {
-                    super::super::CheckAdoptionResultShape::Batch => {
-                        let (mut results, delta) = super::super::split_write_check_batch_outcome(
-                            executed.outcome,
-                            &executed.account,
-                            claim.check_names.len(),
-                        );
+                    cairn_checks::run::batch::CheckAdoptionResultShape::Batch => {
+                        let (mut results, delta) =
+                            cairn_checks::run::delivery::split_write_check_batch_outcome(
+                                executed.outcome,
+                                &executed.account,
+                                claim.check_names.len(),
+                            );
                         (results.remove(ordinal), delta)
                     }
-                    super::super::CheckAdoptionResultShape::Single => (
-                        super::super::check_result_from_cell_outcome(
+                    cairn_checks::run::batch::CheckAdoptionResultShape::Single => (
+                        cairn_checks::run::delivery::check_result_from_cell_outcome(
                             executed.outcome,
                             &executed.account,
                             None,
@@ -1332,11 +1333,12 @@ async fn drive_prepared(
                 .await?
             }
         };
-        if outcome
-            .results
-            .values()
-            .any(|r| matches!(r, Err(super::super::CheckExecutionFailure::LeftRunning(_))))
-        {
+        if outcome.results.values().any(|r| {
+            matches!(
+                r,
+                Err(cairn_checks::failure::CheckExecutionFailure::LeftRunning(_))
+            )
+        }) {
             return Err(
                 "the granted write lane is still running; waiting for its executor to report"
                     .into(),
@@ -1344,10 +1346,9 @@ async fn drive_prepared(
         }
         let stopping = orch.fleet.runner_stopping_since().is_some();
         if outcome.delta.is_none()
-            && outcome
-                .results
-                .get(&request.item.index)
-                .is_some_and(|r| super::super::StopEnding::of_result(r).ended_by_stop(stopping))
+            && outcome.results.get(&request.item.index).is_some_and(|r| {
+                cairn_checks::run::delivery::StopEnding::of_result(r).ended_by_stop(stopping)
+            })
         {
             super::leave_for_next_boot(orch, &db, id).await;
             return Ok(());
@@ -1400,7 +1401,7 @@ async fn drive_prepared(
         .results
         .remove(&request.item.index)
         .ok_or("missing returned lane result")?;
-    let outcomes = super::super::run_planned_checks_with_board(
+    let outcomes = cairn_checks::run::runner::run_planned_checks_with_board(
         db.clone(),
         &row.project_id,
         CheckRunCommit {
@@ -1457,7 +1458,7 @@ async fn drive_prepared(
             return Ok(());
         }
     }
-    if super::super::StopEnding::of(&outcome)
+    if cairn_checks::run::delivery::StopEnding::of(&outcome)
         .ended_by_stop(orch.fleet.runner_stopping_since().is_some())
     {
         super::leave_for_next_boot(orch, &db, id).await;
@@ -1466,7 +1467,7 @@ async fn drive_prepared(
     if returned.identity.is_none() {
         checkpoint(&db, id, "local_observation", &outcome.recorded).await?;
     }
-    let manual = super::super::manual::manual_configured_check_result(
+    let manual = cairn_checks::run::result::manual_configured_check_result(
         &row.suite,
         &c.write_lane.project_key,
         recording.evaluated_commit,
@@ -1737,28 +1738,31 @@ pub async fn submit_with_progress(
         .as_ref()
         .ok_or("write request lacks recording plan")?;
     let mut board = request.status_board.clone().unwrap_or_else(|| {
-        super::super::CheckStatusBoard::new([recording.plan.name.clone()], Arc::new(|_, _| {}))
+        cairn_checks::board::CheckStatusBoard::new(
+            [recording.plan.name.clone()],
+            Arc::new(|_, _| {}),
+        )
     });
     report_progress(&mut board, progress);
     request.status_board = Some(board);
     let mut batch = request.into_batch(phase.mutation_policy());
     batch.project_caches = project_caches;
-    let result = super::super::planning::submit_admitted_check_batch(orch, batch).await;
+    let result = cairn_checks::run::submit::submit_admitted_check_batch(orch, batch).await;
     let _ = writer.await;
     result
 }
 
 #[doc(hidden)]
 pub fn report_progress(
-    board: &mut super::super::CheckStatusBoard,
-    progress: super::super::manual::ManualCheckProgress,
+    board: &mut cairn_checks::board::CheckStatusBoard,
+    progress: cairn_checks::run::result::ManualCheckProgress,
 ) {
     let previous = board.notify.clone();
     let request_cell = board.request.clone();
     let own = board.own_report();
     board.notify = Arc::new(move |checks, phase| {
         let (own_checks, own_phase) = own(checks.clone(), phase.clone());
-        progress(super::super::manual::manual_progress_update(
+        progress(cairn_checks::run::result::manual_progress_update(
             &own_checks,
             own_phase,
             request_cell.lock().unwrap().clone(),

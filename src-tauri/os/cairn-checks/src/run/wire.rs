@@ -1,8 +1,8 @@
-use crate::config::project_settings::{CheckCommand, CheckResourceClass};
-use crate::execution::checks::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
-use crate::fleet::{
-    CellPriority, CellRequest, CommandResourceIdentity, MutationPolicy, PureVerdictBatchItem,
-};
+use crate::run::batch::PureVerdictBatchItem;
+use crate::run::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
+use cairn_common::executor_protocol::{CellRequest, CommandResourceIdentity, MutationPolicy};
+use cairn_common::wire_vocabulary::CellPriority;
+use cairn_config::project_settings::{CheckCommand, CheckResourceClass};
 use cairn_fleet::check_declaration::MemoryClass;
 use cairn_fleet::check_declaration::{
     check_placement_work_class, configured_check_resource_key, heaviest_command_class,
@@ -26,7 +26,7 @@ pub enum CheckResourceIdentityInput {
     },
 }
 
-pub(crate) fn declared_cross_verdict_targets(check: &CheckCommand) -> Vec<CrossVerdictTarget> {
+pub fn declared_cross_verdict_targets(check: &CheckCommand) -> Vec<CrossVerdictTarget> {
     check
         .cross_targets
         .iter()
@@ -38,8 +38,8 @@ pub(crate) fn declared_cross_verdict_targets(check: &CheckCommand) -> Vec<CrossV
         .collect()
 }
 
-pub(super) fn item_cross_verdict_targets(
-    item: &crate::execution::checks::PlannedCheckBatchItem,
+pub fn item_cross_verdict_targets(
+    item: &crate::run::batch::PlannedCheckBatchItem,
 ) -> Vec<CrossVerdictTarget> {
     match &item.resource_identity {
         CheckResourceIdentityInput::Configured { check, .. } => {
@@ -49,10 +49,8 @@ pub(super) fn item_cross_verdict_targets(
     }
 }
 
-pub(super) fn batch_cross_verdict_targets(
-    batch: &PlannedCheckBatchRequest,
-) -> Vec<CrossVerdictTarget> {
-    if batch.producer.consumer == crate::execution::checks::CheckConsumer::MainCadence
+pub fn batch_cross_verdict_targets(batch: &PlannedCheckBatchRequest) -> Vec<CrossVerdictTarget> {
+    if batch.producer.consumer == crate::run::batch::CheckConsumer::MainCadence
         || batch.mutation_policy != MutationPolicy::PureVerdict
     {
         return Vec::new();
@@ -69,7 +67,7 @@ pub(super) fn batch_cross_verdict_targets(
     common
 }
 
-pub(crate) const CHECK_MEMORY_CLASS_ENV: &str = "CAIRN_CHECK_MEMORY_CLASS";
+pub const CHECK_MEMORY_CLASS_ENV: &str = "CAIRN_CHECK_MEMORY_CLASS";
 
 fn memory_class_hint(input: &CheckResourceIdentityInput) -> Option<(String, String)> {
     match input {
@@ -126,11 +124,11 @@ use cairn_common::executor_protocol::{
 
 const PARKED_CHECK_WAIT_HORIZON_UNIX_MS: u64 = u64::MAX;
 
-pub(crate) fn durable_check_request(build: impl FnOnce(u64) -> CellRequest) -> CellRequest {
+pub fn durable_check_request(build: impl FnOnce(u64) -> CellRequest) -> CellRequest {
     build(PARKED_CHECK_WAIT_HORIZON_UNIX_MS)
 }
 
-pub(crate) fn batch_placement_mobility(policy: &MutationPolicy) -> PlacementMobility {
+pub fn batch_placement_mobility(policy: &MutationPolicy) -> PlacementMobility {
     match policy {
         MutationPolicy::PureVerdict => PlacementMobility::SpillEligible,
         MutationPolicy::AllowDelta => PlacementMobility::PinnedOrColocated,
@@ -268,7 +266,7 @@ pub fn build_check_batch_wire(
     CheckBatchWire { request, items }
 }
 
-fn bind_runner_inputs(env: &mut Vec<(String, String)>, runner_inputs: Option<&str>) {
+pub(super) fn bind_runner_inputs(env: &mut Vec<(String, String)>, runner_inputs: Option<&str>) {
     if let Some(inputs) = runner_inputs {
         let key = cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV;
         env.retain(|(name, _)| name != key);
@@ -276,26 +274,10 @@ fn bind_runner_inputs(env: &mut Vec<(String, String)>, runner_inputs: Option<&st
     }
 }
 
-#[test]
-fn sealed_review_runner_inputs_replace_only_the_runner_input_key() {
-    let key = cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV;
-    let configured = vec![
-        ("CAIRN_CHECK_MEMORY_CLASS".into(), "heavy".into()),
-        ("CUSTOM".into(), "value".into()),
-    ];
-    let mut env = configured.clone();
-    env.push((key.into(), "stale".into()));
-    bind_runner_inputs(&mut env, Some("sealed"));
-    assert_eq!(
-        env,
-        [configured, vec![(key.into(), "sealed".into())]].concat()
-    );
-}
-
-pub(super) fn review_verdict_item(
+pub fn review_verdict_item(
     request: &CellRequest,
     result_identity: cairn_domain::CheckResultIdentity,
-    recording: &crate::execution::checks::CheckAdoptionRecordingPlan,
+    recording: &crate::run::batch::CheckAdoptionRecordingPlan,
 ) -> PureVerdictBatchItem {
     PureVerdictBatchItem {
         manual_request_id: None,
@@ -332,25 +314,25 @@ pub(super) fn review_verdict_item(
     }
 }
 
-pub(crate) struct ReviewCheckWireInput {
-    pub(crate) request_id: String,
-    pub(crate) attempt_id: String,
-    pub(crate) project_id: String,
-    pub(crate) repository: String,
-    pub(crate) base_commit: String,
-    pub(crate) command: String,
-    pub(crate) owner: Option<CellOwnerRef>,
-    pub(crate) env: Vec<(String, String)>,
-    pub(crate) priority: CellPriority,
-    pub(crate) timeout_ms: u64,
-    pub(crate) requesting_job_id: String,
-    pub(crate) executor: Option<ExecutorSelector>,
-    pub(crate) verdict_platforms: Vec<String>,
-    pub(crate) resource_identity: CheckResourceIdentityInput,
-    pub(crate) resource_class: CheckResourceClass,
+pub struct ReviewCheckWireInput {
+    pub request_id: String,
+    pub attempt_id: String,
+    pub project_id: String,
+    pub repository: String,
+    pub base_commit: String,
+    pub command: String,
+    pub owner: Option<CellOwnerRef>,
+    pub env: Vec<(String, String)>,
+    pub priority: CellPriority,
+    pub timeout_ms: u64,
+    pub requesting_job_id: String,
+    pub executor: Option<ExecutorSelector>,
+    pub verdict_platforms: Vec<String>,
+    pub resource_identity: CheckResourceIdentityInput,
+    pub resource_class: CheckResourceClass,
 }
 
-pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellRequest {
+pub fn build_review_check_request(input: ReviewCheckWireInput) -> CellRequest {
     durable_check_request(|wait_horizon_unix_ms| CellRequest {
         cross_verdict_targets: match &input.resource_identity {
             CheckResourceIdentityInput::Configured { check, .. } => {
@@ -406,9 +388,7 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
     })
 }
 
-pub(crate) fn declared_check_reservation(
-    _resource_class: CheckResourceClass,
-) -> ResourceReservation {
+pub fn declared_check_reservation(_resource_class: CheckResourceClass) -> ResourceReservation {
     ResourceReservation {
         stated: None,
         memory_bytes: 0,
@@ -422,7 +402,7 @@ pub(crate) fn declared_check_reservation(
     }
 }
 
-pub(crate) fn declared_batch_reservation(items: &[PlannedCheckBatchItem]) -> ResourceReservation {
+pub fn declared_batch_reservation(items: &[PlannedCheckBatchItem]) -> ResourceReservation {
     let compatibility_class = if items
         .iter()
         .any(|item| item.resource_class == CheckResourceClass::Exclusive)

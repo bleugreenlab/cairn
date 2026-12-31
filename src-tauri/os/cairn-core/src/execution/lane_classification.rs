@@ -1,6 +1,6 @@
-use crate::execution::checks_status::{NodeCheckState, NodeCheckStatus};
 use crate::execution::main_incidents_store::{open_test_incidents, OpenTestIncidents};
 use cairn_checks::lane_snapshot::{MainOwn, NoVerdict};
+use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
 use cairn_core_base::storage::LocalDb;
 
 pub async fn incidents_for_reds(
@@ -98,8 +98,8 @@ mod tests {
     #[test]
     fn a_lane_without_a_verdict_says_why_and_mains_own_is_set_apart() {
         use crate::execution::checks_base::{partition, tests::main_row};
-        use crate::execution::checks_status::test_status;
         use cairn_checks::cadence_rows::BaseMatch;
+        use cairn_checks::status::lane::test_status;
         let classify = |status: &NodeCheckStatus, planned| {
             classify_lane(status, planned, &OpenTestIncidents::new())
         };
@@ -136,7 +136,7 @@ mod tests {
             NodeCheckState::Unverified,
         );
         held.failure_kind = Some(
-            crate::execution::checks::CheckFailureKind::BaseCompileHeld
+            cairn_checks::failure::CheckFailureKind::BaseCompileHeld
                 .as_str()
                 .into(),
         );

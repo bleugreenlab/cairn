@@ -1,4 +1,5 @@
 use super::open_test_fleet;
+use cairn_checks::run::batch::PureVerdictBatchItem;
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, CellRequest, CellResidency, CellUnavailableReason,
     ClaimedAttemptAccount, CommandResourceIdentity, DeclineReason, ExecutorAdvertisement,
@@ -18,9 +19,9 @@ use cairn_core::internal::fleet::{
     management, residency, serialize_process_batch, CancelOutcome, ColocatedFleetExt, CoreFleetExt,
     CoreFleetInternal2, DispatchFleetExt, DispatchFleetInternal, DrainProjectionFleetExt,
     ExecutorDisconnectOrigin, ExecutorHello, Fleet, FleetConfig, HealthFleetExt, HealthFleetExt2,
-    ListenerFleetExt, MachineRole, PureVerdictBatchItem, QueueTestingFleetExt,
-    RemoteExecutorConfig, RemotePlatform, ResidencyRoutesFleetExt, ResidencyRoutesFleetInternal,
-    ResidencyRoutesFleetInternal2, TestingFleetExt, COLOCATED_EXECUTOR_ID,
+    ListenerFleetExt, MachineRole, QueueTestingFleetExt, RemoteExecutorConfig, RemotePlatform,
+    ResidencyRoutesFleetExt, ResidencyRoutesFleetInternal, ResidencyRoutesFleetInternal2,
+    TestingFleetExt, COLOCATED_EXECUTOR_ID,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::batches::types::{ResolvedRunBatch, RunSpec};
@@ -6544,8 +6545,7 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
             warmth: false,
         }),
     };
-    let held =
-        cairn_core::execution::checks::describe_queued_hold(&[], Some(&account), None).unwrap();
+    let held = cairn_checks::render::describe_queued_hold(&[], Some(&account), None).unwrap();
     let names = account
         .machines
         .iter()
@@ -6553,7 +6553,7 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
         .chain(["kept-off".to_string()]);
     for name in names {
         assert!(held.contains(&name), "{name} in {held}");
-        let standing = cairn_core::execution::checks::describe_machine_standing(&account, &name)
+        let standing = cairn_checks::render::describe_machine_standing(&account, &name)
             .unwrap_or_else(|| panic!("{name} has a standing"));
         assert!(!standing.is_empty(), "{name}");
     }
@@ -6562,7 +6562,7 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
         "{held}"
     );
     assert_eq!(
-        cairn_core::execution::checks::describe_machine_standing(&account, "nowhere"),
+        cairn_checks::render::describe_machine_standing(&account, "nowhere"),
         None
     );
 }

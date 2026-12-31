@@ -12,22 +12,6 @@ use super::evaluator::{evaluate, CompileHoldReason, CompileMatch, Evaluation, La
 use super::store::HoldOrigin;
 
 #[doc(hidden)]
-pub fn hold_line(record: &super::store::HoldRecord) -> Option<String> {
-    let evidence = &record.evidence;
-    Some(
-        CompileHoldReason {
-            merge_base: evidence.merge_base.clone(),
-            observed_commit: evidence.observed_commit.clone(),
-            observation_id: evidence.observation_id.clone(),
-            observation: evidence.observation_uri.clone(),
-            repair: evidence.incident_uri.clone(),
-            fingerprint: serde_json::from_str(&evidence.fingerprint_json).ok()?,
-        }
-        .line(),
-    )
-}
-
-#[doc(hidden)]
 pub fn review_compile_proofs(
     plans: &[CheckPlan],
     checks: &HashMap<String, CheckCommand>,
@@ -315,18 +299,22 @@ impl ReviewCompileGate {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attribute_review_compile(
     orch: &crate::orchestrator::Orchestrator,
-    db: Arc<LocalDb>,
-    job: &str,
-    project: &str,
-    head: &str,
-    attempt: &str,
-    name: &str,
-    input_hash: &str,
-    platform: &str,
-    output: &str,
-    publication: Option<&str>,
-) -> Option<crate::execution::checks::CheckOutcome> {
-    use crate::execution::checks::{compile_failure, reported_cargo_packages, CheckOutcome};
+    red: cairn_checks::host::ReviewCompile<'_>,
+) -> Option<cairn_checks::outcome::CheckOutcome> {
+    let cairn_checks::host::ReviewCompile {
+        db,
+        job_id: job,
+        project_id: project,
+        commit: head,
+        attempt,
+        check_name: name,
+        input_hash,
+        platform,
+        output,
+        publication,
+    } = red;
+    use cairn_checks::failure::{compile_failure, reported_cargo_packages};
+    use cairn_checks::outcome::CheckOutcome;
     let raw = compile_failure(output, |path| Some(path.to_string()))?.fingerprint;
     let packages = reported_cargo_packages(output);
     let coords = crate::execution::checks_turn_end::resolve_job_coords(&db, job)
@@ -650,7 +638,7 @@ pub async fn recheck_compile_holds(
 
 fn held_proof(
     fingerprint_json: &str,
-) -> Option<(crate::execution::checks::CompileFingerprint, LaneProof)> {
+) -> Option<(cairn_checks::failure::CompileFingerprint, LaneProof)> {
     #[derive(serde::Deserialize)]
     struct PlacementProof {
         platforms: BTreeSet<String>,
@@ -672,7 +660,7 @@ pub(super) async fn default_tip_lifts_hold(
     base: &str,
     tip: &str,
     proofs: &HashMap<String, LaneProof>,
-    signature: &crate::execution::checks::CompileFingerprint,
+    signature: &cairn_checks::failure::CompileFingerprint,
 ) -> bool {
     base != tip
         && matches!(

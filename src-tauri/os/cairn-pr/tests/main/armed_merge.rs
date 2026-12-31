@@ -2,14 +2,15 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use cairn_checks::run::result::ManualConfiguredCheckResult;
+use cairn_checks::status::lane::NodeCheckState;
 use cairn_core::execution::cache::{
     record_fresh_check_observation, testing::observation, FreshCheckObservationWrite,
     SealedCheckCoordinate,
 };
 use cairn_core::execution::checks::handoff::HANDOFF;
 use cairn_core::execution::checks::requests::{self, CheckRequestAnswer, Coordinate};
-use cairn_core::execution::checks::ManualConfiguredCheckResult;
-use cairn_core::execution::checks_status::{node_check_statuses_at_head, NodeCheckState};
+use cairn_core::execution::checks_status::node_check_statuses_at_head;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::port::PrPort;
 use cairn_core_base::jj;

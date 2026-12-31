@@ -5088,13 +5088,10 @@ pub(crate) fn render_queued_account(
             age(executor
                 .captured_at_unix_ms
                 .saturating_sub(decline.at_unix_ms)),
-            cairn_core::internal::execution::checks::describe_decline(decline)
+            cairn_checks::render::describe_decline(decline)
         )),
         None => match placement.as_ref().and_then(|account| {
-            cairn_core::internal::execution::checks::describe_machine_standing(
-                account,
-                &executor.name,
-            )
+            cairn_checks::render::describe_machine_standing(account, &executor.name)
         }) {
             Some(standing) => out.push_str(&format!(
                 "- {} has not refused it; where it stands here: {standing}\n",
@@ -5105,14 +5102,10 @@ pub(crate) fn render_queued_account(
     }
     out.push_str(&format!(
         "- What holds it: {}\n",
-        cairn_core::internal::execution::checks::describe_queued_hold(
-            declines,
-            placement.as_ref(),
-            turn.as_ref()
-        )
-        .unwrap_or_else(|| {
-            "nothing yet: no machine has refused it and no placement pass has run".into()
-        })
+        cairn_checks::render::describe_queued_hold(declines, placement.as_ref(), turn.as_ref())
+            .unwrap_or_else(|| {
+                "nothing yet: no machine has refused it and no placement pass has run".into()
+            })
     ));
     out
 }

@@ -664,13 +664,13 @@ mod tests {
             moved_by(&[
                 "src-tauri/os/cairn-core/src/execution/checks/write_wave/durable.rs",
                 "src-tauri/os/cairn-checks/src/inputs.rs",
-                "src-tauri/os/cairn-core/src/execution/wire.rs",
+                "src-tauri/os/cairn-checks/src/run/wire.rs",
                 "src-tauri/cairn-exec/src/lib.rs",
             ]),
             [
                 "os/cairn-core/src/execution/checks/write_wave/durable.rs",
                 "os/cairn-checks/src/inputs.rs",
-                "os/cairn-core/src/execution/wire.rs",
+                "os/cairn-checks/src/run/wire.rs",
             ]
         );
     }
@@ -682,7 +682,7 @@ mod tests {
             "os/cairn-domain/src/project.rs",
             "os/cairn-config/src/project_settings.rs",
             "os/cairn-core/src/execution/checks.rs",
-            "os/cairn-core/src/execution/checks/planning.rs",
+            "os/cairn-checks/src/run/submit.rs",
             "os/cairn-checks/src/board.rs",
             "os/cairn-checks/src/cache.rs",
             "os/cairn-checks/src/cache/observation_write.rs",
@@ -694,10 +694,10 @@ mod tests {
             "os/cairn-checks/src/check_evidence.rs",
             "os/cairn-checks/src/selection.rs",
             "os/cairn-checks/src/inputs.rs",
-            "os/cairn-core/src/execution/impact_slice.rs",
+            "os/cairn-checks/src/run/impact_slice.rs",
             "os/cairn-checks/src/lint_baseline.rs",
             "os/cairn-core/src/execution/checks_turn_end.rs",
-            "os/cairn-core/src/execution/wire.rs",
+            "os/cairn-checks/src/run/wire.rs",
             "os/cairn-db/src/storage/check_transports.rs",
         ] {
             assert!(source_identity::touches_check_semantics(path), "{path}");

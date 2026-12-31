@@ -17,20 +17,20 @@ use cairn_common::executor_protocol::{CellOwnerRef, ExecutorSelector, Publicatio
 use cairn_db::storage::publications::{self as ledger, LegAsset, LegUpdate, NewPublication};
 use serde_json::Value;
 
+use cairn_checks::failure::CheckExecResult;
 use cairn_checks::failure::CheckExecutionFailure;
+use cairn_checks::run::batch::{
+    PlannedCheckBatchItem, PlannedCheckBatchOutcome, PlannedCheckRequest,
+};
+use cairn_checks::run::submit::submit_planned_check;
+use cairn_checks::run::wire::CheckResourceIdentityInput;
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core::config::project_settings::CheckResourceClass;
 use cairn_core::execution::cache::InfraScopes;
-use cairn_core::execution::checks::planning::submit_planned_check;
-use cairn_core::execution::checks::{
-    PlannedCheckBatchItem, PlannedCheckBatchOutcome, PlannedCheckRequest,
-};
-use cairn_core::execution::wire::CheckResourceIdentityInput;
 use cairn_core::internal::execution::seal_workspace_command;
 use cairn_core::internal::fleet::KnownMachinePlatform;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::publication_port::{is_release_version, StartRequest};
-use cairn_core::runs::batches::checks::CheckExecResult;
 use cairn_core::security::RedactionPolicy;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use plan::{LegVerdict, TargetSpec, ALL_TARGETS};
@@ -1640,8 +1640,8 @@ async fn place_leg(
     let outcome = actor
         .placer
         .place(PlannedCheckRequest {
-            producer: cairn_core::execution::checks::CheckProducer::new(
-                cairn_core::execution::checks::CheckConsumer::Requested,
+            producer: cairn_checks::run::batch::CheckProducer::new(
+                cairn_checks::run::batch::CheckConsumer::Requested,
                 &owner_key,
             ),
             project_id: context.project_id.clone(),

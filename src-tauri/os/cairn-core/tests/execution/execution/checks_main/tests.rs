@@ -4,18 +4,18 @@ use cairn_checks::contract::CommitChecksContract;
 use cairn_checks::contract::CommitChecksContractError;
 use cairn_checks::contract::NO_VERDICT_SUPPRESSED;
 use cairn_checks::corroboration;
+use cairn_checks::failure::host_ended_compile_specimens::{
+    COMPILE_ERROR_TAIL, DISK_FULL_TAIL, KILLED_RMCP_TAIL, MIRROR_WRITE_DENIED_TAIL,
+};
+use cairn_checks::failure::CheckFailureKind;
 use cairn_checks::main_ancestry::*;
 use cairn_checks::main_bouts::{self as bouts, short_commit, Bracket, BracketMerge};
 use cairn_checks::main_cadence::*;
 use cairn_checks::main_report::*;
+use cairn_checks::run::execute::execute_adopted_check_item;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::check_parsers::PLAN_AUDIT_EXIT_CODE;
-use cairn_core::execution::checks::execute_adopted_check_item;
-use cairn_core::execution::checks::host_ended_compile_specimens::{
-    COMPILE_ERROR_TAIL, DISK_FULL_TAIL, KILLED_RMCP_TAIL, MIRROR_WRITE_DENIED_TAIL,
-};
-use cairn_core::execution::checks::CheckFailureKind;
 use cairn_core::internal::fleet::{CheckAdoptionsFleetInternal as _, HealthFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
@@ -1273,7 +1273,7 @@ async fn cadence_adoption_omitted_account_before_boot_scan_keeps_durable_repair(
 }
 
 async fn fleet_loss_recovery(pending_bind: bool, removed: bool, before_boot_scan: bool) {
-    use cairn_core::execution::checks::CheckAdoptionRecordingPlan;
+    use cairn_checks::run::batch::CheckAdoptionRecordingPlan;
     use cairn_core::execution::selection::{CheckPlan, CheckScope};
 
     let root = tempfile::tempdir().unwrap();
@@ -1314,8 +1314,8 @@ async fn fleet_loss_recovery(pending_bind: bool, removed: bool, before_boot_scan
         "main:p",
         "main-cadence:p:rust-tests:linux",
         &[],
-        &cairn_core::execution::checks::CheckProducer::new(
-            cairn_core::execution::checks::CheckConsumer::MainCadence,
+        &cairn_checks::run::batch::CheckProducer::new(
+            cairn_checks::run::batch::CheckConsumer::MainCadence,
             &claim.consumer_ref,
         ),
     ))

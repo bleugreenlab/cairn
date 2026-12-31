@@ -1,12 +1,11 @@
 use cairn_checks::check_identity::{EXECUTOR_PROTOCOL_CHECK, EXECUTOR_PROTOCOL_SOURCE};
+use cairn_checks::run::batch::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
+use cairn_checks::run::content::check_transport;
+use cairn_checks::run::snapshot::manual_check_batch_item;
 use cairn_common::executor_protocol::MutationPolicy;
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::cache::InfraScopes;
-use cairn_core::execution::checks::{
-    check_transport, manual::manual_check_batch_item, PlannedCheckBatchItem,
-    PlannedCheckBatchRequest,
-};
 use cairn_core::execution::inputs::{ResolvedInputs, TreeSnapshot};
 use cairn_core::execution::selection::plan_checks;
 use cairn_core_base::jj::GraphFileChange;
@@ -39,7 +38,7 @@ fn a_parked_check_never_ages_out_of_its_queue() {
 fn manual_check_wire(
     check_name: &str,
     transport: ContentTransport,
-) -> cairn_core::execution::wire::CheckBatchWire {
+) -> cairn_checks::run::wire::CheckBatchWire {
     let command = if check_name == "rust-tests" {
         "bun run test:rust:full"
     } else {
@@ -78,8 +77,8 @@ fn manual_check_wire(
     };
     let request = PlannedCheckBatchRequest {
         project_caches: None,
-        producer: cairn_core::execution::checks::CheckProducer::new(
-            cairn_core::execution::checks::CheckConsumer::Write,
+        producer: cairn_checks::run::batch::CheckProducer::new(
+            cairn_checks::run::batch::CheckConsumer::Write,
             "job",
         ),
         project_id: "project".into(),
@@ -106,7 +105,7 @@ fn manual_check_wire(
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
     };
-    cairn_core::execution::wire::build_check_batch_wire(
+    cairn_checks::run::wire::build_check_batch_wire(
         &request,
         "request".into(),
         "attempt".into(),

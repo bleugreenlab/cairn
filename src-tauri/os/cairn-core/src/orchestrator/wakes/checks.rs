@@ -1,8 +1,7 @@
-use crate::execution::checks_settlement::{
-    node_checks_settlement, node_checks_settlement_at_head, ChecksSnapshot,
-};
+use crate::execution::checks_settlement::{node_checks_settlement, node_checks_settlement_at_head};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
+use cairn_checks::status::settlement::ChecksSnapshot;
 use cairn_db::storage::RowExt;
 
 use super::routing::route_wake;
@@ -33,7 +32,7 @@ pub fn format_checks_settled_message(label: &str, uri: &str, snapshot: &ChecksSn
 
 fn push_settlement_body(out: &mut String, snapshot: &ChecksSnapshot) {
     let verdictless = match &snapshot.settlement {
-        crate::execution::checks_settlement::Settlement::Settled { verdictless }
+        cairn_checks::status::settlement::Settlement::Settled { verdictless }
             if !verdictless.is_empty() =>
         {
             Some(verdictless)
@@ -251,9 +250,10 @@ impl HandoffSettlement {
     pub fn of(snapshot: &ChecksSnapshot) -> Self {
         let mut lanes = snapshot.clone();
         for status in &mut lanes.statuses {
-            status.notice = status.notice.take().and_then(|notice| {
-                crate::execution::checks_status::without_earlier_build_note(&notice)
-            });
+            status.notice = status
+                .notice
+                .take()
+                .and_then(|notice| cairn_checks::status::lane::without_earlier_build_note(&notice));
         }
         let mut body = String::new();
         push_settlement_body(&mut body, &lanes);
@@ -688,10 +688,10 @@ pub enum ChecksSubscribeOutcome {
 }
 
 #[doc(hidden)]
-pub fn immediate_fire(settlement: &crate::execution::checks_settlement::Settlement) -> bool {
+pub fn immediate_fire(settlement: &cairn_checks::status::settlement::Settlement) -> bool {
     matches!(
         settlement,
-        crate::execution::checks_settlement::Settlement::Settled { verdictless }
+        cairn_checks::status::settlement::Settlement::Settled { verdictless }
             if verdictless.is_empty()
     )
 }
@@ -862,7 +862,7 @@ fn spawn_verdictless_confirm(orch: &Orchestrator, target_job_id: &str, label: &s
         let orch = confirming;
         async move {
             tokio::time::sleep(std::time::Duration::from_millis(
-                crate::execution::checks_settlement::VERDICTLESS_DWELL_MS as u64,
+                cairn_checks::status::settlement::VERDICTLESS_DWELL_MS as u64,
             ))
             .await;
             let snapshot = match node_checks_settlement(&orch, &target_job_id, None).await {

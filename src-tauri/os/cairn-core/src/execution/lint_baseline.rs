@@ -3,7 +3,8 @@ use cairn_config::project_settings::ChecksContract;
 use cairn_core_base::storage::LocalDb;
 use std::sync::Arc;
 
-fn in_tree_contract(
+#[doc(hidden)]
+pub fn in_tree_contract(
     source: &LintBaselineSource<'_>,
     db: &LocalDb,
     project_id: &str,
@@ -23,17 +24,6 @@ fn in_tree_contract(
     )
     .map(|sealed| sealed.contract)
     .ok_or_else(|| "the base declares no readable checks contract".to_string())
-}
-
-pub(crate) fn lint_baseline_keys<'n>(
-    source: &LintBaselineSource<'_>,
-    db: &Arc<LocalDb>,
-    project_id: &str,
-    checks: impl IntoIterator<Item = &'n str>,
-) -> Option<LintBaselineKeys> {
-    cairn_checks::lint_baseline::lint_baseline_keys(source, project_id, checks, || {
-        in_tree_contract(source, db, project_id)
-    })
 }
 
 pub(crate) fn lint_baseline_for<'n>(

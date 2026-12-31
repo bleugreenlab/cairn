@@ -976,8 +976,7 @@ pub(super) async fn bounded_candidate_is_due(
     let check = loaded
         .as_ref()
         .and_then(|loaded| loaded.contract.checks.get(&candidate.check_name));
-    if candidate.failure_kind
-        == crate::execution::checks::CheckFailureKind::ConfigUnreadable.as_str()
+    if candidate.failure_kind == cairn_checks::failure::CheckFailureKind::ConfigUnreadable.as_str()
     {
         return Ok(check.is_some()
             && (loaded
@@ -989,7 +988,7 @@ pub(super) async fn bounded_candidate_is_due(
                     .is_ok()));
     }
     if candidate.failure_kind
-        == crate::execution::checks::CheckFailureKind::UnknownExecutorName.as_str()
+        == cairn_checks::failure::CheckFailureKind::UnknownExecutorName.as_str()
     {
         return Ok(check.is_some_and(|check| {
             cairn_checks::check_placement::unknown_executor_name_warning(
@@ -999,13 +998,13 @@ pub(super) async fn bounded_candidate_is_due(
             .is_none()
         }));
     }
-    if candidate.failure_kind == crate::execution::checks::CheckFailureKind::NotPlaceable.as_str() {
+    if candidate.failure_kind == cairn_checks::failure::CheckFailureKind::NotPlaceable.as_str() {
         return Ok(check.is_some_and(|check| {
             orch.fleet
                 .unplaceable_reason(
                     check.executor.as_ref(),
                     &crate::execution::check_identity::verdict_platforms(check),
-                    &crate::execution::wire::declared_cross_verdict_targets(check),
+                    &cairn_checks::run::wire::declared_cross_verdict_targets(check),
                 )
                 .is_none()
         }));
@@ -1018,10 +1017,10 @@ pub(super) async fn bounded_candidate_is_due(
         .as_ref()
         .and_then(|loaded| loaded.workspace_policy.as_ref());
     let capacity =
-        candidate.failure_kind == crate::execution::checks::CheckFailureKind::Capacity.as_str();
+        candidate.failure_kind == cairn_checks::failure::CheckFailureKind::Capacity.as_str();
     let occupancy = capacity
         .then(|| {
-            crate::execution::checks::review_placement_occupancy(
+            cairn_checks::run::placement::review_placement_occupancy(
                 orch,
                 &coords.project_id,
                 &coords.repository_path,
@@ -1093,7 +1092,7 @@ pub(super) async fn bounded_candidate_is_due(
     }
     if let Some(occupancy) = occupancy.as_ref() {
         if failure.substrate_shape
-            != Some(crate::execution::checks::SubstrateFailureShape::CommandPreempted)
+            != Some(cairn_checks::failure::SubstrateFailureShape::CommandPreempted)
         {
             return Ok(capacity_relief_is_due(occupancy));
         }

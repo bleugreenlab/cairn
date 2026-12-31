@@ -58,9 +58,9 @@ fn an_unarmed_own_checks_wait_names_the_wake_and_the_next_turn() {
 
 #[test]
 fn a_settled_resume_carries_the_verdict_the_lanes_and_the_gaps() {
-    use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
-    use cairn_core::messages::delivery::HeadTurn;
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
 
     let lane = |name: &str, state: NodeCheckState| NodeCheckStatus {
         observation_id: None,

@@ -1,4 +1,5 @@
 use super::*;
+use cairn_checks::run::batch::PureVerdictBatchItem;
 use tokio::sync::oneshot;
 
 fn claim(consumer: &str, state: &str) -> store::Claim {

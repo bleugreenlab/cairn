@@ -1,9 +1,9 @@
+use cairn_checks::failure::CheckExecResult;
 use cairn_checks::failure::{CheckExecutionFailure, SubstrateFailureShape};
 use cairn_common::executor_protocol::{
     MachineRole, PlacementWorkClass, PublicationCustody, PublicationKind, PublishIsolationVerdict,
 };
 use cairn_core::internal::fleet::KnownMachinePlatform;
-use cairn_core::runs::batches::checks::CheckExecResult;
 use serde_json::Value;
 
 // WHY: `scripts/publish-leg.ts` emits this stdout marker.

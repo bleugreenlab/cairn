@@ -6,13 +6,17 @@ mod tests;
 use cairn_checks::board::LaneProgress;
 use cairn_checks::check_identity::{check_input_hashes_under_semantics, ChangeBasis};
 use cairn_checks::contract::CommitChecksContract;
+use cairn_checks::status::lane::{
+    lane_existence, test_status, NodeCheckState, NodeCheckStatus, WaveCadence,
+};
+use cairn_checks::status::range::{
+    current_verdict_rows, earlier_semantics_keys, project_compile_holds, rows_by_name,
+};
 use cairn_config::project_source::ConfigRevision;
 use cairn_core::execution::cache::OwnedHeadVerdictKeys;
 use cairn_core::execution::checks_status::{
-    assemble_statuses, check_wake_body, current_verdict_rows, earlier_semantics_keys,
-    lane_existence, node_check_statuses, node_check_statuses_at_head, project_compile_holds,
-    projection_testing, rows_by_name, test_status, LaneVerdicts, NodeCheckState, NodeCheckStatus,
-    WaveCadence,
+    assemble_statuses, check_wake_body, node_check_statuses, node_check_statuses_at_head,
+    projection_testing, LaneVerdicts,
 };
 use cairn_core::execution::checks_turn_end::WavePlan;
 use cairn_core::execution::inputs::{ResolvedInputs, TreeSnapshot};
@@ -121,12 +125,12 @@ mod absent_contract_tests {
 pub(crate) mod complete_input_projection_tests {
     use super::projection_testing::{Fixture, TOOLS};
     use super::*;
-    use cairn_core::execution::checks_settlement::{classify, owes_a_review_wave, ChecksSnapshot};
+    use cairn_checks::status::settlement::HeadTurn;
+    use cairn_checks::status::settlement::{classify, owes_a_review_wave, ChecksSnapshot};
     use cairn_core::execution::gates::vocabulary::{
         check_verdict_evidence, CheckVerdictCoordinate, CheckVerdictScope, GateOutcome,
     };
     use cairn_core::execution::inputs::fixtures::TreeFixture;
-    use cairn_core::messages::delivery::HeadTurn;
 
     const ADDED: &str = "src-tauri/turso_migrations/0292_branch.sql";
 
@@ -677,7 +681,7 @@ pub(crate) mod complete_input_projection_tests {
     #[tokio::test]
     async fn a_verdict_an_earlier_build_recorded_at_the_head_answers_it_after_a_rebuild() {
         use cairn_checks::check_identity::check_platform_identity;
-        use cairn_core::execution::checks::check_toolchain_identity;
+        use cairn_checks::check_identity::check_toolchain_identity;
         let record = |f: &Fixture,
                       at: &OwnedHeadVerdictKeys,
                       passed: bool,
@@ -1079,7 +1083,7 @@ pub(crate) mod complete_input_projection_tests {
             .await
             .unwrap()
             .first()
-            .and_then(cairn_core::execution::checks_base_compile::review::hold_line)
+            .and_then(cairn_checks::compile_hold::hold_line)
             .expect("the hold renders a line");
 
         let wake = wake_agreeing_with_checks(&f).await;

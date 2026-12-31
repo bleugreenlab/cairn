@@ -11,6 +11,7 @@ homepage = "https://cairn.computer"
 cairn-checkenv = { path = "../cairn-checkenv" }
 cairn-common = { path = "../cairn-common" }
 cairn-config = { path = "../cairn-config" }
+cairn-checks = { path = "../cairn-checks" }
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-db = { path = "../cairn-db" }

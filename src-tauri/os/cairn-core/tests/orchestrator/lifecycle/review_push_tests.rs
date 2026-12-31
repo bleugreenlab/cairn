@@ -51,27 +51,23 @@ async fn later_requester_that_wins_single_flight_becomes_the_durable_current_own
 }
 
 fn waited_on_lanes(
-    lanes: &[(
-        &str,
-        cairn_core::execution::checks_status::NodeCheckState,
-        &str,
-    )],
-) -> cairn_core::execution::checks_settlement::ChecksSnapshot {
+    lanes: &[(&str, cairn_checks::status::lane::NodeCheckState, &str)],
+) -> cairn_checks::status::settlement::ChecksSnapshot {
     let statuses: Vec<_> = lanes
         .iter()
         .map(|(name, state, when)| {
             let mut status =
-                cairn_core::execution::checks_status::test_status(name, "advisory", when, *state);
+                cairn_checks::status::lane::test_status(name, "advisory", when, *state);
             status.job_id = "j-prod".to_string();
             status
         })
         .collect();
-    let settlement = cairn_core::execution::checks_settlement::classify(
+    let settlement = cairn_checks::status::settlement::classify(
         &statuses,
-        cairn_core::messages::delivery::HeadTurn::Idle,
+        cairn_checks::status::settlement::HeadTurn::Idle,
         false,
     );
-    cairn_core::execution::checks_settlement::ChecksSnapshot {
+    cairn_checks::status::settlement::ChecksSnapshot {
         statuses,
         settlement,
         terminal_reason: None,
@@ -83,7 +79,7 @@ fn waited_on_lanes(
 
 #[tokio::test]
 async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave() {
-    use cairn_core::execution::checks_status::NodeCheckState;
+    use cairn_checks::status::lane::NodeCheckState;
     let db = test_db().await;
     seed(&db, "initial").await;
     attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
@@ -104,7 +100,7 @@ async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave()
 
 #[tokio::test]
 async fn waiting_on_a_verdictless_write_lane_arms_nothing() {
-    use cairn_core::execution::checks_status::NodeCheckState;
+    use cairn_checks::status::lane::NodeCheckState;
     let db = test_db().await;
     seed(&db, "initial").await;
     attach_build_topology(&db, "j-prod", NodeRole::Builder).await;

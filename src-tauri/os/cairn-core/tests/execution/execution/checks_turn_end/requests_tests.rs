@@ -47,7 +47,7 @@ fn review_contract() -> String {
 }
 
 fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOutcome {
-    let toolchain = cairn_core::execution::checks::check_toolchain_identity();
+    let toolchain = cairn_checks::check_identity::check_toolchain_identity();
     let item = ProcessBatchItemOutcome {
         teardown: None,
         header: header.into(),
@@ -580,7 +580,7 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_them() {
-    use cairn_core::execution::checks::planning::SUBMISSION_GATES;
+    use cairn_checks::run::submit::SUBMISSION_GATES;
     use cairn_core::execution::checks::requests::{driving_for_test, pin_bump_requests_at};
     use cairn_core::internal::orchestrator::base_advance::preparation::testing::{
         harness, BRANCH, JOB,

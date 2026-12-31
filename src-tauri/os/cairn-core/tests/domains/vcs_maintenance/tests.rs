@@ -470,7 +470,7 @@ mod pass {
         fx.create_ref("refs/cairn/checks/finished");
         fx.create_ref("refs/cairn/checks/held-by-a-batch");
         git(&fx.repo, &["pack-refs", "--all"]);
-        cairn_core::execution::checks::hold_check_ref("refs/cairn/checks/held-by-a-batch");
+        cairn_checks::run::refs::hold_check_ref("refs/cairn/checks/held-by-a-batch");
         fx.create_ref("refs/cairn/checks/just-written");
 
         fx.issue_with_job(1, "job-open", "backlog", None).await;
@@ -639,7 +639,7 @@ mod pass {
         fx.create_ref("refs/cairn/checks/left-behind");
         fx.create_ref("refs/cairn/checks/recovery-held-by-a-batch");
         git(&fx.repo, &["pack-refs", "--all"]);
-        cairn_core::execution::checks::hold_check_ref("refs/cairn/checks/recovery-held-by-a-batch");
+        cairn_checks::run::refs::hold_check_ref("refs/cairn/checks/recovery-held-by-a-batch");
         fx.create_ref("refs/cairn/checks/recovery-just-written");
         set_prune_confirmed(&fx.orch.db.local, "p-refs", &fx.project.store, false)
             .await

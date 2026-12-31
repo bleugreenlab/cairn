@@ -832,10 +832,8 @@ pub async fn file_open(
         requirements: Default::default(),
     };
     let encoded = stored::encode(&filing)?;
-    use cairn_core::execution::checks::{
-        requests::{file_check_request, CheckRequestSpec},
-        CheckConsumer,
-    };
+    use cairn_checks::run::batch::CheckConsumer;
+    use cairn_core::execution::checks::requests::{file_check_request, CheckRequestSpec};
     if let Err(why) = file_contribution_checks(
         orch,
         &cut.project_id,
@@ -955,10 +953,8 @@ pub async fn file_contribution_checks(
     head: &str,
     policy: &cairn_config::project_settings::ContributionSettings,
 ) -> Result<(), String> {
-    use cairn_core::execution::checks::{
-        requests::{file_check_request, CheckRequestSpec},
-        CheckConsumer,
-    };
+    use cairn_checks::run::batch::CheckConsumer;
+    use cairn_core::execution::checks::requests::{file_check_request, CheckRequestSpec};
     for check in &policy.checks {
         let suite = format!(
             "{}{}",

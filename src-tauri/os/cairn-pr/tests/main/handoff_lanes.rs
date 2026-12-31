@@ -148,7 +148,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                     .unwrap();
                 assert_eq!(
                     lane.state,
-                    cairn_core::execution::checks_status::NodeCheckState::Passed,
+                    cairn_checks::status::lane::NodeCheckState::Passed,
                     "{} at {}: the request keyed {} ({lane:?})",
                     request.suite,
                     short(&head),
@@ -276,12 +276,12 @@ const RUST_TESTS_LANE: RelatedLane = RelatedLane {
 };
 
 fn related_wave_fixture(manual_first: bool, lane: RelatedLane) {
+    use cairn_checks::run::batch::CheckConsumer;
     use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, ProcessBatchItemOutcome};
     use cairn_common::wire_vocabulary::CellPriority;
     use cairn_core::execution::checks::manual::{
         classify_manual_check_revision, resolve_manual_check_contract_snapshot,
     };
-    use cairn_core::execution::checks::CheckConsumer;
     use cairn_core::execution::checks_turn_end::TURN_END_EFFECTIVE_ENV;
     use cairn_fleet::check_declaration::RequestedSelection;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -716,7 +716,8 @@ async fn run_related_review_wave(f: &Fixture, suite: &str, key: &str) {
 }
 
 async fn assert_related_head_passes(f: &Fixture, suite: &str, expected_key: &str) {
-    use cairn_core::execution::checks_status::{node_check_statuses_at_head, NodeCheckState};
+    use cairn_checks::status::lane::NodeCheckState;
+    use cairn_core::execution::checks_status::node_check_statuses_at_head;
 
     let head = &f.agent;
     let statuses = node_check_statuses_at_head(&f.orch, "j", head)

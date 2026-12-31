@@ -31,8 +31,11 @@ pub mod platform_gaps;
 pub mod render;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod retry_probe;
+pub mod run;
 pub mod selection;
+pub mod status;
 pub mod verdict;
+pub mod write_wave;
 
 #[cfg(test)]
 ctor::declarative::ctor! {

@@ -1,9 +1,9 @@
+use cairn_checks::run::delivery::active_build_service_failure;
 use cairn_common::executor_protocol::CompileCacheState;
 use cairn_config::build_services::{
     cell_build_root, managed_build_roots, BuildServiceConfig, ReadyProbe, Templates,
 };
 use cairn_core::config::build_services::{canonical_path, target_grant_glob};
-use cairn_core::execution::checks::failure::active_build_service_failure;
 use cairn_core::internal::orchestrator::{self, build_services::*, Orchestrator};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::sandbox;
@@ -2551,5 +2551,5 @@ async fn a_stale_grant_never_refuses_check_dispatch() {
         snapshot.runtime.grant_stale.is_some(),
         "the fixture must be the stale-grant state: {snapshot:?}"
     );
-    assert_eq!(active_build_service_failure(&snapshot), None);
+    assert_eq!(active_build_service_failure(&snapshot.report()), None);
 }

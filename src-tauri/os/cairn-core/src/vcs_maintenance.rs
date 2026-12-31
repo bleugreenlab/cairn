@@ -1702,7 +1702,7 @@ fn unheld_check_refs(git_dir: &Path, checks: Vec<RefTarget>, now: SystemTime) ->
     checks
         .into_iter()
         .filter(|target| {
-            !crate::execution::checks::check_ref_is_held(&target.name)
+            !cairn_checks::run::refs::check_ref_is_held(&target.name)
                 && ref_older_than(git_dir, &target.name, now - CHECK_REF_GRACE)
         })
         .collect()

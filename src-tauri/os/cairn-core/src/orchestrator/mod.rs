@@ -1184,7 +1184,7 @@ pub struct TurnEndCheckRuntimeStatus {
     pub request_ids: HashMap<String, String>,
     pub attempt_id: String,
     pub planned_at_unix_ms: u64,
-    pub board: Option<crate::execution::checks::CheckStatusBoard>,
+    pub board: Option<cairn_checks::board::CheckStatusBoard>,
     pub submitted_at_unix_ms: Option<u64>,
 }
 
@@ -1289,7 +1289,7 @@ impl TurnEndCancel {
     }
 
     #[doc(hidden)]
-    pub fn set_wave_board(&self, board: crate::execution::checks::CheckStatusBoard) {
+    pub fn set_wave_board(&self, board: cairn_checks::board::CheckStatusBoard) {
         if let Ok(mut status) = self.inner.status.lock() {
             if let Some(status) = status.as_mut() {
                 status.board = Some(board);
@@ -1572,10 +1572,10 @@ pub struct Orchestrator {
     pub main_cadence: Arc<Mutex<cairn_checks::main_cadence::CadenceSlots>>,
     pub(crate) artifact_revisions: Arc<crate::execution::artifact_revisions::RevisionDeliveries>,
     write_checks_in_flight: Arc<Mutex<HashMap<String, usize>>>,
-    pub lane_claims: Arc<crate::execution::lane_claims::LaneClaims>,
+    pub lane_claims: Arc<cairn_checks::run::lane_claims::LaneClaims>,
     #[doc(hidden)]
     pub late_write_checks: Arc<crate::execution::late_write_checks::LateWriteChecks>,
-    pub write_wave_boards: Arc<crate::execution::checks::WriteWaveBoards>,
+    pub write_wave_boards: Arc<cairn_checks::board::WriteWaveBoards>,
     #[doc(hidden)]
     pub node_check_status_cache: Arc<crate::execution::checks_status::NodeCheckStatusCache>,
     pr_refresh_cache: Arc<

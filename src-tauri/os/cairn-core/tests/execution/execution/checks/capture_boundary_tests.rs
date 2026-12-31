@@ -1,6 +1,9 @@
 #[test]
 fn no_stage_after_the_capture_resolves_a_name_again() {
-    let source = include_str!("../../../../src/execution/checks/manual.rs");
+    let source = concat!(
+        include_str!("../../../../src/execution/checks/manual.rs"),
+        include_str!("../../../../../cairn-checks/src/run/execute.rs"),
+    );
     // WHY: Anchor at line start so this source scan cannot match its own quoted markers.
     let body = |start: &str| {
         source

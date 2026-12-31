@@ -1,10 +1,10 @@
 use super::purpose::{PurposeAdmissionGuard, PurposeGate};
 use super::{
     check_index_from_stream_id, output_guard, purpose, register_manual_check_publications,
-    CoalescedDelivery, CoalescedSubscriber, CoalescedWaitError, Fleet, PureVerdictBatchItem,
-    RequestIdentity,
+    CoalescedDelivery, CoalescedSubscriber, CoalescedWaitError, Fleet, RequestIdentity,
 };
 use crate::fleet::*;
+use cairn_checks::run::batch::PureVerdictBatchItem;
 use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, CellUnavailableReason, ExecutorMessage, MutationPolicy, ProcessBatch,
     ProcessBatchItem, ProcessSandboxMode,

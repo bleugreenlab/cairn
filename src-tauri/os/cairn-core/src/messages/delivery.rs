@@ -5,6 +5,7 @@ pub use cairn_attention::direct::{
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
+use cairn_checks::status::settlement::HeadTurn;
 use cairn_core_base::routing::{owning_db_for_job, owning_db_for_run};
 use cairn_core_base::storage::{run_db_blocking, DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -341,30 +342,6 @@ fn is_self_suspend_reason(reason: &str) -> bool {
 pub(crate) enum DirectQueueDisposition {
     QueuedOrPresent,
     Undeliverable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum HeadTurn {
-    Idle,
-    Live,
-    SelfSuspended,
-}
-
-impl HeadTurn {
-    #[doc(hidden)]
-    pub fn mid_work_reason(self) -> Option<&'static str> {
-        match self {
-            HeadTurn::Idle => None,
-            HeadTurn::Live => Some("its head turn is still live (the agent already resumed)"),
-            HeadTurn::SelfSuspended => Some("it is self-suspended on its own pending work"),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn is_self_suspended(self) -> bool {
-        matches!(self, HeadTurn::SelfSuspended)
-    }
 }
 
 #[doc(hidden)]

@@ -1,4 +1,8 @@
 use cairn_checks::board::CheckStatusBoard;
+use cairn_checks::failure::CheckFailureKind;
+use cairn_checks::outcome::CheckOutcome;
+use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+use cairn_checks::status::wake::CancelledLane;
 use cairn_common::executor_protocol::{
     ActiveCellRequest, CellCheckoutKind, CellCommandClass, CellOccupancy, CellOwnerRef,
     CellResidency, OwnerDeathPolicy, PersistentCellLifecycle, PersistentCellState,
@@ -6,9 +10,6 @@ use cairn_common::executor_protocol::{
     ResourceReservation,
 };
 use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
-use cairn_core::execution::checks::CheckFailureKind;
-use cairn_core::execution::checks::CheckOutcome;
-use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
 use cairn_core::execution::checks_turn_end::*;
 use cairn_core::execution::inputs::ResolvedInputs;
 use cairn_core::execution::inputs::TreeSnapshot;
@@ -1333,12 +1334,12 @@ async fn infrastructure_churn_beside_a_fixed_genuine_red_wakes_once() {
     );
 }
 
-use cairn_core::execution::checks_status::WaveCadence;
+use cairn_checks::status::lane::WaveCadence;
 
 #[test]
 fn checks_and_pr_lane_lines_keep_machine_and_slot() {
     use cairn_checks::board::{LaneProgress, LANE_SUMMARY_CHARS};
-    use cairn_core::execution::checks_settlement::{ChecksSnapshot, Moving, Settlement};
+    use cairn_checks::status::settlement::{ChecksSnapshot, Moving, Settlement};
     let reason = "every eligible machine is provisioning another cell for this project";
     let refusals = (0..10)
         .map(|n| format!("linux-{n}: no announced room fits: needs 39 GiB (room #{n})"))
@@ -1882,7 +1883,7 @@ async fn durability_group_fixture_with_names(
                 cairn_core::execution::check_identity::verdict_environment_names(&configured);
             plan.verdict_runtime = cairn_core::execution::check_identity::expected_verdict_runtime(
                 &cairn_core::execution::check_identity::verdict_runtime(&configured),
-                cairn_core::execution::checks::check_toolchain_identity(),
+                cairn_checks::check_identity::check_toolchain_identity(),
             );
             (plan, input)
         })
@@ -1929,20 +1930,18 @@ async fn durability_group_fixture_with_names(
     (std::sync::Arc::new(recorder), log_dir)
 }
 
-fn durability_group_result() -> cairn_core::execution::checks::CheckGroupResults {
+fn durability_group_result() -> cairn_checks::run::batch::CheckGroupResults {
     std::collections::HashMap::from([(
         1,
-        Ok(
-            cairn_core::internal::runs::batches::checks::CheckExecResult {
-                exit_code: Some(0),
-                output: "completed bytes\n".into(),
-                timed_out: false,
-                duration_ms: Some(7),
-                provenance: None,
-                publication: None,
-                unapplied_changes: Vec::new(),
-            },
-        ),
+        Ok(cairn_checks::failure::CheckExecResult {
+            exit_code: Some(0),
+            output: "completed bytes\n".into(),
+            timed_out: false,
+            duration_ms: Some(7),
+            provenance: None,
+            publication: None,
+            unapplied_changes: Vec::new(),
+        }),
     )])
 }
 
@@ -2052,7 +2051,7 @@ async fn durability_group_dropping_callback_keeps_received_result_and_previous_l
         "completed bytes\n"
     );
     let (plan, input) = &recorder.plans[1];
-    assert!(cairn_core::execution::checks::reusable_verdict_for_plan(
+    assert!(cairn_checks::cache::reusable_verdict_for_plan(
         recorder.db.clone(),
         "p",
         &recorder.governing_revision,
@@ -2338,7 +2337,7 @@ async fn a_member_recorded_as_it_finishes_is_not_recorded_again_with_its_group()
         &["fast-a", "slow", "fast-b"],
     )
     .await;
-    let complete = cairn_core::execution::checks::complete_each_member_once(recorder.callback());
+    let complete = cairn_checks::run::submit::complete_each_member_once(recorder.callback());
     let member = || durability_group_result().remove(&1).unwrap();
 
     complete(&std::collections::HashMap::from([(0, member())])).await;
@@ -2380,7 +2379,7 @@ async fn a_member_whose_early_write_failed_is_recorded_with_its_group() {
     };
     let (recorder, _logs) =
         durability_group_fixture_with_names(steps, &["fast-a", "slow", "fast-b"]).await;
-    let complete = cairn_core::execution::checks::complete_each_member_once(recorder.callback());
+    let complete = cairn_checks::run::submit::complete_each_member_once(recorder.callback());
     let member = || durability_group_result().remove(&1).unwrap();
 
     let unrecorded = complete(&std::collections::HashMap::from([(0, member())])).await;

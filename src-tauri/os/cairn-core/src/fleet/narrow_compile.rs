@@ -165,7 +165,7 @@ pub(super) async fn batch_compile_closures(
     let (store, commit) = (store.to_path_buf(), commit.to_string());
     let (items, declaration) = (items.to_vec(), declaration.clone());
     let classified = tokio::task::spawn_blocking(move || {
-        let jj = crate::execution::checks::immutable_read_jj(&jj, &store, &[commit.as_str()])?;
+        let jj = cairn_checks::run::content::immutable_read_jj(&jj, &store, &[commit.as_str()])?;
         let entries = cairn_core_base::jj::tree_entries(&jj, &store, &commit)?;
         let blobs = TreeBlobs {
             jj: &jj,

@@ -1174,6 +1174,7 @@ version = "0.14.16"
 dependencies = [
  "cairn-cfg-gates",
  "cairn-checkenv",
+ "cairn-codec",
  "cairn-common",
  "cairn-config",
  "cairn-core-base",
@@ -1181,13 +1182,16 @@ dependencies = [
  "cairn-domain",
  "cairn-fleet",
  "cairn-platform",
+ "cairn-procmem",
  "cairn-uri",
  "cairn-vcs",
  "chrono",
  "ctor",
+ "futures-util",
  "globset",
  "json5",
  "log",
+ "nix 0.29.0",
  "regex",
  "serde",
  "serde_json",
@@ -1196,6 +1200,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
 ]
 
@@ -2371,6 +2376,7 @@ version = "0.14.16"
 dependencies = [
  "async-trait",
  "cairn-checkenv",
+ "cairn-checks",
  "cairn-common",
  "cairn-config",
  "cairn-core",

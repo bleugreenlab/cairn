@@ -1,15 +1,14 @@
 use super::adoption_tests::{assert_no_release, batch_item, boot, claim, result, HeldConflict};
 use cairn_checks::retry_probe::observe_retry;
-use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, RepositoryLocator};
-use cairn_core::execution::cache::InfraScopes;
-use cairn_core::execution::checks::failure::check_result_from_delivery;
-use cairn_core::execution::checks::manual::{
-    execute_check_contract, resolve_check_contract_at_commit, CheckRunProducer, CheckRunTarget,
-};
-use cairn_core::execution::checks::planning::{run_planned_checks_with_board, CheckRunCommit};
-use cairn_core::execution::checks::{
+use cairn_checks::run::batch::{
     CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckProducer,
 };
+use cairn_checks::run::delivery::check_result_from_delivery;
+use cairn_checks::run::execute::{execute_check_contract, CheckRunProducer};
+use cairn_checks::run::runner::{run_planned_checks_with_board, CheckRunCommit};
+use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, RepositoryLocator};
+use cairn_core::execution::cache::InfraScopes;
+use cairn_core::execution::checks::manual::{resolve_check_contract_at_commit, CheckRunTarget};
 use cairn_core::internal::fleet::{
     ColocatedFleetExt as _, DispatchFleetExt as _, DispatchFleetInternal as _, HealthFleetExt as _,
     TestingFleetExt as _,

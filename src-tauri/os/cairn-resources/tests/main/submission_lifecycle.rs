@@ -786,7 +786,7 @@ fn passed(
     let mut outcome = cairn_core::internal::execution::checks::requests::testing::passed_batch(
         request, header, generation,
     );
-    let toolchain = cairn_core::internal::execution::checks::check_toolchain_identity().to_string();
+    let toolchain = cairn_checks::check_identity::check_toolchain_identity().to_string();
     if let CellOutcome::Completed {
         output, metadata, ..
     } = &mut outcome

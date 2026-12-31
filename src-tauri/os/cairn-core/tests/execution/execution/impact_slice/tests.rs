@@ -282,8 +282,8 @@ fn lane_with_env(
     };
     let batch = PlannedCheckBatchRequest {
         project_caches: None,
-        producer: cairn_core::execution::checks::CheckProducer::new(
-            cairn_core::execution::checks::CheckConsumer::Write,
+        producer: cairn_checks::run::batch::CheckProducer::new(
+            cairn_checks::run::batch::CheckConsumer::Write,
             "job",
         ),
         project_id: "project".into(),

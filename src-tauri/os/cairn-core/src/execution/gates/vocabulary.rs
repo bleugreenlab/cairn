@@ -16,17 +16,18 @@ use crate::execution::check_identity::{
     workspace_input_hash, workspace_inputs_reusable, CHECK_RESULT_SCHEMA_VERSION,
 };
 use crate::execution::check_parsers::ParsedCheckResult;
-use crate::execution::checks::{
-    check_platform_identity, check_toolchain_identity, is_base_relative,
-    load_checks_contract_at_commit, replan_one_check, ChangeBasis, CheckChange,
-};
+use crate::execution::checks::load_checks_contract_at_commit;
 use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
 use crate::execution::selection::{related_check_command, whole_suite_command};
 use crate::issues::relations::{canonicalize_issue_uri, resolve_issue_uri};
 use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
 use crate::routes::{value_matches, FieldKind, TriggerClause};
+use cairn_checks::check_identity::{
+    check_platform_identity, check_toolchain_identity, is_base_relative, ChangeBasis, CheckChange,
+};
 use cairn_checks::contract::CommitChecksContract;
+use cairn_checks::selection::replan_one_check;
 use cairn_core_base::jj::JjEnv;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
@@ -1745,7 +1746,7 @@ async fn check_verdict_coordinate(
             )
             .ok();
             if judged_against_base {
-                base_entries = crate::execution::checks::key_base_entries(
+                base_entries = cairn_checks::run::content::key_base_entries(
                     &checks,
                     &jj,
                     &coordinate_repository,

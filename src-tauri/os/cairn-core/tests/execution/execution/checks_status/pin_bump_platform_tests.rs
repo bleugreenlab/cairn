@@ -1,7 +1,7 @@
+use cairn_checks::status::lane::NodeCheckState;
 use cairn_core::execution::checks::requests::{self, Coordinate, PIN_BUMP_CADENCE};
 use cairn_core::execution::checks_settlement::{node_checks_settlement_reading, TurnReading};
 use cairn_core::execution::checks_status::projection_testing::{submitted_node, HeadConfig};
-use cairn_core::execution::checks_status::*;
 use cairn_core::execution::checks_turn_end::{render_turn_end_checks_section, PlacementDetail};
 
 use cairn_core::internal::runs::durable_suspend::{

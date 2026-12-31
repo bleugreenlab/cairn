@@ -1,3 +1,7 @@
+use cairn_checks::run::batch::{
+    CheckConsumer, CheckProducer, PlannedCheckBatchItem, PlannedCheckBatchOutcome,
+    PlannedCheckRequest,
+};
 use cairn_common::executor_protocol::{CellOwnerRef, MutationPolicy};
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core::execution::checks::requests::planned::{
@@ -10,10 +14,6 @@ use cairn_core::execution::checks::requests::testing::put_payload;
 use cairn_core::execution::checks::requests::{
     accept_with_context, load_request_by_id, progress_writer, settle, subscribe_settlements,
     CheckRequestAnswer, CheckRequestSpec, Coordinate,
-};
-use cairn_core::execution::checks::{
-    CheckConsumer, CheckProducer, PlannedCheckBatchItem, PlannedCheckBatchOutcome,
-    PlannedCheckRequest,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
@@ -49,7 +49,7 @@ fn request() -> PlannedCheckRequest {
         "tree",
         "input",
     );
-    let recording = cairn_core::execution::checks::CheckAdoptionRecordingPlan::new(
+    let recording = cairn_checks::run::batch::CheckAdoptionRecordingPlan::new(
         &plan,
         &coordinate,
         "j",
@@ -81,11 +81,10 @@ fn request() -> PlannedCheckRequest {
             index: 0,
             name: plan.name.clone(),
             input_hash: "input".into(),
-            resource_identity:
-                cairn_core::execution::wire::CheckResourceIdentityInput::Checkpoint {
-                    name: "fix".into(),
-                    command: plan.command.clone(),
-                },
+            resource_identity: cairn_checks::run::wire::CheckResourceIdentityInput::Checkpoint {
+                name: "fix".into(),
+                command: plan.command.clone(),
+            },
             command: plan.command.clone(),
             stream_id: "opaque".into(),
             env: vec![("SECRET".into(), "credential-must-not-persist".into())],
@@ -126,7 +125,7 @@ fn only_requested_checks_carry_name_authority_to_dispatch() {
         for direct_name in [false, true] {
             planned.item.explicit_executor_name = direct_name.then(|| "h100-burst".to_string());
             let batch = planned.clone().into_batch(MutationPolicy::PureVerdict);
-            let wire = cairn_core::execution::wire::build_check_batch_wire(
+            let wire = cairn_checks::run::wire::build_check_batch_wire(
                 &batch,
                 "request".into(),
                 "attempt".into(),
@@ -149,7 +148,7 @@ fn returned() -> Returned {
     Returned {
         results: HashMap::from([(
             0,
-            Ok(cairn_core::runs::batches::checks::CheckExecResult {
+            Ok(cairn_checks::failure::CheckExecResult {
                 exit_code: Some(0),
                 output: "ok".into(),
                 timed_out: false,
@@ -179,7 +178,7 @@ fn base_content() -> (String, String) {
     )
 }
 
-fn terminal() -> cairn_core::execution::checks::ManualConfiguredCheckResult {
+fn terminal() -> cairn_checks::run::result::ManualConfiguredCheckResult {
     serde_json::from_value(serde_json::json!({
         "checkName":"fix","commitSha":"commit","treeHash":"tree","inputHash":"input","environmentFingerprint":"",
         "observationRef":null,"ranAt":null,"reusable":false,"notRecorded":"no verdict","disposition":"fresh",
@@ -1647,7 +1646,7 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
         cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV.into(),
         "unsealed override".into(),
     ));
-    let wire = cairn_core::execution::wire::build_check_batch_wire(
+    let wire = cairn_checks::run::wire::build_check_batch_wire(
         &request.into_batch(MutationPolicy::PureVerdict),
         "request".into(),
         "attempt".into(),
@@ -1673,15 +1672,15 @@ fn cross_verdict_declaration_is_wired_for_branch_but_not_main_cadence() {
         "command: bun run check:rust\nverdictPlatforms: [linux]\ncrossTargets:\n  - hostOs: macos\n    triple: aarch64-unknown-linux-gnu\n    sysrootDigest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     ).unwrap();
     request.item.resource_identity =
-        cairn_core::execution::wire::CheckResourceIdentityInput::Configured {
+        cairn_checks::run::wire::CheckResourceIdentityInput::Configured {
             name: "rust-lint".into(),
             check,
             memory_class: Default::default(),
         };
     request.item.verdict_platforms = vec!["linux".into()];
     let mut batch = request.into_batch(MutationPolicy::PureVerdict);
-    let wire = |batch: &cairn_core::execution::checks::PlannedCheckBatchRequest| {
-        cairn_core::execution::wire::build_check_batch_wire(
+    let wire = |batch: &cairn_checks::run::batch::PlannedCheckBatchRequest| {
+        cairn_checks::run::wire::build_check_batch_wire(
             batch,
             "request".into(),
             "attempt".into(),

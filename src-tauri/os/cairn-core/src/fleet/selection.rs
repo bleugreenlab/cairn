@@ -336,7 +336,7 @@ impl SelectionFleetInternal for Fleet {
             .unwrap_or_else(|| "an unknown time".to_string());
         let waited = unix_time_ms().saturating_sub(since_unix_ms) / 1000;
         let mut phrase = format!("waiting to be placed since {since} ({waited}s)");
-        match crate::execution::checks::describe_queued_hold(
+        match cairn_checks::render::describe_queued_hold(
             &declines,
             placement.as_ref(),
             turn.as_ref(),

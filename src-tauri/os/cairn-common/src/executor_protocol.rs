@@ -12427,6 +12427,11 @@ pub struct LearnedResourceEstimate {
 /// unchanged, so the runner sends the same reservations and reads the same result
 /// metadata, and an older executor gets nothing wrong.
 ///
+/// The code that builds a check batch request, and the item a verdict request
+/// carries, live in the crate that owns check policy. Each request is built from
+/// the same inputs with the same fields and values, so an older executor receives
+/// the check batches it always did.
+///
 /// A relayed callback answer can carry the images attached to a message delivered
 /// with it, in an optional `reminder_images` list that is left out when empty. An
 /// older executor ignores the list and hands on the message's text, which still

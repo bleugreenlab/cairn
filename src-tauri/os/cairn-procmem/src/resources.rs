@@ -1,11 +1,11 @@
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HostResourceReading {
-    pub(crate) total_memory_bytes: Option<u64>,
-    pub(crate) available_memory_bytes: Option<u64>,
-    pub(crate) load_average: Option<[f64; 3]>,
+    pub total_memory_bytes: Option<u64>,
+    pub available_memory_bytes: Option<u64>,
+    pub load_average: Option<[f64; 3]>,
 }
 
-pub(crate) fn read_host_resources() -> HostResourceReading {
+pub fn read_host_resources() -> HostResourceReading {
     let (total_memory_bytes, available_memory_bytes) = host_memory();
     HostResourceReading {
         total_memory_bytes,
@@ -15,14 +15,14 @@ pub(crate) fn read_host_resources() -> HostResourceReading {
 }
 
 #[cfg(unix)]
-pub(crate) fn host_load_average() -> Option<[f64; 3]> {
+pub fn host_load_average() -> Option<[f64; 3]> {
     let mut load = [0.0_f64; 3];
     // SAFETY: `getloadavg` writes at most the requested three doubles.
     (unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3).then_some(load)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn host_load_average() -> Option<[f64; 3]> {
+pub fn host_load_average() -> Option<[f64; 3]> {
     // WHY: Windows CPU utilization requires timed samples; a single reading cannot stand in for Unix load averages.
     None
 }
@@ -87,18 +87,14 @@ fn host_memory() -> (Option<u64>, Option<u64>) {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResourceReading {
-    pub(crate) phys_footprint_bytes: Option<u64>,
-    pub(crate) rss_bytes: u64,
-    pub(crate) cpu_time_nanos: u64,
-    pub(crate) energy_nanojoules: Option<u64>,
+    pub phys_footprint_bytes: Option<u64>,
+    pub rss_bytes: u64,
+    pub cpu_time_nanos: u64,
+    pub energy_nanojoules: Option<u64>,
 }
 
 impl ResourceReading {
-    pub(crate) fn cpu_percent_since(
-        &self,
-        prev: &ResourceReading,
-        elapsed_nanos: u128,
-    ) -> Option<f64> {
+    pub fn cpu_percent_since(&self, prev: &ResourceReading, elapsed_nanos: u128) -> Option<f64> {
         if elapsed_nanos == 0 {
             return None;
         }
@@ -108,8 +104,8 @@ impl ResourceReading {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn read_process_resources() -> ResourceReading {
-    let Some(usage) = cairn_procmem::platform::own_usage() else {
+pub fn read_process_resources() -> ResourceReading {
+    let Some(usage) = crate::platform::own_usage() else {
         return ResourceReading::default();
     };
     ResourceReading {

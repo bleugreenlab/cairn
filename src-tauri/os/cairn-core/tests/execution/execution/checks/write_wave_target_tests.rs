@@ -1,14 +1,15 @@
 use crate::execution::checks_status::complete_input_projection_tests::{
     armed_fixture, ProjectionFixture as _,
 };
+use cairn_checks::cache::reusable_verdict_for_plan;
+use cairn_checks::write_wave::plan::{
+    self, FixReplanning, PlannedWriteWave, Replan, WriteWavePlanning,
+};
 use cairn_core::config::project_source::ProjectConfigSource;
-use cairn_core::execution::checks::write_wave::{
-    plan_write_wave, replan_onto_fix, FixReplanning, WriteWavePlanning,
-};
 use cairn_core::execution::checks::{
-    checks_contract_at_commit, parse_commit_checks_contract, reusable_verdict_for_plan,
-    WriteCheckTarget,
+    checks_contract_at_commit, parse_commit_checks_contract, WriteCheckTarget,
 };
+use cairn_core::execution::lint_baseline::in_tree_contract;
 use cairn_core::execution::selection::CheckPlan;
 use cairn_core::runs::branch::BranchResolution;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
@@ -18,6 +19,14 @@ use cairn_fleet::check_declaration::{ContentTransport, CHANGED_FILES_CONTENT_ENV
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+fn plan_write_wave(planning: WriteWavePlanning) -> Option<Result<PlannedWriteWave, String>> {
+    plan::plan_write_wave(planning, in_tree_contract)
+}
+
+fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String> {
+    plan::replan_onto_fix(planning, in_tree_contract)
+}
 
 fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
     for (path, content) in files {
@@ -667,10 +676,9 @@ async fn a_wave_narrowed_to_its_baseline_delta_keys_the_whole_branch_range() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses_the_parent() {
+    use cairn_checks::status::lane::{lane_existence, NodeCheckState, WaveCadence};
+    use cairn_checks::verdict::LaneExistence;
     use cairn_core::execution::cache::OwnedHeadVerdictKeys;
-    use cairn_core::execution::checks_status::{
-        lane_existence, LaneExistence, NodeCheckState, WaveCadence,
-    };
 
     let Some(bin) = jj_bin() else { return };
     let mut f = armed_fixture("migrations").await;

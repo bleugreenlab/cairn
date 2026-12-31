@@ -1,6 +1,5 @@
 pub mod alloc;
 pub mod load_admission;
-pub mod platform;
 pub mod process_tree;
 pub mod runtime_metrics;
 
@@ -11,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 
-use platform::ResourceReading;
+use cairn_procmem::resources::{self, ResourceReading};
 use process_tree::ProcessRow;
 use runtime_metrics::RuntimeSnapshot;
 
@@ -74,7 +73,7 @@ async fn run_sampler(source_tag: &'static str) {
         }
 
         let started = Instant::now();
-        let resources = platform::read_process_resources();
+        let resources = resources::read_process_resources();
         let alloc = AllocSnapshot::read();
         let runtime = RuntimeSnapshot::read(&handle.metrics());
         let ps_rows = process_tree::sample_ps_rows();

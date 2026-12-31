@@ -1,11 +1,11 @@
 use cairn_checks::board::WaveProgress;
+use cairn_checks::write_wave::waiting::{await_write_check_wave, InlineWaitBounds};
 use cairn_common::executor_protocol::{
     CellExecutionMeta, CellOutcome, CellRequest, ExecutorMessage, MutationPolicy,
     ProcessBatchItemOutcome, TrackedModificationEvidence,
 };
 use cairn_core::execution::checks::write_wave::{
-    await_write_check_wave, run_write_checks_after_seal_inner, InlineWaitBounds,
-    WriteChecksInFlightGuard,
+    run_write_checks_after_seal_inner, WriteChecksInFlightGuard,
 };
 use cairn_core::execution::checks::{requests, write_wave};
 use cairn_core::internal::fleet::{CoreFleetExt as _, DispatchFleetExt as _};

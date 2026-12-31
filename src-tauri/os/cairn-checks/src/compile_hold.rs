@@ -165,6 +165,21 @@ pub async fn candidates(
     .await
 }
 
+pub fn hold_line(record: &crate::compile_hold_store::HoldRecord) -> Option<String> {
+    let evidence = &record.evidence;
+    Some(
+        evaluator::CompileHoldReason {
+            merge_base: evidence.merge_base.clone(),
+            observed_commit: evidence.observed_commit.clone(),
+            observation_id: evidence.observation_id.clone(),
+            observation: evidence.observation_uri.clone(),
+            repair: evidence.incident_uri.clone(),
+            fingerprint: serde_json::from_str(&evidence.fingerprint_json).ok()?,
+        }
+        .line(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

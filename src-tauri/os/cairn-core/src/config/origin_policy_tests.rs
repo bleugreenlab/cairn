@@ -216,7 +216,7 @@ async fn recorded_origin_policy_is_strict_and_never_reads_the_checkout() {
         .unwrap_err()
         .contains("main@origin"));
     assert!(requirements().unwrap_err().contains("main@origin"));
-    let question = crate::execution::checks::CheckPlacementQuestion {
+    let question = cairn_checks::run::placement::CheckPlacementQuestion {
         explicit_executor_name: None,
         selector: None,
         verdict_platforms: Vec::new(),
@@ -224,7 +224,7 @@ async fn recorded_origin_policy_is_strict_and_never_reads_the_checkout() {
         compiles_rust: false,
     };
     let occupancy = |pinned_policy| {
-        crate::execution::checks::review_placement_occupancy(
+        cairn_checks::run::placement::review_placement_occupancy(
             &orch,
             "fixture",
             repo.to_str().unwrap(),

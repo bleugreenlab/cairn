@@ -626,7 +626,7 @@ async fn checks_that_go_red_after_approval_refuse_without_a_claim() {
 }
 
 fn lane(name: &str, policy: &str, state: NodeCheckState) -> NodeCheckStatus {
-    cairn_core::execution::checks_status::test_status(name, policy, "write", state)
+    cairn_checks::status::lane::test_status(name, policy, "write", state)
 }
 
 fn runner_lane(

@@ -24,19 +24,27 @@ verdict evidence without depending on the orchestrator.
   branch and reports what they find. It reaches the application through
   [`ChecksHost`](src/host.rs), always as a trait object, so the cadence compiles
   once, in this crate.
+- [`run`](src/run.rs) submits a sealed check, records its observation and
+  settles its claim. [`run::runner`](src/run/runner.rs) is the entry point
+  every cadence uses.
+- [`write_wave`](src/write_wave.rs) plans a write wave, replans it onto a fix,
+  and bounds how long a call waits for it.
+- [`status`](src/status.rs) turns recorded rows into lane statuses, their
+  wording, and whether a node's lanes have settled.
 - [`lane_snapshot`](src/lane_snapshot.rs) defines the check lanes a pull-request
   resolution records; `cairn-pr` assembles them.
 
 ## Dependency boundaries
 
-`cairn-core` is the principal caller. It prepares and schedules check waves,
-implements `ChecksHost`, and owns publication policy. This crate decides check-specific placement
+`cairn-core` is the principal caller. It resolves requests
+into sealed contracts, drives check waves, implements `ChecksHost`, and owns
+publication policy. This crate decides check-specific placement
 requirements; `cairn-fleet` handles executor admission and placement.
 
 Normal direct workspace dependencies in [`Cargo.toml`](Cargo.toml):
-`cairn-cfg-gates`, `cairn-checkenv`, `cairn-common`, `cairn-config`,
-`cairn-core-base`, `cairn-db`, `cairn-domain`, `cairn-fleet`,
-`cairn-platform`, `cairn-uri`, and `cairn-vcs`. The private test
+`cairn-cfg-gates`, `cairn-checkenv`, `cairn-codec`, `cairn-common`,
+`cairn-config`, `cairn-core-base`, `cairn-db`, `cairn-domain`, `cairn-fleet`,
+`cairn-platform`, `cairn-procmem`, `cairn-uri`, and `cairn-vcs`. The private test
 `desktop_and_bootstrap_crates_do_not_depend_on_runtime` guards the desktop and
 bootstrap dependency graphs.
 

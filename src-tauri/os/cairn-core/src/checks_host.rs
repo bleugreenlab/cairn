@@ -1,43 +1,56 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use cairn_checks::base_attribution::JobCoords;
 use cairn_checks::contract::{CommitChecksContract, CommitChecksContractError};
 use cairn_checks::host::{
-    CadenceSource, ChecksHost, DefaultCapture, Host, IncidentFiling, LaneDispatch, LaneFacts,
-    LaneRequest, LaneResult, SealedLane,
+    BuildServiceReport, CadenceSource, ChecksHost, DefaultCapture, Host, IncidentFiling,
+    LaneDispatch, LaneFacts, LaneRequest, LaneResult, ReviewCompile, SealedLane, StoreLock,
 };
 use cairn_checks::incident_evidence::{IncidentDraft, IncidentLink};
+use cairn_checks::lint_baseline::InTreeContract;
 use cairn_checks::main_cadence::restart_streaks::RestartStamp;
 use cairn_checks::main_cadence::{cadence_owner, CadenceSlots};
-use cairn_common::executor_protocol::ExecutorSelector;
-use cairn_config::project_settings::ProjectSettingsFile;
+use cairn_checks::outcome::CheckOutcome;
+use cairn_checks::run::batch::{CoalescedDelivery, PureVerdictBatchItem};
+use cairn_common::executor_protocol::{
+    CellRequest, ExecutorSelector, ProcessBatchItem, ProjectPlacementRequirements,
+    WorkspaceCheckConfig,
+};
+use cairn_config::project_settings::{ExecutionProjectPolicy, ProjectSettingsFile};
 use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::db::DbState;
 use cairn_core_base::issues::authorship::IssueAuthorship;
+use cairn_core_base::run_context::RunContext;
 use cairn_core_base::services::Services;
 use cairn_core_base::storage::check_lane_adoptions::Claim;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_domain::CheckResultIdentity;
+use cairn_fleet::eligibility::PlacementScope;
+use cairn_fleet::execution_lifetime::{ExecutedRequest, PlacementStop};
+use cairn_fleet::occupancy::MachineOccupancy;
 use cairn_platform::stack::BoxFuture;
 
 use crate::execution::checks::manual::capture_of;
-use crate::execution::checks::{
-    execute_adopted_check_item, execute_check_contract, CheckAdoptionRecordingPlan, CheckConsumer,
-    CheckContractSnapshot, CheckProducer, CheckRunProducer, CheckRunTarget,
-    ManualConfiguredCheckResult,
-};
+use crate::execution::checks::requests;
+use crate::execution::checks::CheckRunTarget;
 use crate::execution::main_incidents_store;
-use crate::fleet::SelectionFleetInternal as _;
+use crate::fleet::{
+    DispatchFleetInternal as _, RequirementsFleetInternal as _, SelectionFleetInternal as _,
+};
 use crate::messages::reporters::MAIN_CADENCE;
 use crate::orchestrator::Orchestrator;
+use cairn_checks::run::batch::{CheckAdoptionRecordingPlan, CheckConsumer, CheckProducer};
+use cairn_checks::run::execute::{
+    execute_adopted_check_item, execute_check_contract, CheckRunProducer,
+};
+use cairn_checks::run::result::ManualConfiguredCheckResult;
+use cairn_checks::run::snapshot::CheckContractSnapshot;
 use cairn_core_base::project_source_context::ProjectSourceContext;
-
-struct CadenceHost {
-    orch: Orchestrator,
-}
 
 impl Orchestrator {
     pub fn checks_host(&self) -> Host {
-        Arc::new(CadenceHost { orch: self.clone() })
+        Arc::new(self.clone())
     }
 }
 
@@ -48,35 +61,35 @@ pub(crate) fn restart_stamp() -> Option<RestartStamp> {
     })
 }
 
-impl ChecksHost for CadenceHost {
+impl ChecksHost for Orchestrator {
     fn dbs(&self) -> &DbState {
-        &self.orch.db
+        &self.db
     }
 
     fn fleet(&self) -> &cairn_fleet::Fleet<()> {
-        &self.orch.fleet
+        &self.fleet
     }
 
     fn services(&self) -> &Services {
-        &self.orch.services
+        &self.services
     }
 
     fn slots(&self) -> &Mutex<CadenceSlots> {
-        &self.orch.main_cadence
+        &self.main_cadence
     }
 
     fn config_dir(&self) -> &Path {
-        &self.orch.config_dir
+        &self.config_dir
     }
 
     fn jj_binary_path(&self) -> &str {
-        &self.orch.jj_binary_path
+        &self.jj_binary_path
     }
 
     fn installation_authorship(&self) -> DbResult<IssueAuthorship> {
         cairn_core_base::issues::authorship::installation_machine_authorship(
-            self.orch.anon_device_manager.device_id(),
-            self.orch.services.clock.now(),
+            self.anon_device_manager.device_id(),
+            self.services.clock.now(),
         )
     }
 
@@ -94,7 +107,7 @@ impl ChecksHost for CadenceHost {
         project_id: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn CadenceSource>, String>> {
         Box::pin(async move {
-            let home = self.orch.config_dir.clone();
+            let home = self.config_dir.clone();
             let context = ProjectSourceContext::load_in(db, &home, project_id).await?;
             Ok(Box::new(ProjectCadenceSource { context, home }) as Box<dyn CadenceSource>)
         })
@@ -110,7 +123,7 @@ impl ChecksHost for CadenceHost {
     ) -> BoxFuture<'a, Result<CommitChecksContract, CommitChecksContractError>> {
         Box::pin(crate::execution::checks::load_checks_contract_at_revision(
             db,
-            &self.orch.config_dir,
+            &self.config_dir,
             project_id,
             object_repository,
             commit,
@@ -119,7 +132,7 @@ impl ChecksHost for CadenceHost {
     }
 
     fn note_config_commit(&self, project_id: &str) {
-        crate::project_services::supervisor::note_config_commit(&self.orch, project_id);
+        crate::project_services::supervisor::note_config_commit(self, project_id);
     }
 
     fn refresh_default_branch<'a>(
@@ -129,7 +142,7 @@ impl ChecksHost for CadenceHost {
         default_branch: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(refresh_default_branch(
-            &self.orch,
+            self,
             project_id,
             repo_root,
             default_branch,
@@ -172,7 +185,7 @@ impl ChecksHost for CadenceHost {
                 cache_scope,
             } = request;
             let mut contract = crate::execution::checks::resolve_check_contract_at_revision(
-                &self.orch,
+                self,
                 db.clone(),
                 CheckRunTarget {
                     job_id: cadence_owner(context.project_id),
@@ -190,14 +203,14 @@ impl ChecksHost for CadenceHost {
             )
             .await?;
             crate::execution::checks::attach_integration_cache_capture(
-                &self.orch,
+                self,
                 &db,
                 &mut contract,
                 &cache_scope,
                 context.cache_capture.cloned(),
             )
             .await?;
-            Ok(seal_lane(&self.orch, db, contract))
+            Ok(seal_lane(self, db, contract))
         })
     }
 
@@ -218,7 +231,7 @@ impl ChecksHost for CadenceHost {
         index: usize,
     ) -> BoxFuture<'a, Result<LaneResult, String>> {
         Box::pin(async move {
-            execute_adopted_check_item(&self.orch, db, claim, index)
+            execute_adopted_check_item(self, db, claim, index)
                 .await
                 .map(lane_result)
         })
@@ -229,16 +242,14 @@ impl ChecksHost for CadenceHost {
         selector: Option<&ExecutorSelector>,
         verdict_platforms: &[String],
     ) -> bool {
-        self.orch
-            .fleet
+        self.fleet
             .check_candidates_intentionally_held(selector, verdict_platforms, &[])
     }
 
     fn reconcile_parked_lanes<'a>(&'a self, project_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.orch
-                .parked_review_lanes
-                .reconcile(&self.orch, project_id, None)
+            self.parked_review_lanes
+                .reconcile(self, project_id, None)
                 .await;
         })
     }
@@ -246,7 +257,7 @@ impl ChecksHost for CadenceHost {
     fn recheck_compile_holds<'a>(&'a self, project_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let _ = crate::execution::checks_base_compile::recheck_compile_holds(
-                &self.orch,
+                self,
                 Some(project_id),
                 None,
             )
@@ -262,7 +273,7 @@ impl ChecksHost for CadenceHost {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             crate::messages::delivery::append_thread_message(
-                &self.orch,
+                self,
                 db,
                 thread_id,
                 crate::messages::delivery::ThreadSender::System {
@@ -285,14 +296,12 @@ impl ChecksHost for CadenceHost {
         key: &'a str,
         content: &'a str,
     ) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(append_passive_notice(
-            &self.orch, db, thread_id, key, content,
-        ))
+        Box::pin(append_passive_notice(self, db, thread_id, key, content))
     }
 
     fn issue_has_live_work<'a>(&'a self, issue_id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            crate::issues::status::live_work_for_issue(&self.orch, issue_id)
+            crate::issues::status::live_work_for_issue(self, issue_id)
                 .await
                 .map(|work| !work.is_empty())
         })
@@ -301,7 +310,7 @@ impl ChecksHost for CadenceHost {
     fn close_issue<'a>(&'a self, issue_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             crate::issues::status::update_status(
-                &self.orch,
+                self,
                 issue_id,
                 "closed",
                 crate::issues::status::ResolutionActor::System,
@@ -310,6 +319,222 @@ impl ChecksHost for CadenceHost {
             .map(|_| ())
             .map_err(|error| error.to_string())
         })
+    }
+
+    fn handle(&self) -> Host {
+        self.checks_host()
+    }
+
+    fn spawn_detached(&self, task: BoxFuture<'static, ()>) {
+        Orchestrator::spawn_detached(self, task);
+    }
+
+    fn lock_store_for_check_refs<'a>(
+        &'a self,
+        store_dir: &'a Path,
+    ) -> BoxFuture<'a, Box<dyn StoreLock>> {
+        Box::pin(async move {
+            let guard = self
+                .acquire_jj_store_lock(
+                    store_dir,
+                    crate::orchestrator::StoreLockClass::Background,
+                    "retire sealed check commit references",
+                )
+                .await;
+            Box::new(CheckRefLock(guard)) as Box<dyn StoreLock>
+        })
+    }
+
+    fn submit_pure_verdict<'a>(
+        &'a self,
+        identity: CheckResultIdentity,
+        request: CellRequest,
+    ) -> BoxFuture<'a, CoalescedDelivery> {
+        Box::pin(self.fleet.submit_pure_verdict(self, identity, request))
+    }
+
+    fn submit_pure_verdict_check<'a>(
+        &'a self,
+        request: CellRequest,
+        item: PureVerdictBatchItem,
+        run_context: Option<RunContext>,
+        board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        seat: cairn_fleet::seat::CheckSeat,
+    ) -> BoxFuture<'a, CoalescedDelivery> {
+        Box::pin(self.fleet.submit_pure_verdict_check(
+            self,
+            request,
+            item,
+            run_context,
+            board,
+            seat,
+        ))
+    }
+
+    fn submit_write_check_batch<'a>(
+        &'a self,
+        request: CellRequest,
+        items: Vec<ProcessBatchItem>,
+        run_context: Option<RunContext>,
+        board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        stop: Option<&'a PlacementStop>,
+    ) -> BoxFuture<'a, ExecutedRequest> {
+        Box::pin(self.fleet.submit_write_check_batch(
+            self,
+            request,
+            items,
+            run_context,
+            board,
+            stop,
+        ))
+    }
+
+    fn project_requirements(
+        &self,
+        project_id: &str,
+        project_path: &Path,
+    ) -> Result<ProjectPlacementRequirements, String> {
+        self.fleet.project_requirements_at(
+            &self.db.local,
+            &self.config_dir,
+            project_id,
+            project_path,
+        )
+    }
+
+    fn project_requirements_under(
+        &self,
+        project_id: &str,
+        policy: &ExecutionProjectPolicy,
+        project_path: &Path,
+    ) -> ProjectPlacementRequirements {
+        self.fleet
+            .project_requirements_with_policy(project_id, policy, project_path)
+    }
+
+    fn occupancy_for(&self, scope: PlacementScope<'_>) -> MachineOccupancy {
+        self.fleet.occupancy_for(scope)
+    }
+
+    fn build_service(&self) -> BuildServiceReport {
+        self.build_service_diagnostic_snapshot("sccache").report()
+    }
+
+    fn report_compile_cache_corruption(&self, evidence: &str) -> Vec<PathBuf> {
+        Orchestrator::report_compile_cache_corruption(self, evidence)
+    }
+
+    fn invalidate_project_check_results(&self, project_id: &str) {
+        Orchestrator::invalidate_project_check_results(self, project_id);
+    }
+
+    fn observation_recorded(&self, project_id: &str, observation_id: &str) {
+        requests::observation_recorded(self, project_id, observation_id);
+    }
+
+    fn set_turn_end_check_request_id(&self, job_id: &str, check: String, request_id: String) {
+        Orchestrator::set_turn_end_check_request_id(self, job_id, check, request_id);
+    }
+
+    fn job_coords<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<JobCoords>, String>> {
+        Box::pin(crate::execution::checks_turn_end::resolve_job_coords(
+            db, job_id,
+        ))
+    }
+
+    fn attribute_review_compile<'a>(
+        &'a self,
+        red: ReviewCompile<'a>,
+    ) -> BoxFuture<'a, Option<CheckOutcome>> {
+        Box::pin(crate::execution::checks_base_compile::attribute_review_compile(self, red))
+    }
+
+    fn request_placement_stop(&self, request_id: &str) -> Option<Arc<PlacementStop>> {
+        requests::request_placement_stop(request_id)
+    }
+
+    fn requested_upstream_check<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        project_id: &'a str,
+        name: &'a str,
+        revision: Option<&'a ConfigRevision>,
+    ) -> BoxFuture<'a, Result<(String, ConfigRevision), String>> {
+        self.upstream()
+            .requested_check(self, db, project_id, name, revision)
+    }
+
+    fn checks_contract_at_commit<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        project_id: &'a str,
+        object_repository: &'a Path,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<CommitChecksContract, CommitChecksContractError>> {
+        Box::pin(
+            crate::execution::checks::load_checks_contract_at_commit_detailed(
+                db,
+                &self.config_dir,
+                project_id,
+                object_repository,
+                commit,
+            ),
+        )
+    }
+
+    fn seal_workspace_command<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        project_id: &'a str,
+        object_repository: &'a Path,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WorkspaceCheckConfig>, String>> {
+        Box::pin(crate::execution::checks::seal_workspace_command(
+            self,
+            db,
+            project_id,
+            object_repository,
+            commit,
+        ))
+    }
+
+    fn unsealed_config_readable<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let db = cairn_core_base::routing::owning_db_for_project(&self.db, project_id)
+                .await
+                .map_err(|error| format!("Cannot resolve check project database: {error}"))?;
+            let context = ProjectSourceContext::load_in(&db, &self.config_dir, project_id).await?;
+            if context.workspace.is_some() {
+                return Err(
+                    "a Workspace check reached execution without its sealed configuration"
+                        .to_string(),
+                );
+            }
+            context
+                .live_config(&self.config_dir)
+                .and_then(|live| live.execution_policy())
+                .map_err(|error| cairn_fleet::eligibility::project_config_refusal(&error))?;
+            Ok(())
+        })
+    }
+
+    fn in_tree_contract(&self) -> InTreeContract {
+        crate::execution::lint_baseline::in_tree_contract
+    }
+}
+
+struct CheckRefLock(crate::orchestrator::JjStoreGuard);
+
+impl StoreLock for CheckRefLock {
+    fn phase(&self, name: String) -> Box<dyn Send> {
+        Box::new(self.0.phase(name))
     }
 }
 

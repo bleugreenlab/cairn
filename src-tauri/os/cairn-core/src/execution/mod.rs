@@ -34,13 +34,9 @@ pub mod dispatch;
 pub mod filing;
 pub mod gates;
 pub mod handoff_followup;
-#[doc(hidden)]
-pub mod impact_slice;
 pub use cairn_checks::inputs;
 pub mod jobs;
 pub use cairn_checks::lane_breaker;
-#[doc(hidden)]
-pub mod lane_claims;
 pub mod lane_classification;
 pub(crate) use cairn_checks::late_write_checks;
 pub mod launch_preview;
@@ -82,7 +78,5 @@ pub mod teardown;
 pub mod terminal_recovery_clock;
 pub mod terminal_refs;
 pub mod terminal_slug;
-#[doc(hidden)]
-pub mod wire;
 
 pub use crate::models::Initiator;

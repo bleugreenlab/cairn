@@ -1959,6 +1959,7 @@ fn a_completion_racing_slot_retirement_is_never_represented() {
             duration_ms: Some(1),
             provenance: None,
             unapplied_changes: Vec::new(),
+            publication: None,
         }),
     );
     assert_eq!(

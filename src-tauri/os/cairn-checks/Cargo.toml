@@ -8,6 +8,7 @@ description = "Check evidence, selection, and result storage"
 [dependencies]
 cairn-cfg-gates = { path = "../cairn-cfg-gates" }
 cairn-checkenv = { path = "../cairn-checkenv" }
+cairn-codec = { path = "../cairn-codec" }
 cairn-common = { path = "../cairn-common" }
 cairn-config = { path = "../cairn-config" }
 cairn-core-base = { path = "../cairn-core-base" }
@@ -15,9 +16,11 @@ cairn-db = { path = "../cairn-db" }
 cairn-domain = { path = "../cairn-domain" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-platform = { path = "../cairn-platform" }
+cairn-procmem = { path = "../cairn-procmem" }
 cairn-uri = { path = "../cairn-uri" }
 cairn-vcs = { path = "../cairn-vcs" }
 chrono = "0.4"
+futures-util = "0.3"
 globset = "0.4"
 json5 = "0.4"
 log = "0.4"
@@ -28,7 +31,11 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 toml = "0.8"
+tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["signal"] }
 
 [dev-dependencies]
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }

@@ -44,7 +44,7 @@ pub struct LaneClaims {
 
 impl LaneClaims {
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn waves_opened_for_test(&self) -> u64 {
+    pub fn waves_opened_for_test(&self) -> u64 {
         self.lock().next_wave
     }
 
@@ -97,7 +97,7 @@ impl WaveClaims {
         self.registry.changed.notify_waiters();
     }
 
-    pub(crate) fn release(&mut self, keys: impl IntoIterator<Item = LaneKey>) {
+    pub fn release(&mut self, keys: impl IntoIterator<Item = LaneKey>) {
         let mut state = self.registry.lock();
         let mut released = false;
         for key in keys {
@@ -112,7 +112,7 @@ impl WaveClaims {
         }
     }
 
-    pub(crate) async fn await_other_waves(
+    pub async fn await_other_waves(
         &mut self,
         keys: &[LaneKey],
         bound: Duration,

@@ -4,7 +4,7 @@ use cairn_checks::lane_snapshot::{
     LANE_SNAPSHOT_BOUND,
 };
 use cairn_checks::platform_gaps::PlatformGap;
-use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus};
+use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
 use cairn_core::execution::lane_classification::{classify_lane, incidents_for_reds};
 use cairn_core::execution::main_incidents_store::OpenTestIncidents;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -97,7 +97,7 @@ pub fn apply_carry_credit(
             continue;
         }
         let infrastructure = status.failure_kind.as_deref()
-            == Some(cairn_core::execution::checks::CheckFailureKind::Infrastructure.as_str());
+            == Some(cairn_checks::failure::CheckFailureKind::Infrastructure.as_str());
         let verdict = match status.state {
             NodeCheckState::Passed => Some("passed"),
             NodeCheckState::Failed if !infrastructure => Some("failed"),
@@ -599,7 +599,7 @@ pub async fn lane_snapshot_for_test(
 mod tests {
     use super::*;
     use cairn_checks::lane_snapshot::MainOwn;
-    use cairn_core::execution::checks_status::test_status;
+    use cairn_checks::status::lane::test_status;
 
     #[test]
     fn a_merged_lane_keeps_its_verdict_and_records_mains_own_red() {

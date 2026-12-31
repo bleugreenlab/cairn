@@ -9,20 +9,27 @@ use std::path::{Path, PathBuf};
 use cairn_uri::{build_node_checks_uri, build_task_checks_uri};
 use sha2::{Digest, Sha256};
 
-use crate::execution::checks::{
-    check_input_hashes, load_checks_contract_at_commit_detailed, resolve_check_timeout_ms,
-    turn_end_plans, CheckConsumer, CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer,
-    CheckStatusBoard, PlannedCheckBatchItem, PlannedCheckRequest, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
-};
+use crate::execution::checks::load_checks_contract_at_commit_detailed;
 use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
 };
 use crate::execution::selection::{plan_checks, CheckPlan};
-use crate::execution::wire::CheckResourceIdentityInput;
 use crate::fleet::CellPriority;
 use crate::orchestrator::{
     attention_push, Orchestrator, TurnEndCancel, TurnEndCancelReason, TurnEndSlot, TurnEndSuccessor,
 };
+use cairn_checks::board::CheckStatusBoard;
+use cairn_checks::check_identity::check_input_hashes;
+use cairn_checks::failure::CheckFailureKind;
+use cairn_checks::outcome::CheckOutcome;
+use cairn_checks::run::batch::{
+    CheckConsumer, CheckExecMode, CheckProducer, PlannedCheckBatchItem, PlannedCheckRequest,
+};
+use cairn_checks::run::wire::CheckResourceIdentityInput;
+use cairn_checks::selection::{
+    resolve_check_timeout_ms, turn_end_plans, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
+};
+use cairn_checks::status::wake::CancelledLane;
 use cairn_core_base::jj::{
     logical_changed_files, logical_tree_hash, tree_entries, GraphFileChange,
 };
@@ -950,15 +957,6 @@ pub(crate) fn attempt_interrupted_by_restart_sql(alias: &str) -> String {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[doc(hidden)]
-pub struct CancelledLane {
-    pub name: String,
-    pub input_hash: String,
-    pub cause: String,
-}
-
 #[doc(hidden)]
 pub fn cancelled_lanes(
     plans: &[(CheckPlan, String)],
@@ -981,7 +979,8 @@ pub fn cancelled_lanes(
                         .to_string(),
                 },
                 Some(_)
-                    if super::checks::StopEnding::of(outcome).ended_by_stop(runner_stopping) =>
+                    if cairn_checks::run::delivery::StopEnding::of(outcome)
+                        .ended_by_stop(runner_stopping) =>
                 {
                     cairn_fleet::execution_lifetime::CancelCause::RunnerStopping.sentence()
                 }
@@ -1378,7 +1377,7 @@ impl GateLanes {
                 .enumerate()
                 .filter(|(_, (plan, _))| {
                     checks.get(&plan.name).is_none_or(|check| {
-                        crate::execution::checks_status::is_gate_policy(check.policy.as_str())
+                        cairn_checks::status::lane::is_gate_policy(check.policy.as_str())
                     })
                 })
                 .map(|(index, _)| index)
@@ -2039,7 +2038,7 @@ pub fn turn_end_input_hashes(
     inputs: &ResolvedInputs,
     entries: Option<&[(String, String)]>,
     tree_hash: &str,
-    basis: crate::execution::checks::ChangeBasis<'_>,
+    basis: cairn_checks::check_identity::ChangeBasis<'_>,
 ) -> std::collections::HashMap<String, String> {
     let mut executed = std::borrow::Cow::Borrowed(checks);
     for plan in plans {
@@ -2375,7 +2374,7 @@ async fn run_turn_end_checks_inner(
 
     let wave_base = base.clone();
     let key_base = base.clone();
-    let jj = match crate::execution::checks::immutable_read_jj(
+    let jj = match cairn_checks::run::content::immutable_read_jj(
         &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &logical_repository,
         &[sealed_commit.as_str(), base.as_str()],
@@ -2561,7 +2560,7 @@ async fn run_turn_end_checks_inner(
         }
         let tree_hash = logical_tree_hash(&planning_jj, &planning_repository, &planning_commit)
             .map_err(|error| error.to_string())?;
-        let base_entries = crate::execution::checks::key_base_entries(
+        let base_entries = cairn_checks::run::content::key_base_entries(
             &planning_checks,
             &planning_jj,
             &planning_repository,
@@ -2588,7 +2587,7 @@ async fn run_turn_end_checks_inner(
             &planning_project,
             planning_checks.keys().map(String::as_str),
         );
-        let basis = crate::execution::checks::ChangeBasis::Against {
+        let basis = cairn_checks::check_identity::ChangeBasis::Against {
             changed: &planning_changed,
             base_entries: base_entries.as_deref(),
             base_findings: base_findings.as_ref(),
@@ -2601,7 +2600,7 @@ async fn run_turn_end_checks_inner(
             &tree_hash,
             basis,
         );
-        let mut whole_suite_hashes = crate::execution::checks::whole_suite_input_hashes(
+        let mut whole_suite_hashes = cairn_checks::check_identity::whole_suite_input_hashes(
             &planning_checks,
             &inputs,
             entries.as_deref(),
@@ -2741,7 +2740,7 @@ async fn run_turn_end_checks_inner(
                             .map(crate::execution::check_identity::verdict_platforms)
                             .unwrap_or_default(),
                         &check
-                            .map(crate::execution::wire::declared_cross_verdict_targets)
+                            .map(cairn_checks::run::wire::declared_cross_verdict_targets)
                             .unwrap_or_default(),
                     )
                     .is_some()
@@ -2867,7 +2866,7 @@ async fn run_turn_end_checks_inner(
     let submit = tokio::task::spawn_blocking(move || {
         lanes_to_submit(&covered_lanes, |plan, input_hash| {
             !refreshed_holds.contains_key(&plan.name)
-                && crate::execution::checks::reusable_verdict_for_plan(
+                && cairn_checks::cache::reusable_verdict_for_plan(
                     covered_db.clone(),
                     &covered_project,
                     &covered_revision,
@@ -2913,7 +2912,7 @@ async fn run_turn_end_checks_inner(
         crate::notify::check_result_cache_db_change("update", Some(job_id), None, true),
     );
 
-    let mut transport = crate::execution::checks::check_transport(&changed, None);
+    let mut transport = cairn_checks::run::content::check_transport(&changed, None);
     if to_run
         .iter()
         .any(|(plan, _)| crate::execution::lint_baseline::subtracts_base_findings(&plan.name))
@@ -3002,7 +3001,7 @@ async fn run_turn_end_checks_inner(
                     explicit_executor_name: None,
                     sealed_workspace_check: sealed_workspace_check.clone(),
                     recording_plan: Some(
-                        crate::execution::checks::CheckAdoptionRecordingPlan::new(
+                        cairn_checks::run::batch::CheckAdoptionRecordingPlan::new(
                             plan,
                             &recorder.sealed_coordinates[index],
                             job_id,
@@ -3023,12 +3022,9 @@ async fn run_turn_end_checks_inner(
                         memory_class: plan.memory_class,
                     },
                     command: plan.command.clone(),
-                    stream_id: crate::runs::batches::checks::check_stream_id(
-                        &checks_tool_id,
-                        index,
-                    ),
+                    stream_id: cairn_checks::run::batch::check_stream_id(&checks_tool_id, index),
                     env: Vec::new(),
-                    transport: crate::execution::checks::transport_for_check(
+                    transport: cairn_checks::check_identity::transport_for_check(
                         &plan.name, &transport,
                     ),
                     verdict_environment_names: plan.verdict_environment_names.clone(),
@@ -3428,18 +3424,20 @@ fn normalized_salient(value: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn review_check_placement_question(
     check: Option<&crate::config::project_settings::CheckCommand>,
-) -> crate::execution::checks::CheckPlacementQuestion {
-    crate::execution::checks::CheckPlacementQuestion {
+) -> cairn_checks::run::placement::CheckPlacementQuestion {
+    cairn_checks::run::placement::CheckPlacementQuestion {
         explicit_executor_name: None,
         selector: check.and_then(|check| check.executor.clone()),
         cross_verdict_targets: check
-            .map(crate::execution::wire::declared_cross_verdict_targets)
+            .map(cairn_checks::run::wire::declared_cross_verdict_targets)
             .unwrap_or_default(),
         verdict_platforms: check
             .map(crate::execution::check_identity::verdict_platforms)
             .unwrap_or_default(),
         compiles_rust: check.is_some_and(|check| {
-            crate::execution::checks::CheckPlacementQuestion::command_compiles_rust(&check.command)
+            cairn_checks::run::placement::CheckPlacementQuestion::command_compiles_rust(
+                &check.command,
+            )
         }),
     }
 }
@@ -3469,7 +3467,7 @@ fn pending_executor_pin_refreshes(
         input_hashes: &pinned_inputs,
         ..head
     };
-    let rows = crate::execution::checks::head_verdicts(
+    let rows = cairn_checks::cache::head_verdicts(
         db.clone(),
         project,
         checks,
@@ -3509,11 +3507,11 @@ pub(crate) async fn review_infra_scopes(
     commit: &str,
     repository: &str,
     workspace_policy: Option<&crate::config::project_settings::ExecutionProjectPolicy>,
-    questions: &[crate::execution::checks::CheckPlacementQuestion],
+    questions: &[cairn_checks::run::placement::CheckPlacementQuestion],
 ) -> Vec<crate::execution::cache::InfraScopes> {
-    crate::execution::checks::plan_infra_scopes(
+    cairn_checks::run::placement::plan_infra_scopes(
         Some(orch),
-        crate::execution::checks::InfraScopeInputs {
+        cairn_checks::run::placement::InfraScopeInputs {
             project_id,
             job_id,
             commit_sha: commit,
@@ -3565,7 +3563,7 @@ pub fn hold_back_suppressed(
             &infra_scopes[&plan.name],
         ) {
             Ok(Some(bounded)) => {
-                crate::execution::checks::record_suppressed_check(
+                cairn_checks::run::unrun::record_suppressed_check(
                     db, tree_hash, job_id, commit, &plan.name, &bounded,
                 );
                 suppressed.push(plan.name.clone());
@@ -3738,12 +3736,12 @@ pub async fn render_turn_end_checks_section(
     let mut section = format_checks_section_under(
         Some(&header),
         &statuses,
-        crate::execution::checks_status::WaveCadence::of(orch, job_id),
+        crate::execution::checks_status::wave_cadence(orch, job_id),
         full_account.as_deref(),
     )?;
     let failed: Vec<String> = statuses
         .iter()
-        .filter(|lane| lane.state == crate::execution::checks_status::NodeCheckState::Failed)
+        .filter(|lane| lane.state == cairn_checks::status::lane::NodeCheckState::Failed)
         .map(|lane| lane.name.clone())
         .collect();
     for line in
@@ -3927,8 +3925,8 @@ async fn latest_attempt_absence(orch: &Orchestrator, job_id: &str) -> String {
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn format_checks_section(
-    statuses: &[crate::execution::checks_status::NodeCheckStatus],
-    cadence: crate::execution::checks_status::WaveCadence,
+    statuses: &[cairn_checks::status::lane::NodeCheckStatus],
+    cadence: cairn_checks::status::lane::WaveCadence,
 ) -> Option<String> {
     format_checks_section_under(None, statuses, cadence, None)
 }
@@ -3942,8 +3940,8 @@ pub enum PlacementDetail {
 #[doc(hidden)]
 pub fn format_checks_section_under(
     header: Option<&str>,
-    statuses: &[crate::execution::checks_status::NodeCheckStatus],
-    cadence: crate::execution::checks_status::WaveCadence,
+    statuses: &[cairn_checks::status::lane::NodeCheckStatus],
+    cadence: cairn_checks::status::lane::WaveCadence,
     full_account: Option<&str>,
 ) -> Option<String> {
     if statuses.is_empty() && header.is_none() {
@@ -3964,7 +3962,7 @@ pub fn format_checks_section_under(
 
 fn format_retired_checks_section(
     retired: &crate::execution::checks_status::RetiredNode,
-    statuses: Option<&[crate::execution::checks_status::NodeCheckStatus]>,
+    statuses: Option<&[cairn_checks::status::lane::NodeCheckStatus]>,
 ) -> String {
     let outcome = &retired.outcome;
     let mut out = String::from("\n### Systematic checks\n\n");
@@ -3991,14 +3989,16 @@ fn format_retired_checks_section(
 
 fn push_check_lines(
     out: &mut String,
-    statuses: &[crate::execution::checks_status::NodeCheckStatus],
-    cadence: Option<crate::execution::checks_status::WaveCadence>,
+    statuses: &[cairn_checks::status::lane::NodeCheckStatus],
+    cadence: Option<cairn_checks::status::lane::WaveCadence>,
     full_account: Option<&str>,
 ) {
-    use crate::execution::checks_status::{
-        format_status_annotation, formatted_failure_names, lane_existence, unverified_words,
-        LaneExistence, LaneProgress, NodeCheckState,
+    use crate::execution::checks_status::LaneProgress;
+    use cairn_checks::status::lane::{lane_existence, NodeCheckState};
+    use cairn_checks::status::wording::{
+        format_status_annotation, formatted_failure_names, unverified_words,
     };
+    use cairn_checks::verdict::LaneExistence;
     let now = now_unix_ms();
     let mut summarized = false;
     let mut progress_line = |progress: &LaneProgress| match full_account {
@@ -4501,14 +4501,14 @@ pub struct ReviewGroupRecorder {
 
 impl ReviewGroupRecorder {
     #[doc(hidden)]
-    pub fn callback(self: &std::sync::Arc<Self>) -> crate::execution::checks::CheckGroupCompletion {
+    pub fn callback(self: &std::sync::Arc<Self>) -> cairn_checks::run::batch::CheckGroupCompletion {
         let recorder = self.clone();
         std::sync::Arc::new(move |results| {
             let results = results
                 .iter()
                 .map(|(&index, result)| {
                     let result = match result {
-                        Ok(result) => Ok(crate::runs::batches::checks::CheckExecResult {
+                        Ok(result) => Ok(cairn_checks::failure::CheckExecResult {
                             exit_code: result.exit_code,
                             output: result.output.clone(),
                             timed_out: result.timed_out,
@@ -4521,7 +4521,7 @@ impl ReviewGroupRecorder {
                     };
                     (index, result)
                 })
-                .collect::<crate::execution::checks::CheckGroupResults>();
+                .collect::<cairn_checks::run::batch::CheckGroupResults>();
             let mut indices = results.keys().copied().collect::<Vec<_>>();
             indices.sort_unstable();
             let recorder = recorder.clone();
@@ -4550,7 +4550,7 @@ impl ReviewGroupRecorder {
         })
     }
 
-    fn unrecorded(&self, indices: &[usize]) -> crate::execution::checks::CheckGroupUnrecorded {
+    fn unrecorded(&self, indices: &[usize]) -> cairn_checks::run::batch::CheckGroupUnrecorded {
         let outcomes = self
             .outcomes
             .lock()
@@ -4562,7 +4562,7 @@ impl ReviewGroupRecorder {
                 outcomes.get(index).is_none_or(|outcome| {
                     outcome.recorded.is_none()
                         && outcome.not_recorded.as_deref().is_some_and(|reason| {
-                            reason.starts_with(crate::execution::checks::OBSERVATION_WRITE_FAILED)
+                            reason.starts_with(cairn_checks::run::batch::OBSERVATION_WRITE_FAILED)
                                 || reason.starts_with(PERSISTENCE_TASK_FAILED)
                         })
                 })
@@ -4671,7 +4671,7 @@ impl ReviewGroupRecorder {
     async fn record(
         self: &std::sync::Arc<Self>,
         indices: Vec<usize>,
-        results: crate::execution::checks::CheckGroupResults,
+        results: cairn_checks::run::batch::CheckGroupResults,
         received: bool,
     ) {
         let received_members = results.len();
@@ -4681,13 +4681,13 @@ impl ReviewGroupRecorder {
             let name = &self.plans[index].0.name;
             let output = match result {
                 Ok(result) => result.output.clone(),
-                Err(crate::execution::checks::CheckExecutionFailure::Substrate(failure)) => {
+                Err(cairn_checks::failure::CheckExecutionFailure::Substrate(failure)) => {
                     failure.diagnostic().to_string()
                 }
                 Err(
-                    crate::execution::checks::CheckExecutionFailure::Process(error)
-                    | crate::execution::checks::CheckExecutionFailure::UnknownExecutorName(error)
-                    | crate::execution::checks::CheckExecutionFailure::BaseCompileHeld(error),
+                    cairn_checks::failure::CheckExecutionFailure::Process(error)
+                    | cairn_checks::failure::CheckExecutionFailure::UnknownExecutorName(error)
+                    | cairn_checks::failure::CheckExecutionFailure::BaseCompileHeld(error),
                 ) => error.clone(),
                 Err(error) => format!("{error:?}"),
             };
@@ -4714,10 +4714,10 @@ impl ReviewGroupRecorder {
         let results = std::sync::Mutex::new(results);
         let mut outcomes = Vec::new();
         for &member_index in &indices {
-            let mut completed = crate::execution::checks::run_planned_checks_selected(
+            let mut completed = cairn_checks::run::runner::run_planned_checks_selected(
                 self.db.clone(),
                 &self.project_id,
-                crate::execution::checks::CheckRunCommit {
+                cairn_checks::run::runner::CheckRunCommit {
                     evaluated: &self.evaluated,
                     governing_revision: &self.governing_revision,
                 },
@@ -4737,8 +4737,8 @@ impl ReviewGroupRecorder {
                 self.steps.observation.as_ref(),
                 |index, _, _| {
                     let result = results.lock().unwrap().remove(&index).unwrap_or_else(|| {
-                        Err(crate::execution::checks::CheckExecutionFailure::substrate(
-                            crate::execution::checks::SubstrateFailureShape::Result,
+                        Err(cairn_checks::failure::CheckExecutionFailure::substrate(
+                            cairn_checks::failure::SubstrateFailureShape::Result,
                             format!("missing review batch outcome for plan index {index}"),
                         ))
                     });
@@ -4755,7 +4755,7 @@ impl ReviewGroupRecorder {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(member_index, outcome.clone());
             if let Some(error) = outcome.not_recorded.as_deref().and_then(|reason| {
-                reason.strip_prefix(crate::execution::checks::OBSERVATION_WRITE_FAILED)
+                reason.strip_prefix(cairn_checks::run::batch::OBSERVATION_WRITE_FAILED)
             }) {
                 fault_tasks.push(self.start_fault(ReviewDurabilityError {
                     member: outcome.name.clone(),

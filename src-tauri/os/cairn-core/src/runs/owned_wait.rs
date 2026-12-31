@@ -4,12 +4,12 @@ use super::batches::types::TerminalWaitEvent;
 use super::durable_suspend::{self, Condition, Record};
 use crate::execution::checks::requests::CheckRequestRow;
 use crate::execution::checks_settlement::{
-    node_checks_settlement_for_waiter, node_checks_settlement_reading, ChecksSnapshot,
-    ChecksTarget, Settlement, TurnReading, VERDICTLESS_DWELL_MS,
+    node_checks_settlement_for_waiter, node_checks_settlement_reading, ChecksTarget, TurnReading,
 };
 use crate::execution::terminal_recovery_clock;
 use crate::execution::terminal_refs::{lookup_terminal_for_wake, TerminalOwner};
 use crate::orchestrator::Orchestrator;
+use cairn_checks::status::settlement::{ChecksSnapshot, Settlement, VERDICTLESS_DWELL_MS};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 // WHY: Chat handoff detection in suspensionHandoff.ts matches this exact recovery note.
@@ -1051,7 +1051,8 @@ async fn unplaced_lanes(
     now: i64,
 ) -> Vec<UnplacedLane> {
     use crate::execution::checks::requests;
-    use crate::execution::checks_status::{placement_reason_clauses, LaneProgress, NodeCheckState};
+    use crate::execution::checks_status::{placement_reason_clauses, LaneProgress};
+    use cairn_checks::status::lane::NodeCheckState;
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok();

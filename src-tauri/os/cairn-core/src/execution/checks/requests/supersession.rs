@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn eligible(spec: &CheckRequestSpec) -> bool {
     spec.cadence == Some(delivery::REQUESTED_CADENCE)
-        && spec.consumer == crate::execution::checks::CheckConsumer::Requested
+        && spec.consumer == cairn_checks::run::batch::CheckConsumer::Requested
         && spec.revision.is_none()
         && spec.requester_job_id.as_deref() == Some(spec.subject_job_id.as_str())
 }

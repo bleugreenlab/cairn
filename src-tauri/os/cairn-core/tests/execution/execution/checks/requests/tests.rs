@@ -1,3 +1,4 @@
+use cairn_checks::run::result::ManualCheckProgressUpdate;
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
 use cairn_core::execution::check_placement::CheckPlacementOverride;
 use cairn_core::execution::checks::manual::{ManualCheckError, ManualCheckRevision};
@@ -13,7 +14,6 @@ use cairn_core::execution::checks::requests::{
     withdraw_requests_of_ended_tasks, CheckRequestAnswer, CheckRequestInput, CheckRequestRow,
     Coordinate, RequestDriver, RequestWatch, DRIVERS,
 };
-use cairn_core::execution::checks::ManualCheckProgressUpdate;
 use cairn_core::internal::fleet::{
     ColocatedFleetExt as _, CoreFleetExt as _, DispatchFleetExt as _,
 };
@@ -1532,7 +1532,7 @@ async fn boot_rearm_bounds_preparation_across_requests_and_recovered_waves() {
             "sealed_commit": "commit",
         },
         "misses": [],
-        "split": cairn_core::execution::checks::write_wave::WriteWaveSplit::default(),
+        "split": cairn_checks::write_wave::lanes::WriteWaveSplit::default(),
         "opened_at_ms": ROWS + 1,
     });
     db.execute(
@@ -1744,11 +1744,11 @@ async fn a_driver_snapshot_cannot_settle_over_a_durable_cancel() {
         )
         .await
         .unwrap();
-    let outcome = cairn_core::execution::checks::CheckOutcome::base_compile_held(
+    let outcome = cairn_checks::outcome::CheckOutcome::base_compile_held(
         "rust-tests".into(),
         "base compile held".into(),
     );
-    let result = cairn_core::execution::checks::manual::manual_configured_check_result(
+    let result = cairn_checks::run::result::manual_configured_check_result(
         "rust-tests",
         "proj",
         "commit".into(),
@@ -1829,7 +1829,7 @@ async fn an_operator_stop_cancels_its_requesters_queued_request() {
 async fn a_request_the_fleet_cancelled_settles_cancelled() {
     let (_root, orch) = row_fixture().await;
     let id = insert_request(&orch, "queued", "cadence='requested'").await;
-    let outcome = cairn_core::execution::checks::planning::record_cancelled_check(
+    let outcome = cairn_checks::run::unrun::record_cancelled_check(
         "j",
         "rust-tests",
         cairn_fleet::execution_lifetime::CancelCause::JobStopped,
@@ -1839,7 +1839,7 @@ async fn a_request_the_fleet_cancelled_settles_cancelled() {
         "{}",
         outcome.output_tail
     );
-    let result = cairn_core::execution::checks::manual::manual_configured_check_result(
+    let result = cairn_checks::run::result::manual_configured_check_result(
         "rust-tests",
         "proj",
         "commit".into(),
@@ -2124,7 +2124,7 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
 #[serial_test::serial(jj)]
 fn a_placement_stop_that_beats_the_withdrawal_retires_the_run_with_its_cause() {
     filed_request_restart_before_grant_for(
-        cairn_core::execution::checks::CheckConsumer::Write,
+        cairn_checks::run::batch::CheckConsumer::Write,
         RunnerEnd::PlacementStopFirst,
     );
 }
@@ -2141,7 +2141,7 @@ enum RunnerEnd {
 #[test]
 #[serial_test::serial(jj)]
 fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
-    use cairn_core::execution::checks::CheckConsumer::{Requested, Write};
+    use cairn_checks::run::batch::CheckConsumer::{Requested, Write};
     for (consumer, end) in [
         (Requested, RunnerEnd::Crash),
         (Write, RunnerEnd::Crash),
@@ -2156,7 +2156,7 @@ fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
     }
 }
 fn filed_request_restart_before_grant_for(
-    consumer: cairn_core::execution::checks::CheckConsumer,
+    consumer: cairn_checks::run::batch::CheckConsumer,
     end: RunnerEnd,
 ) {
     use cairn_common::executor_protocol::ExecutorMessage;
@@ -2173,7 +2173,7 @@ fn filed_request_restart_before_grant_for(
         &repo,
         &[(
             ".cairn/config.yaml",
-            if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
+            if consumer == cairn_checks::run::batch::CheckConsumer::Requested {
                 "checks:\n  unit:\n    command: echo ok\n    when: main\n    mainCadence: {platforms: [linux], notify: testing, minInterval: 2h}\n"
             } else {
                 "checks:\n  unit:\n    command: echo ok\n    when: review\n"
@@ -2182,7 +2182,7 @@ fn filed_request_restart_before_grant_for(
         "declare unit",
     );
     let previous = cairn_core_base::jj::tests::git_stdout(&repo, &["rev-parse", "HEAD"]);
-    if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
+    if consumer == cairn_checks::run::batch::CheckConsumer::Requested {
         commit(&repo, &[("new.txt", "new head")], "advance main");
     }
     cairn_core::stack_headroom::within_budget("check request end to end", move || async move {
@@ -2224,7 +2224,7 @@ fn filed_request_restart_before_grant_for(
             )
         };
 
-        if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
+        if consumer == cairn_checks::run::batch::CheckConsumer::Requested {
             let now = chrono::Utc::now().timestamp_millis();
             local
                 .execute_script(format!(
@@ -2242,7 +2242,7 @@ fn filed_request_restart_before_grant_for(
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
         let first_generation = first.fleet.attach_announced_executor(sender);
         seed_waiting_node(&first).await;
-        let filed = if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
+        let filed = if consumer == cairn_checks::run::batch::CheckConsumer::Requested {
             file_check_request(&first, spec("unit", Some("main")))
                 .await
                 .unwrap()
@@ -2262,11 +2262,11 @@ fn filed_request_restart_before_grant_for(
                 )
                 .await
                 .unwrap();
-            let producer = cairn_core::execution::checks::CheckProducer::new(
-                cairn_core::execution::checks::CheckConsumer::Write,
+            let producer = cairn_checks::run::batch::CheckProducer::new(
+                cairn_checks::run::batch::CheckConsumer::Write,
                 "never-granted-wave",
             );
-            let mut item = cairn_core::execution::checks::manual::manual_check_batch_item(
+            let mut item = cairn_checks::run::snapshot::manual_check_batch_item(
                 "unit",
                 &contract.context.input_hash,
                 &contract.configured_check,
@@ -2279,17 +2279,15 @@ fn filed_request_restart_before_grant_for(
                 ),
                 Default::default(),
             );
-            item.recording_plan = Some(
-                cairn_core::execution::checks::CheckAdoptionRecordingPlan::new(
-                    &contract.plan,
-                    &contract.sealed_coordinate,
-                    SUBJECT_JOB,
-                    "never-granted-write",
-                    &[],
-                    &producer,
-                ),
-            );
-            let planned = cairn_core::execution::checks::PlannedCheckRequest {
+            item.recording_plan = Some(cairn_checks::run::batch::CheckAdoptionRecordingPlan::new(
+                &contract.plan,
+                &contract.sealed_coordinate,
+                SUBJECT_JOB,
+                "never-granted-write",
+                &[],
+                &producer,
+            ));
+            let planned = cairn_checks::run::batch::PlannedCheckRequest {
                 producer,
                 project_id: "p".into(),
                 repository: contract.repository_path.clone(),
@@ -2438,7 +2436,7 @@ fn filed_request_restart_before_grant_for(
                     cut.state, "cancelled",
                     "{consumer:?}: a cancel made before the stop settles in the stopping runner"
                 );
-                if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
+                if consumer == cairn_checks::run::batch::CheckConsumer::Requested {
                     assert_eq!(
                         settle_notices(&first).await.len(),
                         1,
@@ -2537,7 +2535,7 @@ fn filed_request_restart_before_grant_for(
         );
         assert!(!observation.is_empty());
         assert_eq!(count("SELECT COUNT(*) FROM run_batch_detached").await, 0);
-        if consumer == cairn_core::execution::checks::CheckConsumer::Requested {
+        if consumer == cairn_checks::run::batch::CheckConsumer::Requested {
             assert_eq!(
                 settle_notices(&second).await.len(),
                 1,
@@ -4067,7 +4065,7 @@ async fn check_request_drive_futures_stay_small() {
         FILE_REQUESTED_STATE,
         &file_requested_without_caller(&orch, spec("unit", None), "unit".to_string()),
     );
-    let progress: cairn_core::execution::checks::manual::ManualCheckProgress = Arc::new(|_| {});
+    let progress: cairn_checks::run::result::ManualCheckProgress = Arc::new(|_| {});
     assert_state(
         "run_manual_configured_check_with_progress",
         MANUAL_STATE,
@@ -4578,8 +4576,8 @@ fn a_request_overtaken_at_the_submission_boundary_is_never_offered() {
 }
 
 fn overtaken_submission(joined: bool) {
+    use cairn_checks::run::submit::SUBMISSION_GATES;
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core::execution::checks::planning::SUBMISSION_GATES;
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
     };

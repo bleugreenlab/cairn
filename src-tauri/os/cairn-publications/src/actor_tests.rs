@@ -5,17 +5,17 @@ mod actor {
         ProjectContext, SettleWatch, DESKTOP_RELEASE, PUBLISHER_SETTLE, PUBLISH_DID_NOT_SUCCEED,
         PUBLISH_RECORDED_NO_DIGEST,
     };
+    use cairn_checks::failure::CheckExecResult;
     use cairn_checks::failure::CheckExecutionFailure;
+    use cairn_checks::run::batch::{PlannedCheckBatchOutcome, PlannedCheckRequest};
+    use cairn_checks::run::wire::CheckResourceIdentityInput;
     use cairn_common::executor_protocol::PublicationCustody;
     use cairn_common::executor_protocol::{
         CellCommandClass, PublishIsolationEvidence, PublishIsolationVerdict,
     };
     use cairn_common::wire_vocabulary::CellPriority;
-    use cairn_core::execution::checks::{PlannedCheckBatchOutcome, PlannedCheckRequest};
-    use cairn_core::execution::wire::CheckResourceIdentityInput;
     use cairn_core::internal::fleet::KnownMachinePlatform;
     use cairn_core::internal::publication_port::StartRequest;
-    use cairn_core::runs::batches::checks::CheckExecResult;
     use cairn_core_base::storage::LocalDb;
     use cairn_db::storage::publications::{self as ledger, LegAsset, LegUpdate, NewPublication};
     use cairn_db::storage::publications::{Publication, PublicationLeg};
@@ -2219,7 +2219,7 @@ mod actor {
             fn need_of(planned: PlannedCheckRequest, room: &AnnouncedRoom) -> Need {
                 let batch = planned
                     .into_batch(cairn_common::executor_protocol::MutationPolicy::PureVerdict);
-                let request = cairn_core::execution::wire::build_check_batch_wire(
+                let request = cairn_checks::run::wire::build_check_batch_wire(
                     &batch,
                     "request".into(),
                     "attempt".into(),

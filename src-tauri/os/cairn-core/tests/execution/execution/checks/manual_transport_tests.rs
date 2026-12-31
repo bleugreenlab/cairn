@@ -2,12 +2,12 @@ use cairn_checks::check_identity::{
     check_input_hash, CheckChange, EXECUTOR_PROTOCOL_CHECK, EXECUTOR_PROTOCOL_SOURCE,
     EXECUTOR_WIRE_POLICY_FILE,
 };
+use cairn_checks::run::content::{executor_base_content_bundle, executor_base_content_entries};
+use cairn_checks::run::snapshot::base_relative_transport_for;
 use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::checks::manual::{
-    base_relative_transport_for, job_of_run, load_manual_job_row, resolve_base_relative_change,
-    ManualRunRow,
+    job_of_run, load_manual_job_row, resolve_base_relative_change, ManualRunRow,
 };
-use cairn_core::execution::checks::{executor_base_content_bundle, executor_base_content_entries};
 use cairn_core::execution::inputs::InputSelector;
 use cairn_core_base::jj::GraphFileChange;
 use cairn_core_base::storage::LocalDb;

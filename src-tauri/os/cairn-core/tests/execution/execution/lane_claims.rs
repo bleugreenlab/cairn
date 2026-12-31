@@ -1,4 +1,4 @@
-use cairn_core::execution::lane_claims::*;
+use cairn_checks::run::lane_claims::*;
 use std::sync::Arc;
 use std::time::Duration;
 

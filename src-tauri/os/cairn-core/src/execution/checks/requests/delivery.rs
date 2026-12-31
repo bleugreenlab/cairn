@@ -558,7 +558,7 @@ mod tests {
             "passed": 0, "failed": 0, "skipped": 0, "failures": [], "unverified": fixture::REASON,
         }))
         .unwrap();
-        let outcome = crate::execution::checks::CheckOutcome {
+        let outcome = cairn_checks::outcome::CheckOutcome {
             left_running: None,
             consumer_guard: None,
             cancelled: None,
@@ -582,17 +582,15 @@ mod tests {
             not_recorded: None,
         };
         let answer = super::CheckRequestAnswer::Complete {
-            result: Box::new(
-                crate::execution::checks::manual::manual_configured_check_result(
-                    "rust-lint",
-                    "cairn",
-                    "head".into(),
-                    "head-tree".into(),
-                    "head-input".into(),
-                    Some("bun run check:rust"),
-                    outcome,
-                ),
-            ),
+            result: Box::new(cairn_checks::run::result::manual_configured_check_result(
+                "rust-lint",
+                "cairn",
+                "head".into(),
+                "head-tree".into(),
+                "head-input".into(),
+                Some("bun run check:rust"),
+                outcome,
+            )),
         };
         let observation = "cairn://p/cairn/check-observations/7";
         let judged = super::super::judged_answer(&db, "project-a", answer.clone()).await;
@@ -619,7 +617,7 @@ mod tests {
             "passed": 0, "failed": 0, "skipped": 0, "failures": [], "unverified": REASON,
         }))
         .unwrap();
-        let outcome = crate::execution::checks::CheckOutcome {
+        let outcome = cairn_checks::outcome::CheckOutcome {
             left_running: None,
             consumer_guard: None,
             cancelled: None,
@@ -635,7 +633,7 @@ mod tests {
             recorded: None,
             not_recorded: None,
         };
-        let result = crate::execution::checks::manual::manual_configured_check_result(
+        let result = cairn_checks::run::result::manual_configured_check_result(
             "rust-lint",
             "cairn",
             "head".into(),

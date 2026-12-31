@@ -1,7 +1,21 @@
 use super::tests::run_planned_checks;
 use cairn_checks::check_identity::check_toolchain_identity;
+use cairn_checks::failure::CheckExecResult;
 use cairn_checks::failure::CheckExecutionFailure;
 use cairn_checks::retry_probe::observe_retry;
+use cairn_checks::run::batch::{
+    CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckProducer, PlannedCheckBatchItem,
+};
+use cairn_checks::run::delivery::split_write_check_batch_outcome;
+use cairn_checks::run::execute::{
+    execute_adopted_check_item, execute_check_contract, AdoptedAttempt, CheckRunProducer,
+};
+use cairn_checks::run::observation::pause_next_observation_insert;
+use cairn_checks::run::observation::plan_environment_fingerprint;
+use cairn_checks::run::runner::{run_planned_checks_with_board, CheckRunCommit};
+use cairn_checks::run::snapshot::{
+    BaseRelativeChange, CheckContractSnapshot, ManualCheckCacheContext,
+};
 use cairn_common::executor_protocol::{
     CellOutcome, CellOwnerRef, ExecutorMessage, MutationPolicy, ProcessBatchItemOutcome,
     RepositoryLocator,
@@ -12,21 +26,9 @@ use cairn_core::execution::cache::{
     record_fresh_check_observation, FreshCheckObservationWrite, InfraScopes,
 };
 use cairn_core::execution::check_placement::EffectiveCheckPlacement;
-use cairn_core::execution::checks::manual::{
-    execute_adopted_check_item, execute_check_contract, resolve_check_contract_at_commit,
-    AdoptedAttempt, BaseRelativeChange, CheckContractSnapshot, CheckRunProducer, CheckRunTarget,
-    ManualCheckCacheContext,
-};
-use cairn_core::execution::checks::planning::{
-    pause_next_observation_insert, run_planned_checks_with_board, CheckRunCommit,
-};
+use cairn_core::execution::checks::manual::{resolve_check_contract_at_commit, CheckRunTarget};
 use cairn_core::execution::checks::requests::planned::{Context, Snapshot, WriteLanePhase};
 use cairn_core::execution::checks::requests::testing::put_payload;
-use cairn_core::execution::checks::write_wave::split_write_check_batch_outcome;
-use cairn_core::execution::checks::{
-    plan_environment_fingerprint, CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode,
-    CheckProducer, PlannedCheckBatchItem,
-};
 use cairn_core::execution::selection::{CheckPlan, CheckScope};
 use cairn_core::internal::fleet::{
     ColocatedFleetExt as _, CoreFleetExt2 as _, DispatchFleetExt as _, DispatchFleetInternal as _,
@@ -34,7 +36,6 @@ use cairn_core::internal::fleet::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::batches::adopted::{adopt, Adoption};
-use cairn_core::runs::batches::checks::CheckExecResult;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{check_lane_adoptions as claims, LocalDb, RowExt, SearchIndex};
@@ -1475,9 +1476,9 @@ pub(super) fn batch_item(
     name: &str,
     input: &str,
     stream: &str,
-) -> cairn_core::internal::fleet::PureVerdictBatchItem {
+) -> cairn_checks::run::batch::PureVerdictBatchItem {
     use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
-    cairn_core::internal::fleet::PureVerdictBatchItem {
+    cairn_checks::run::batch::PureVerdictBatchItem {
         manual_request_id: None,
         result_identity: cairn_domain::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
@@ -3138,7 +3139,7 @@ async fn install_granted_write_for_test(
     id: &str,
     claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
 ) {
-    let recording: cairn_core::execution::checks::CheckAdoptionRecordingPlan =
+    let recording: cairn_checks::run::batch::CheckAdoptionRecordingPlan =
         serde_json::from_value(claim.recording_plans[0].clone()).unwrap();
     let plan = &recording.plan;
     let item = PlannedCheckBatchItem {
@@ -3148,7 +3149,7 @@ async fn install_granted_write_for_test(
         index: 0,
         name: plan.name.clone(),
         input_hash: recording.input_hash.clone(),
-        resource_identity: cairn_core::execution::wire::CheckResourceIdentityInput::Checkpoint {
+        resource_identity: cairn_checks::run::wire::CheckResourceIdentityInput::Checkpoint {
             name: plan.name.clone(),
             command: plan.command.clone(),
         },

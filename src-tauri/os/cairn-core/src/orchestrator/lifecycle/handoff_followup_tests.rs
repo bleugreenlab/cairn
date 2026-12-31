@@ -223,9 +223,9 @@ pub async fn set_wave(orch: &Orchestrator, state: &str) {
 pub async fn route_own_checks_settled(
     orch: &Orchestrator,
 ) -> crate::orchestrator::wakes::WakeRouteAction {
-    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot};
     let snapshot = ChecksSnapshot {
-        settlement: classify(&[], crate::messages::delivery::HeadTurn::Idle, false),
+        settlement: classify(&[], cairn_checks::status::settlement::HeadTurn::Idle, false),
         statuses: Vec::new(),
         terminal_reason: None,
         wave_state: None,

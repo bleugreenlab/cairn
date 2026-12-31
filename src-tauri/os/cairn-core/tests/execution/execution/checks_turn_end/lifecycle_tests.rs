@@ -583,7 +583,7 @@ fn plan(member: &str, head: &str) -> (CheckPlan, String) {
             reuse_refusal: None,
             verdict_runtime: cairn_core::execution::check_identity::expected_verdict_runtime(
                 &cairn_core::execution::check_identity::verdict_runtime(&configured),
-                cairn_core::execution::checks::check_toolchain_identity(),
+                cairn_checks::check_identity::check_toolchain_identity(),
             ),
             memory_class: Default::default(),
             fixes: false,
@@ -596,7 +596,7 @@ fn group_results(
     group: usize,
     kinds: &[Kind],
     request: &(String, String),
-) -> cairn_core::execution::checks::CheckGroupResults {
+) -> cairn_checks::run::batch::CheckGroupResults {
     GROUPS[group]
         .iter()
         .zip(kinds)
@@ -606,17 +606,15 @@ fn group_results(
                 cairn_fleet::coalescing::PublicationCoordination::for_request(request.clone());
             let output = format!("{name}: {kind:?} result of {}\n", request.0);
             let result = match kind {
-                Kind::Pass | Kind::Red => Ok(
-                    cairn_core::internal::runs::batches::checks::CheckExecResult {
-                        exit_code: Some(if kind == Kind::Pass { 0 } else { 1 }),
-                        output,
-                        timed_out: false,
-                        duration_ms: Some(5),
-                        provenance: None,
-                        publication: Some(publication),
-                        unapplied_changes: Vec::new(),
-                    },
-                ),
+                Kind::Pass | Kind::Red => Ok(cairn_checks::failure::CheckExecResult {
+                    exit_code: Some(if kind == Kind::Pass { 0 } else { 1 }),
+                    output,
+                    timed_out: false,
+                    duration_ms: Some(5),
+                    provenance: None,
+                    publication: Some(publication),
+                    unapplied_changes: Vec::new(),
+                }),
                 Kind::Stopped => {
                     let mut metadata: cairn_common::executor_protocol::CellExecutionMeta =
                         serde_json::from_value(serde_json::json!({
@@ -631,7 +629,7 @@ fn group_results(
                         storage_io_bytes_in_window: None,
                         tree: Vec::new(),
                     });
-                    cairn_core::execution::checks::failure::check_result_from_cell_outcome(
+                    cairn_checks::run::delivery::check_result_from_cell_outcome(
                         cairn_common::executor_protocol::CellOutcome::Completed {
                             request_id: request.0.clone(),
                             attempt_id: request.1.clone(),

@@ -2731,10 +2731,7 @@ struct ChildStatus {
     pr: Option<(i64, String)>,
     open_merge_requests: Vec<String>,
     armed_merges: Vec<String>,
-    checks: Vec<(
-        String,
-        cairn_core::internal::execution::checks_status::VerdictState,
-    )>,
+    checks: Vec<(String, cairn_checks::verdict::VerdictState)>,
     unanswered_questions: i64,
     last_activity_at: Option<i64>,
     resolved_at: Option<i64>,
@@ -2913,7 +2910,7 @@ impl ChildStatus {
         if self.checks.is_empty() {
             return None;
         }
-        use cairn_core::internal::execution::checks_status::VerdictState;
+        use cairn_checks::verdict::VerdictState;
         let named = |state: VerdictState| -> Vec<&str> {
             self.checks
                 .iter()
@@ -3359,7 +3356,7 @@ async fn load_children(
             None => newest.push((index, name, job_id, ran_at)),
         }
     }
-    let verdicts = cairn_core::internal::execution::checks_status::job_observation_verdicts(
+    let verdicts = cairn_checks::verdict::job_observation_verdicts(
         db,
         newest
             .iter()
@@ -5158,7 +5155,7 @@ mod tests {
 
     #[test]
     fn the_census_counts_and_names_unverified_checks_apart() {
-        use cairn_core::internal::execution::checks_status::VerdictState;
+        use cairn_checks::verdict::VerdictState;
         let child = ChildStatus {
             uri: "cairn://p/prj/23".into(),
             title: "Lint the port".into(),
