@@ -1402,16 +1402,18 @@ checks:
   # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
   # (the Seatbelt profile) and cairn-common (launchd, process identity), and
   # the macOS-gated tests of cairn-core's lib and integration targets (including
-  # the operator's self-rebuild path). The --os-gated argument selects those
+  # the operator's self-rebuild path) and of cairn-transport's lib (including
+  # the workspace export, which splits an APFS clone only on macOS). Each
+  # --os-gated argument selects those
   # mechanically each run: every module and #[test] fn whose cfg requires
   # target_os = "macos" (the cairn-cfg-gates walk, held by its tests), building
   # only the integration targets that hold one. A Linux verdict does not speak
-  # for them. Measured 12-24 on bginf-studio: 883 s, 1,322 tests, all but
-  # about 15 s of it compiling. The three crates alone took about 50 s (12-11);
-  # the rest is cairn-core's test binaries, which no other main lane builds on
-  # macOS.
+  # for them. Measured 12-31 on bginf-studio: 1,493 s, 1,483 tests, all but
+  # 16 s of it setup and compiling (904 s on another Mac the same day). The
+  # three crates alone took about 50 s (12-11); the rest is the test binaries of
+  # cairn-core and cairn-transport, which no other main lane builds on macOS.
   macos-tests:
-    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core
+    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core --os-gated macos:cairn-transport
     executor:
       os: macos
       requiredToolchains:
@@ -1426,6 +1428,7 @@ checks:
     - rust:cairn-sandbox
     - rust:cairn-common
     - rust:cairn-core
+    - rust:cairn-transport
     impact:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts
