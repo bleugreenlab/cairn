@@ -12492,6 +12492,14 @@ pub struct LearnedResourceEstimate {
 /// cgroups. Cache accounting uses the existing managed-cache byte count. No
 /// executor message, feature flag or required field changes; an older executor
 /// keeps its existing command environment and reports its own measured cache bytes.
+///
+/// cairn/11576 does not move the number. [`ScratchSyncReport`] gains optional,
+/// defaulted `unreadable` and `withheld` lists: the scratch paths an executor was
+/// denied permission to read, and those whose newer version it could not apply.
+/// [`ScratchMaterializeReport`] gains the same `withheld` list for the paths a
+/// command started without the newer version of.
+/// An older runner ignores them. An older executor sends neither, and still
+/// refuses the next batch over an unreadable path.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]
@@ -27781,6 +27789,10 @@ pub struct ScratchSyncReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_synced_bytes: Vec<ScratchEntrySize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsynced_at_start: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_tree: Option<ScratchExecutionTree>,
@@ -27801,6 +27813,8 @@ pub struct ScratchMaterializeReport {
     pub to_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

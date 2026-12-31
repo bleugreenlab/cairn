@@ -115,6 +115,20 @@ fn not_synced_text(report: &ScratchSyncReport) -> String {
         .join(", ")
 }
 
+fn some_of(paths: &[String]) -> String {
+    const NAMED: usize = 8;
+    let mut text = paths
+        .iter()
+        .take(NAMED)
+        .map(|path| format!("`{path}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > NAMED {
+        text.push_str(&format!(" and {} more", paths.len() - NAMED));
+    }
+    text
+}
+
 pub fn compose(
     report: &ScratchSyncReport,
     machine: &str,
@@ -149,6 +163,8 @@ pub fn compose(
     if report.materialize.is_none()
         && report.write_back.is_none()
         && report.not_synced.is_empty()
+        && report.unreadable.is_empty()
+        && report.withheld.is_empty()
         && report.private_recovery_path.is_none()
         && held_elsewhere.is_empty()
         && cleared.is_none()
@@ -163,6 +179,12 @@ pub fn compose(
             "materialized the accepted snapshot privately on {machine} (+{} in {})",
             bytes(materialized.bytes),
             seconds(materialized.ms),
+        )),
+        Some(materialized) if !materialized.withheld.is_empty() => parts.push(format!(
+            "only partly current on {machine} (+{} in {}; the command started without the newer {})",
+            bytes(materialized.bytes),
+            seconds(materialized.ms),
+            some_of(&materialized.withheld)
         )),
         Some(materialized) if materialized.deferred_reason.is_none() => {
             let from = from_machine
@@ -244,6 +266,18 @@ pub fn compose(
             "Scratch not brought current: {reason}. This batch ran against {machine}'s copy as it stood."
         ));
     }
+    if !report.unreadable.is_empty() {
+        lines.push(format!(
+            "Not synced, because Cairn was denied permission to read it on {machine}: {}. Anything synced there earlier keeps its last synced version elsewhere. Make it readable or delete it on {machine} to sync the change.",
+            some_of(&report.unreadable)
+        ));
+    }
+    if !report.withheld.is_empty() {
+        lines.push(format!(
+            "Not updated on {machine}, because Cairn was denied permission there: {}. The node's scratch holds a newer version from elsewhere, and {machine} keeps the copy it had. A batch there brings the newer version once access is restored; if both copies changed, both are kept.",
+            some_of(&report.withheld)
+        ));
+    }
     if !report.not_synced.is_empty() {
         lines.push(format!(
             "Not synced, so present only on {machine}: {}. Dependency trees, test temp roots, cache-tagged directories and nested repositories never travel; recreate them where they are needed, and delete them when done, since they stay on {machine}'s disk until you do.",
@@ -263,7 +297,7 @@ pub fn compose(
                 ));
             }
             None => lines.push(format!(
-                "Not included: writes on {other} not yet written back."
+                "Not included: {other} holds scratch contents the runner does not have, such as unfinished writes or files Cairn may not read there. A batch on {other} names any it cannot read."
             )),
         }
     }

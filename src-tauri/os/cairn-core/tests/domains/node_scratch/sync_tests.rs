@@ -561,6 +561,242 @@ async fn concurrent_conflict(world: World) {
 }
 
 #[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn permissions_are_bypassed() -> bool {
+    let probe = tempfile::NamedTempFile::new().unwrap();
+    set_mode(probe.path(), 0o000);
+    let bypassed = std::fs::File::open(probe.path()).is_ok();
+    if bypassed {
+        let test = cairn_common::skip_ledger::current_test_name();
+        cairn_common::skip_ledger::record_skip(&test, "write-permission-bypassed");
+    }
+    bypassed
+}
+
+#[cfg(unix)]
+async fn cas_world() -> World {
+    let [_, current] = parity_peers();
+    world_with_peers(None, current, current).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_path_is_neither_a_deletion_nor_a_reason_to_refuse_work() {
+    if permissions_are_bypassed() {
+        return;
+    }
+    for (locked, open) in [("kept/one", 0o644), ("kept", 0o755)] {
+        let world = cas_world().await;
+        let seed = world.a.prepare(&world.grant().await).await;
+        std::fs::create_dir(seed.tree.join("kept")).unwrap();
+        std::fs::write(seed.tree.join("kept/one"), "synced").unwrap();
+        std::fs::write(seed.tree.join("plain"), "one").unwrap();
+        world.a.finish(seed).await;
+
+        let on_b = world.b.prepare(&world.grant().await).await;
+        let tree = on_b.tree.clone();
+        std::fs::write(tree.join("plain"), "two").unwrap();
+        set_mode(&tree.join(locked), 0o000);
+        let report = world.b.finish(on_b).await;
+        assert!(
+            matches!(applied(&report), ScratchWriteBackOutcome::Applied { .. }),
+            "{report:?}"
+        );
+        assert_eq!(report.unreadable, [locked]);
+        assert!(report.dirty);
+        let reclaimable = || {
+            !world
+                .b
+                .replicas
+                .reclaimable(std::time::Duration::ZERO)
+                .is_empty()
+        };
+        assert!(!reclaimable());
+
+        let on_a = world.a.prepare(&world.grant().await).await;
+        assert_eq!(read(&on_a.tree, "plain").as_deref(), Some("two"));
+        assert_eq!(read(&on_a.tree, "kept/one").as_deref(), Some("synced"));
+        world.a.finish(on_a).await;
+
+        replica::retry_write_backs(&world.b.replicas, &world.b.transport, "retry").await;
+        assert!(!reclaimable());
+
+        let quiet = world.b.prepare(&world.grant().await).await;
+        let report = world.b.finish(quiet).await;
+        assert!(report.dirty && report.write_back.is_none(), "{report:?}");
+        assert!(!reclaimable());
+
+        let cleanup = world.b.prepare(&world.grant().await).await;
+        set_mode(&tree.join(locked), open);
+        std::fs::remove_file(tree.join("kept/one")).unwrap();
+        let report = world.b.finish(cleanup).await;
+        assert!(!report.dirty && report.unreadable.is_empty(), "{report:?}");
+        assert!(reclaimable());
+        let on_a = world.a.prepare(&world.grant().await).await;
+        assert_eq!(read(&on_a.tree, "kept/one"), None);
+        world.a.finish(on_a).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_version_of_an_unreadable_path_loses_neither_copy() {
+    if permissions_are_bypassed() {
+        return;
+    }
+    for (case, synced_before, local) in [
+        ("deleted", true, None),
+        ("unchanged", true, Some("draft")),
+        ("different", true, Some("from b")),
+        ("never synced", false, Some("from b")),
+    ] {
+        let world = cas_world().await;
+        if synced_before {
+            let seed = world.b.prepare(&world.grant().await).await;
+            std::fs::write(seed.tree.join("report"), "draft").unwrap();
+            world.b.finish(seed).await;
+        }
+        let on_b = world.b.prepare(&world.grant().await).await;
+        let tree = on_b.tree.clone();
+        let report_path = tree.join("report");
+        std::fs::write(&report_path, local.unwrap_or("draft")).unwrap();
+        set_mode(&report_path, 0o000);
+        world.b.finish(on_b).await;
+
+        let on_a = world.a.prepare(&world.grant().await).await;
+        std::fs::write(on_a.tree.join("report"), "from a").unwrap();
+        std::fs::write(on_a.tree.join("beside"), "new").unwrap();
+        world.a.finish(on_a).await;
+
+        for _ in 0..2 {
+            let on_b = world.b.prepare(&world.grant().await).await;
+            assert_eq!(read(&tree, "beside").as_deref(), Some("new"), "{case}");
+            let report = world.b.finish(on_b).await;
+            assert_eq!(report.withheld, ["report"], "{case}");
+            assert!(report.dirty, "{case}");
+        }
+
+        let on_b = world.b.prepare(&world.grant().await).await;
+        set_mode(&report_path, 0o644);
+        assert_eq!(
+            read(&tree, "report").as_deref(),
+            Some(local.unwrap_or("draft")),
+            "{case}"
+        );
+        if local.is_none() {
+            std::fs::remove_file(&report_path).unwrap();
+        }
+        world.b.finish(on_b).await;
+
+        for machine in [&world.b, &world.a] {
+            let prepared = machine.prepare(&world.grant().await).await;
+            assert_eq!(
+                read(&prepared.tree, "report").as_deref(),
+                Some("from a"),
+                "{case}"
+            );
+            assert_eq!(
+                read(&prepared.tree, "report~conflict-wb").as_deref(),
+                local.filter(|local| *local != "draft"),
+                "{case}"
+            );
+            let report = machine.finish(prepared).await;
+            assert!(!report.dirty && report.withheld.is_empty(), "{report:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_a_read_only_directory_refuses_blocks_filing_and_is_reported_as_missing() {
+    if permissions_are_bypassed() {
+        return;
+    }
+    let world = cas_world().await;
+    let seed = world.b.prepare(&world.grant().await).await;
+    let sealed = seed.tree.join("sealed");
+    std::fs::create_dir(&sealed).unwrap();
+    std::fs::write(sealed.join("leaf"), "old").unwrap();
+    set_mode(&sealed, 0o555);
+    world.b.finish(seed).await;
+    let on_a = world.a.prepare(&world.grant().await).await;
+    std::fs::write(on_a.tree.join("sealed/leaf"), "new").unwrap();
+    std::fs::write(on_a.tree.join("beside"), "new").unwrap();
+    world.a.finish(on_a).await;
+
+    let on_b = world.b.prepare(&world.grant().await).await;
+    assert_eq!(read(&on_b.tree, "sealed/leaf").as_deref(), Some("old"));
+    assert_eq!(read(&on_b.tree, "beside").as_deref(), Some("new"));
+    let report = world.b.finish(on_b).await;
+    let started = report.materialize.as_ref().unwrap();
+    assert_eq!(started.withheld, ["sealed/leaf"]);
+    assert!(report.unreadable.is_empty());
+    let told =
+        cairn_core::internal::node_scratch::report::compose(&report, "b", None, Ok(0), &[], None)
+            .unwrap();
+    assert!(
+        !told.contains("brought current") && told.contains("`sealed/leaf`"),
+        "{told}"
+    );
+
+    let mut accepted = world.grant().await;
+    accepted.require_exact_head = true;
+    let probed = replica::scratch_filing_probe(&world.b.replicas, &world.scratch_id)
+        .await
+        .unwrap();
+    let refused = exact(&world.b, &accepted).await.err().expect("withheld");
+    assert_eq!(refused.blockers, probed.blockers);
+    assert!(probed.blockers[0].contains("`sealed/leaf`"), "{probed:?}");
+
+    set_mode(&sealed, 0o755);
+    let on_b = world.b.prepare(&world.grant().await).await;
+    world.b.finish(on_b).await;
+    assert!(
+        replica::scratch_filing_probe(&world.b.replicas, &world.scratch_id)
+            .await
+            .unwrap()
+            .blockers
+            .is_empty()
+    );
+    let prepared = exact(&world.b, &accepted).await.expect("applied");
+    assert_eq!(read(&prepared.tree, "sealed/leaf").as_deref(), Some("new"));
+    world.b.finish(prepared).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_work_refuses_an_unreadable_path_by_name_until_it_is_cleared() {
+    if permissions_are_bypassed() {
+        return;
+    }
+    let world = cas_world().await;
+    let seed = world.b.prepare(&world.grant().await).await;
+    let fixture = seed.tree.join("fixture");
+    std::fs::write(seed.tree.join("approved"), "one").unwrap();
+    std::fs::write(&fixture, "secret").unwrap();
+    set_mode(&fixture, 0o000);
+    world.b.finish(seed).await;
+    let mut accepted = world.grant().await;
+    accepted.require_exact_head = true;
+
+    let probed = replica::scratch_filing_probe(&world.b.replicas, &world.scratch_id)
+        .await
+        .unwrap();
+    let refused = exact(&world.b, &accepted).await.err().expect("unreadable");
+    assert_eq!(refused.blockers, probed.blockers);
+    assert!(probed.blockers[0].contains("`fixture`"), "{probed:?}");
+
+    std::fs::remove_file(&fixture).unwrap();
+    let prepared = exact(&world.b, &accepted).await.expect("cleared");
+    world.b.finish(prepared).await;
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_file_stays_private_on_another_machine() {
     for peer in parity_peers() {
