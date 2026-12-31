@@ -1824,15 +1824,14 @@ checks:
       platforms:
       - linux
       notify: testing
-  # The std-only source audits (src-tauri/source-audits, docs/checks-requests.md
-  # "Source audits"): text scans that hold a boundary across or within crates
-  # and need nothing but std. The crate has no dependencies and its own
-  # workspace, so the whole run is about 10 s even from cold: measured 12-15
-  # on bgsrv-ub (Linux, 8 cores), the optimized build 5.1 s and the 81 audits
-  # 4.8 s, peaking at 262 MiB building and 142 MiB testing. It still runs at
-  # review, not write: a write cell holds no build of the crate, and the
-  # lane's first write rows took 14 to 20 s, half the write cadence's 30 s
-  # budget. The Rust boundary audits share one read of their corpus.
+  # The source audits (src-tauri/source-audits, docs/checks-requests.md
+  # "Source audits"): text scans that hold a boundary across or within crates.
+  # The crate has its own workspace and one test dependency, syn. On bgsrv-ub2
+  # (Linux, 4 cores) the whole run takes about 34 s from cold, 12 s after an
+  # edit to the crate and 10 s with nothing to compile. It runs at review, not
+  # write: a write cell holds no build of the crate, and a cold run is over the
+  # write cadence's 30 s budget. The Rust boundary audits share one read of
+  # their corpus.
   # Never rerun: every audit is a whole-surface guard (tenet 1505), and the
   # script hands off libtest's rows as a `cargo-test` result. The script also
   # runs the TypeScript-compiler phase that owns JSDoc under packages/sdk/
