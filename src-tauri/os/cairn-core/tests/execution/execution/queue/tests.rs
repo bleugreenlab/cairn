@@ -29,6 +29,8 @@ fn seated_under(
         .collect()
 }
 use Activity::{Active, Dormant, Wanting};
+
+type FactsCase<'a> = (&'a str, Option<&'a str>, String, Activity, Option<&'a str>);
 #[test]
 fn an_ordinary_arrival_and_wake_cannot_take_an_incumbent_seat() {
     let mut facts = facts(&[
@@ -1837,6 +1839,358 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
                 .all(|step| step.starts_with("SEARCH ") && step.contains("(id=?)")),
             "{sql}:\n{plan}"
         );
+    }
+}
+
+fn graph(nodes: serde_json::Value, edges: &[(&str, &str, &str, &str)]) -> String {
+    use cairn_core::models::{
+        ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
+    };
+    let nodes = nodes
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(id, node)| {
+            let mut node = node.clone();
+            node["id"] = id.as_str().into();
+            node["name"] = id.as_str().into();
+            node["position"] = serde_json::json!({"x": 0.0, "y": 0.0});
+            serde_json::from_value(node).unwrap()
+        })
+        .collect();
+    let edges = edges
+        .iter()
+        .map(|(source, handle, target, kind)| {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("{source}-{target}"), "edgeType": kind,
+                "sourceNodeId": source, "sourceHandle": handle,
+                "targetNodeId": target, "targetHandle": "input",
+            }))
+            .unwrap()
+        })
+        .collect();
+    ExecutionSnapshot::new(
+        RecipeSnapshot {
+            id: "r".into(),
+            name: "R".into(),
+            description: None,
+            trigger: RecipeTrigger::Manual,
+            nodes,
+            edges,
+        },
+        HashMap::new(),
+        HashMap::new(),
+        TriggerContext {
+            issue_id: None,
+            project_id: "p".into(),
+            trigger_type: TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+    )
+    .to_json()
+    .unwrap()
+}
+
+fn delivery_graph() -> String {
+    graph(
+        serde_json::json!({
+            "planner": {"nodeType": "agent"},
+            "builder": {"nodeType": "agent"},
+            "pr": {"nodeType": "pr", "actionConfig": {"inputSchema": {"name": "create-pr"}}},
+            "after": {"nodeType": "action"},
+        }),
+        &[
+            ("planner", "output", "builder", "control"),
+            ("builder", "publish", "pr", "control"),
+            ("pr", "open", "after", "control"),
+        ],
+    )
+}
+
+async fn seed_graphed(db: &LocalDb, n: usize, id: &str, snapshot: Option<&str>, sql: &str) {
+    seed_execution(db, n, id).await;
+    db.execute(
+        "UPDATE executions SET snapshot = ?2 WHERE id = ?1",
+        cairn_db::turso::params![id, snapshot],
+    )
+    .await
+    .unwrap();
+    db.execute_script(sql.replace('@', id)).await.unwrap();
+}
+
+fn node_job(id: &str, node: &str, status: &str, at: i64) -> String {
+    format!(
+        "INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,created_at,updated_at)
+           VALUES('{id}-@','@',{},'i-@','p','{status}',{at},1);",
+        if node.is_empty() { "NULL".into() } else { format!("'{node}'") }
+    )
+}
+
+fn node_action(node: &str, status: &str) -> String {
+    format!(
+        "INSERT INTO action_runs(id,execution_id,recipe_node_id,action_config_id,project_id,status,created_at)
+           VALUES('a-{node}-@','@','{node}','x','p','{status}',1);"
+    )
+}
+
+fn output(job: &str, name: &str, confirmed: i64) -> String {
+    format!(
+        "INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,confirmed,created_at,updated_at)
+           VALUES('o-{job}-{name}-@','{job}-@','custom','{{}}',1,'{name}',{confirmed},1,1);"
+    )
+}
+
+fn routed(node: &str, port: &str, outcome: &str, at: i64) -> String {
+    format!(
+        "INSERT INTO condition_evaluations(id,execution_id,recipe_node_id,result_port,outcome,evaluated_at)
+           VALUES('c-{at}-@','@','{node}','{port}','{outcome}',{at});"
+    )
+}
+
+fn ended_turn(id: &str, sequence: i64, reason: &str, predecessor: &str) -> String {
+    format!(
+        "INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,end_reason,predecessor_id,created_at,updated_at)
+           VALUES('{id}-@','s-@','b-@',{sequence},'interrupted','initial','{reason}',{},{sequence},1);
+         UPDATE jobs SET current_turn_id='{id}-@' WHERE id='b-@';",
+        if predecessor.is_empty() { "NULL".into() } else { format!("'{predecessor}-@'") }
+    )
+}
+
+fn session(job: &str) -> String {
+    format!(
+        "INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+           VALUES('s-@','{job}-@','claude','open',1,1,1);"
+    )
+}
+
+fn gated_hold(job: &str) -> String {
+    format!(
+        "INSERT INTO provider_limit_holds(id,job_id,backend,boundary_source,kind,resume_gate,created_at,updated_at)
+           VALUES('h-@','{job}-@','claude','credits_depleted','launch','launch_failed',1,1);"
+    )
+}
+
+const OPEN_PR: &str =
+    "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,opened_at,updated_at)
+       VALUES('m-@','b-@','p','i-@','T','s','t',1,1);";
+
+const QUESTION: &str = "UPDATE jobs SET open_questions = 1 WHERE id = 'b-@';";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_facts_read_decides_each_readiness_and_wait_rule() {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    let db = orch.db.local.clone();
+    seed_project(&db).await;
+    let delivery = delivery_graph();
+    let branching = graph(
+        serde_json::json!({
+            "check": {"nodeType": "condition"},
+            "after": {"nodeType": "action"},
+        }),
+        &[("check", "yes", "after", "control")],
+    );
+    let submitting = graph(
+        serde_json::json!({
+            "builder": {"nodeType": "agent"},
+            "report": {"nodeType": "artifact",
+                       "artifactConfig": {"name": "result", "schema": {"type": "object"}}},
+            "after": {"nodeType": "action"},
+        }),
+        &[
+            ("builder", "context-out", "report", "context"),
+            ("report", "submitted", "after", "control"),
+        ],
+    );
+    let chained = graph(
+        serde_json::json!({
+            "first": {"nodeType": "action"},
+            "after": {"nodeType": "action"},
+        }),
+        &[("first", "output", "after", "control")],
+    );
+    let builder = |planner: &str| {
+        node_job("p", "planner", planner, 1) + &node_job("b", "builder", "pending", 1)
+    };
+    let loose = |rest: &str| node_job("b", "", "pending", 1) + rest;
+    let resting = |rest: &str| node_job("b", "builder", "idle", 1) + rest;
+    let both = |first: (&str, i64), second: (&str, i64)| {
+        node_job("p1", "planner", first.0, first.1)
+            + &node_job("p2", "planner", second.0, second.1)
+            + &node_job("b", "builder", "pending", 1)
+    };
+    let (d, b, s, c) = (
+        Some(delivery.as_str()),
+        Some(branching.as_str()),
+        Some(submitting.as_str()),
+        Some(chained.as_str()),
+    );
+    let broken = Some("not json");
+    let cases: Vec<FactsCase> = vec![
+        ("bare", None, String::new(), Dormant, None),
+        ("dep-unmet", d, builder("blocked"), Dormant, None),
+        ("dep-met", d, builder("complete"), Wanting, None),
+        ("admitted", d, builder("complete"), Active, None),
+        ("dep-retried", d, both(("complete", 1), ("blocked", 2)), Dormant, None),
+        ("dep-cancelled-retry", d, both(("complete", 1), ("cancelled", 2)), Wanting, None),
+        ("dep-tied", d, both(("blocked", 1), ("complete", 1)), Dormant, None),
+        ("loose", None, loose(""), Wanting, None),
+        ("loose-broken", broken, loose(""), Wanting, None),
+        ("node-no-snapshot", None, node_job("b", "builder", "pending", 1), Dormant, None),
+        ("held", None, loose(&gated_hold("b")), Dormant, Some("provider decision")),
+        ("cut", None, loose(&(session("b") + &ended_turn("t", 1, "crash", ""))), Dormant, None),
+        ("stopped", None, loose(&(session("b") + &ended_turn("t", 1, "superseded", ""))), Wanting, None),
+        ("refused-after-cut", None,
+            loose(&(session("b") + &ended_turn("t", 1, "crash", "")
+                + &ended_turn("u", 2, "launch_refused", "t") + &ended_turn("v", 3, "launch_refused", "u"))),
+            Dormant, None),
+        ("refused-only", None,
+            loose(&(session("b") + &ended_turn("u", 1, "launch_refused", ""))), Wanting, None),
+        ("issue-done", None,
+            loose("UPDATE issues SET status='merged' WHERE id='i-@';"), Dormant, None),
+        ("action-running", None, node_action("pr", "running"), Active, None),
+        ("action-pending-broken", broken, node_action("pr", "pending"), Active, None),
+        ("action-settled-no-snapshot", None, node_action("pr", "failed"), Dormant, None),
+        ("published", d, resting(&output("b", "create-pr", 1)), Active, None),
+        ("unconfirmed", d, resting(&output("b", "create-pr", 0)), Dormant, Some("review")),
+        ("other-output", d, resting(&output("b", "notes", 1)), Dormant, None),
+        ("dispatched", d, resting(&(output("b", "create-pr", 1) + &node_action("pr", "failed"))), Dormant, None),
+        ("port-fired", d,
+            node_action("pr", "blocked")
+                + "INSERT INTO pr_node_port_fires(id,execution_id,recipe_node_id,port,fired_at) VALUES('f-@','@','pr','open',1);",
+            Active, None),
+        ("other-port-fired", d,
+            node_action("pr", "blocked")
+                + "INSERT INTO pr_node_port_fires(id,execution_id,recipe_node_id,port,fired_at) VALUES('f-@','@','pr','merge',1);",
+            Dormant, None),
+        ("routed", b, routed("check", "no", "routed", 1) + &routed("check", "yes", "routed", 2), Active, None),
+        ("rerouted", b, routed("check", "yes", "routed", 1) + &routed("check", "no", "routed", 2), Dormant, None),
+        ("routed-then-blocked", b, routed("check", "yes", "routed", 1) + &routed("check", "no", "blocked", 2), Active, None),
+        ("submitted", s, resting(&output("b", "result", 1)), Active, None),
+        ("not-submitted", s, resting(&output("b", "notes", 1)), Dormant, None),
+        ("chained", c, node_action("first", "complete"), Active, None),
+        ("chain-failed", c, node_action("first", "failed"), Dormant, None),
+        ("person-first", d, resting(&(gated_hold("b") + OPEN_PR + QUESTION)), Dormant, Some("person")),
+        ("operator-request", d,
+            resting(&(session("b")
+                + "INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at) VALUES('r-@','b-@','s-@','exited',1,1);"
+                + &ended_turn("t", 1, "superseded", "")
+                + "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+                     VALUES('w-@','b-@','r-@','s-@','t-@','call','{\"kind\":\"operator_request\"}','pending',1,'operator_request');")),
+            Dormant, Some("person")),
+        ("provider-before-review", d, resting(&(gated_hold("b") + OPEN_PR)), Dormant, Some("provider decision")),
+        ("open-pr", d, resting(OPEN_PR), Dormant, Some("review")),
+        ("closed-pr", d, resting(&(OPEN_PR.to_string() + "UPDATE merge_requests SET status='closed' WHERE id='m-@';")), Dormant, None),
+        ("sibling-approval", None,
+            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,lifecycle,started_at,seq)
+               VALUES('old-@','r','i-@','p','complete','superseded',1,2);
+             INSERT INTO jobs(id,execution_id,issue_id,project_id,status,created_at,updated_at)
+               VALUES('b-@','old-@','i-@','p','idle',1,1);".to_string() + &output("b", "plan", 0),
+            Dormant, Some("review")),
+        ("working-broken", broken, node_job("b", "builder", "running", 1), Active, None),
+        ("ready-over-review", d, builder("complete") + OPEN_PR, Wanting, None),
+    ];
+    for (n, (id, snapshot, sql, _, _)) in cases.iter().enumerate() {
+        seed_graphed(&db, n + 1, id, *snapshot, sql).await;
+    }
+    seed_stored_status(&db).await;
+    db.execute_script(
+        "UPDATE jobs SET hold_standing = 'none' WHERE id = 'b-held';
+         INSERT INTO run_queue(execution_id,issue_id,rank,added_at,admitted_at)
+           VALUES('admitted','i-admitted',1,1,1);",
+    )
+    .await
+    .unwrap();
+
+    let stored = stored_rows(&db).await.unwrap();
+    let (facts, _, _) = execution_facts(&orch, &stored).await.unwrap();
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(id, _, _, activity, wait)| {
+            let found = facts
+                .get(*id)
+                .map(|fact| (fact.activity, fact.external_wait));
+            (found != Some((*activity, *wait)))
+                .then(|| format!("{id}: {found:?}, expected {:?}", (activity, wait)))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    for (id, snapshot) in [("bare", "not json"), ("dep-met", "not json")] {
+        db.execute(
+            "UPDATE executions SET snapshot = ?2 WHERE id = ?1",
+            cairn_db::turso::params![id, snapshot],
+        )
+        .await
+        .unwrap();
+        assert!(
+            execution_facts(&orch, &stored).await.is_err(),
+            "{id} needs its snapshot and cannot read it"
+        );
+        db.execute(
+            "UPDATE executions SET snapshot = NULL WHERE id = ?1",
+            cairn_db::turso::params![id],
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_facts_read_costs_the_same_statements_however_many_executions_rest() {
+    let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
+    let db = orch.db.local.clone();
+    seed_project(&db).await;
+    let delivery = delivery_graph();
+    let shapes = [
+        (
+            Dormant,
+            node_job("p", "planner", "blocked", 1) + &node_job("b", "builder", "pending", 1),
+        ),
+        (
+            Wanting,
+            node_job("p", "planner", "complete", 1) + &node_job("b", "builder", "pending", 1),
+        ),
+        (
+            Active,
+            node_job("b", "builder", "idle", 1) + &output("b", "create-pr", 1),
+        ),
+        (
+            Dormant,
+            node_job("b", "builder", "idle", 1) + &output("b", "create-pr", 0),
+        ),
+        (Dormant, node_action("pr", "blocked")),
+    ];
+    let mut costs = Vec::new();
+    for size in [5, 50] {
+        for n in (0..size).skip(costs.len() * 5) {
+            let id = format!("e{n}");
+            seed_graphed(&db, n + 1, &id, Some(&delivery), &shapes[n % 5].1).await;
+        }
+        seed_stored_status(&db).await;
+        execution_facts(&orch, &[]).await.unwrap();
+        let before = db.read_statement_count();
+        let (facts, _, _) = execution_facts(&orch, &[]).await.unwrap();
+        costs.push(db.read_statement_count() - before);
+        assert_eq!(facts.len(), size);
+        for n in 0..size {
+            assert_eq!(facts[&format!("e{n}")].activity, shapes[n % 5].0, "e{n}");
+        }
+    }
+    println!("statements: {costs:?}");
+    assert_eq!(costs[0], costs[1], "statements for 5 and for 50 executions");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_external_wait_reads_seek_their_ids() {
+    let db = cairn_core_base::storage::migrated_test_db("external-wait-plans.db").await;
+    for sql in cairn_core::execution::queue::EXTERNAL_WAIT_READS {
+        for count in [1, 60, cairn_db::sql::IN_LIST_CHUNK] {
+            let ids: Vec<String> = (0..count).map(|n| format!("id-{n}")).collect();
+            let (list, params) = cairn_db::sql::text_in_list(&ids);
+            let plan = cairn_db::storage::query_plan(&db, &sql(&list), params).await;
+            assert!(!plan.contains("SCAN"), "{count} ids:\n{plan}");
+        }
     }
 }
 

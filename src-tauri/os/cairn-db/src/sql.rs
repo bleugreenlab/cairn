@@ -70,6 +70,33 @@ pub fn verdict_arch_clause(prefix: &str, os: &str, counted: &[String]) -> String
 // WHY: keeps each bound statement under the engine's bind-variable limit.
 pub const IN_LIST_CHUNK: usize = 500;
 
+// WHY: a connection caches a compiled statement by its text, so a bound list is filled up to a
+// power of two by repeating an entry; `IN` matches a repeated id once.
+pub fn filled_list<T: Clone>(chunk: &[T]) -> Vec<T> {
+    let mut filled = chunk.to_vec();
+    if let Some(first) = chunk.first() {
+        let size = chunk.len().next_power_of_two().min(IN_LIST_CHUNK);
+        filled.resize(size.max(chunk.len()), first.clone());
+    }
+    filled
+}
+
+pub async fn each_listed_row(
+    conn: &crate::storage::TrackedConnection,
+    ids: &[String],
+    sql: impl Fn(&str) -> String,
+    mut each: impl FnMut(&turso::Row) -> crate::storage::DbResult<()>,
+) -> crate::storage::DbResult<()> {
+    for chunk in ids.chunks(IN_LIST_CHUNK) {
+        let (list, params) = text_in_list(&filled_list(chunk));
+        let mut rows = conn.query(&sql(&list), params).await?;
+        while let Some(row) = rows.next().await? {
+            each(&row)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{placeholders, verdict_arch_clause, verdict_platform_in};
@@ -103,6 +130,54 @@ mod tests {
             " AND o.verdict_arch IN ('x86_64','aarch64')"
         );
         assert_eq!(clause(&["linux/'; --"]), " AND 0");
+    }
+
+    #[tokio::test]
+    async fn a_listed_read_returns_each_row_once_and_repeats_its_text_as_the_list_grows() {
+        let db = crate::storage::migrated_test_db("listed-rows").await;
+        db.execute_script(
+            "CREATE TABLE listed (id TEXT PRIMARY KEY, grp TEXT);
+             CREATE INDEX listed_grp ON listed(grp);
+             INSERT INTO listed VALUES ('a','x'), ('b','x'), ('c','y'), ('d','z');",
+        )
+        .await
+        .unwrap();
+        for (column, ids, expected) in [
+            ("id", vec!["a", "b", "c"], vec!["a", "b", "c"]),
+            ("grp", vec!["x", "y", "absent"], vec!["a", "b", "c"]),
+            ("id", vec![], vec![]),
+        ] {
+            let ids: Vec<String> = ids.into_iter().map(String::from).collect();
+            let mut found = db
+                .read(move |conn| {
+                    let ids = ids.clone();
+                    Box::pin(async move {
+                        let mut found = Vec::new();
+                        super::each_listed_row(
+                            conn,
+                            &ids,
+                            |list| format!("SELECT id FROM listed WHERE {column} IN ({list})"),
+                            |row| {
+                                found.push(crate::storage::RowExt::text(row, 0)?);
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                        Ok(found)
+                    })
+                })
+                .await
+                .unwrap();
+            found.sort();
+            assert_eq!(found, expected, "{column}");
+        }
+        for count in 9..=16 {
+            let ids: Vec<usize> = (0..count).collect();
+            let filled = super::filled_list(&ids);
+            assert_eq!(filled.len(), 16, "{count} ids");
+            assert_eq!(filled[..count], ids);
+        }
+        assert_eq!(super::filled_list(&[7; 300]).len(), super::IN_LIST_CHUNK);
     }
 
     #[test]

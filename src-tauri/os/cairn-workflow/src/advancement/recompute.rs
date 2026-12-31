@@ -460,17 +460,32 @@ pub async fn issue_is_terminal_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
 ) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
-            concat!(
-                "SELECT 1 FROM issues WHERE id = ?1 AND status IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ") LIMIT 1"
-            ),
-            (issue_id,),
-        )
-        .await?;
-    Ok(rows.next().await?.is_some())
+    Ok(!terminal_issues_conn(conn, &[issue_id.to_string()])
+        .await?
+        .is_empty())
+}
+
+pub(super) async fn terminal_issues_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    issue_ids: &[String],
+) -> DbResult<HashSet<String>> {
+    let mut terminal = HashSet::new();
+    cairn_db::sql::each_listed_row(
+        conn,
+        issue_ids,
+        |list| {
+            format!(
+                "SELECT id FROM issues WHERE id IN ({list}) AND +status IN ({})",
+                cairn_db::resolved_issue_statuses_sql!()
+            )
+        },
+        |row| {
+            terminal.insert(row.text(0)?);
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(terminal)
 }
 
 struct NodeJobFacts {

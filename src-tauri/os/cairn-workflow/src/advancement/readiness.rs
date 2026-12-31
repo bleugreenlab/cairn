@@ -10,7 +10,7 @@ use cairn_workflow_core::readiness::{
     Requirement,
 };
 
-fn edge_views(edges: &[DbRecipeEdge]) -> Vec<EdgeView<'_>> {
+pub(super) fn edge_views(edges: &[DbRecipeEdge]) -> Vec<EdgeView<'_>> {
     edges
         .iter()
         .map(|edge| EdgeView {
@@ -23,7 +23,10 @@ fn edge_views(edges: &[DbRecipeEdge]) -> Vec<EdgeView<'_>> {
         .collect()
 }
 
-fn node_view<'a>(node_map: &HashMap<&str, &'a DbRecipeNode>, id: &str) -> Option<NodeView<'a>> {
+pub(super) fn node_view<'a>(
+    node_map: &HashMap<&str, &'a DbRecipeNode>,
+    id: &str,
+) -> Option<NodeView<'a>> {
     node_map.get(id).map(|node| NodeView {
         kind: &node.node_type,
         config: node.config.as_deref(),
@@ -66,6 +69,46 @@ pub(super) struct NodeReadiness<'a> {
     pub(super) conn: &'a TrackedConnection,
     pub(super) execution_id: &'a str,
     jobs: Option<HashMap<String, LiveNodeJob>>,
+    loaded: Option<&'a LoadedNodeFacts>,
+}
+
+#[derive(Default)]
+pub(super) struct LoadedNodeFacts {
+    pub(super) complete_actions: HashSet<String>,
+    pub(super) routed_ports: HashMap<String, String>,
+    pub(super) fired_ports: HashSet<(String, String)>,
+    pub(super) jobs: HashMap<String, LiveNodeJob>,
+    pub(super) submitted: HashSet<(String, String)>,
+    pub(super) confirmed: HashSet<(String, String)>,
+}
+
+impl LoadedNodeFacts {
+    fn meets(&self, requirement: &Requirement<'_>) -> bool {
+        let has = |outputs: &HashSet<(String, String)>, node: &str, name: &str| {
+            self.jobs
+                .get(node)
+                .is_some_and(|job| outputs.contains(&(job.id.clone(), name.to_string())))
+        };
+        match requirement {
+            Requirement::ActionComplete { source } => self.complete_actions.contains(*source),
+            Requirement::ConditionRouted { source, port } => {
+                self.routed_ports.get(*source).map(String::as_str) == Some(*port)
+            }
+            Requirement::PublicationConfirmed { source, input } => {
+                has(&self.confirmed, source, input)
+            }
+            Requirement::ArtifactSubmitted { producer, name } => {
+                has(&self.submitted, producer, name)
+            }
+            Requirement::PrPortFired { source, port } => self
+                .fired_ports
+                .contains(&(source.to_string(), port.to_string())),
+            Requirement::JobComplete { source } => self
+                .jobs
+                .get(*source)
+                .is_some_and(|job| job.status == "complete"),
+        }
+    }
 }
 
 impl<'a> NodeReadiness<'a> {
@@ -74,6 +117,18 @@ impl<'a> NodeReadiness<'a> {
             conn,
             execution_id,
             jobs: None,
+            loaded: None,
+        }
+    }
+
+    pub(super) fn loaded(
+        conn: &'a TrackedConnection,
+        execution_id: &'a str,
+        facts: &'a LoadedNodeFacts,
+    ) -> Self {
+        Self {
+            loaded: Some(facts),
+            ..Self::point(conn, execution_id)
         }
     }
 
@@ -83,6 +138,7 @@ impl<'a> NodeReadiness<'a> {
             conn,
             execution_id,
             jobs: Some(jobs),
+            loaded: None,
         })
     }
 
@@ -123,6 +179,9 @@ impl<'a> NodeReadiness<'a> {
     }
 
     async fn requirement_met(&self, requirement: &Requirement<'_>) -> DbResult<bool> {
+        if let Some(facts) = self.loaded {
+            return Ok(facts.meets(requirement));
+        }
         let conn = self.conn;
         let execution_id = self.execution_id;
         match requirement {
@@ -380,56 +439,109 @@ pub async fn job_head_cut_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
-    let mut next = crate::storage::query_opt_text_conn(
+    Ok(!head_cut_jobs_conn(conn, &[job_id.to_string()])
+        .await?
+        .is_empty())
+}
+
+pub(super) async fn head_cut_jobs_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_ids: &[String],
+) -> DbResult<HashSet<String>> {
+    let mut walking = Vec::new();
+    cairn_db::sql::each_listed_row(
         conn,
-        concat!(
-            "SELECT ",
-            cairn_db::job_head_turn_id_sql!(),
-            " FROM jobs j WHERE j.id = ?1"
-        ),
-        (job_id,),
+        job_ids,
+        |list| {
+            format!(
+                "SELECT j.id, {} FROM jobs j WHERE j.id IN ({list})",
+                cairn_db::job_head_turn_id_sql!()
+            )
+        },
+        |row| {
+            if let Some(turn) = row.opt_text(1)? {
+                walking.push((row.text(0)?, turn));
+            }
+            Ok(())
+        },
     )
     .await?;
-    static LINK_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "SELECT COALESCE(t.end_reason, ''), t.predecessor_id, {}
-               FROM turns t WHERE t.id = ?1",
-            cairn_db::watchdog_handover::handed_over_cut_sql("t")
-        )
-    });
+    let mut cut = HashSet::new();
     for _ in 0..REFUSED_LINKS {
-        let Some(turn_id) = next.take() else {
-            return Ok(false);
-        };
-        let mut rows = conn.query(LINK_SQL.as_str(), (turn_id.as_str(),)).await?;
-        let Some(row) = rows.next().await? else {
-            return Ok(false);
-        };
-        let (reason, predecessor, handed_over) = (row.text(0)?, row.opt_text(1)?, row.i64(2)? != 0);
-        drop(rows);
-        match reason.parse::<cairn_domain::TurnEndReason>() {
-            Ok(cairn_domain::TurnEndReason::LaunchRefused) => next = predecessor,
-            Ok(reason) => return Ok(reason.is_cut() || handed_over),
-            Err(_) => return Ok(false),
+        if walking.is_empty() {
+            break;
         }
+        let turns: Vec<String> = walking.iter().map(|(_, turn)| turn.clone()).collect();
+        let mut links = HashMap::new();
+        cairn_db::sql::each_listed_row(
+            conn,
+            &turns,
+            |list| {
+                format!(
+                    "SELECT t.id, COALESCE(t.end_reason, ''), t.predecessor_id, {}
+                       FROM turns t WHERE t.id IN ({list})",
+                    cairn_db::watchdog_handover::handed_over_cut_sql("t")
+                )
+            },
+            |row| {
+                links.insert(
+                    row.text(0)?,
+                    (row.text(1)?, row.opt_text(2)?, row.i64(3)? != 0),
+                );
+                Ok(())
+            },
+        )
+        .await?;
+        let mut next = Vec::new();
+        for (job, turn) in walking {
+            let Some((reason, predecessor, handed_over)) = links.get(&turn) else {
+                continue;
+            };
+            match reason.parse::<cairn_domain::TurnEndReason>() {
+                Ok(cairn_domain::TurnEndReason::LaunchRefused) => {
+                    next.extend(predecessor.clone().map(|turn| (job, turn)));
+                }
+                Ok(reason) if reason.is_cut() || *handed_over => {
+                    cut.insert(job);
+                }
+                _ => {}
+            }
+        }
+        walking = next;
     }
-    Ok(false)
+    Ok(cut)
 }
 
 pub async fn job_supply_held_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
-            concat!(
-                "SELECT 1 FROM jobs j WHERE j.id = ?1 AND ",
+    Ok(!supply_held_jobs_conn(conn, &[job_id.to_string()])
+        .await?
+        .is_empty())
+}
+
+pub(super) async fn supply_held_jobs_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_ids: &[String],
+) -> DbResult<HashSet<String>> {
+    let mut held = HashSet::new();
+    cairn_db::sql::each_listed_row(
+        conn,
+        job_ids,
+        |list| {
+            format!(
+                "SELECT j.id FROM jobs j WHERE j.id IN ({list}) AND {}",
                 cairn_db::job_held_sql!()
-            ),
-            (job_id,),
-        )
-        .await?;
-    Ok(rows.next().await?.is_some())
+            )
+        },
+        |row| {
+            held.insert(row.text(0)?);
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(held)
 }
 
 pub async fn is_job_dag_ready_conn(
@@ -472,64 +584,6 @@ async fn job_node_ready_conn(
 
     is_action_node_ready_with_snapshot_conn(conn, execution_id, node_id, &all_edges, &node_map)
         .await
-}
-
-pub async fn has_ready_pending_job_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    execution_id: &str,
-) -> DbResult<bool> {
-    let sql = format!(
-        "SELECT {JOB_COLUMNS} FROM jobs
-         WHERE execution_id=?1 AND status='pending' AND hold_standing='none'
-           AND open_questions=0 AND open_permissions=0
-           AND (recipe_node_id IS NULL OR EXISTS (
-               SELECT 1 FROM executions e WHERE e.id=?1 AND e.snapshot IS NOT NULL))"
-    );
-    let mut rows = conn.query(&sql, (execution_id,)).await?;
-    let mut candidates = Vec::new();
-    while let Some(row) = rows.next().await? {
-        candidates.push(db_job_from_row(&row)?);
-    }
-    drop(rows);
-    for job in candidates {
-        if is_job_ready_conn(conn, &job).await? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-pub async fn has_owed_action_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    execution_id: &str,
-) -> DbResult<bool> {
-    let mut running = conn
-        .query(
-            "SELECT 1 FROM action_runs
-             WHERE execution_id=?1 AND status IN ('pending','running') LIMIT 1",
-            (execution_id,),
-        )
-        .await?;
-    if running.next().await?.is_some() {
-        return Ok(true);
-    }
-    drop(running);
-    let mut snapshot = conn
-        .query(
-            "SELECT 1 FROM executions WHERE id=?1 AND snapshot IS NOT NULL",
-            (execution_id,),
-        )
-        .await?;
-    let has_snapshot = snapshot.next().await?.is_some();
-    drop(snapshot);
-    if !has_snapshot {
-        return Ok(false);
-    }
-    Ok(
-        !find_ready_nodes_conn(conn, execution_id, &["action", "pr"], "action_runs")
-            .await?
-            .is_empty(),
-    )
 }
 
 pub async fn issue_settled(db: &LocalDb, issue_id: &str) -> Result<bool, String> {
@@ -595,7 +649,7 @@ async fn issue_settled_conn(
     Ok(true)
 }
 
-fn node_map(nodes: &[DbRecipeNode]) -> HashMap<&str, &DbRecipeNode> {
+pub(super) fn node_map(nodes: &[DbRecipeNode]) -> HashMap<&str, &DbRecipeNode> {
     nodes.iter().map(|node| (node.id.as_str(), node)).collect()
 }
 
@@ -867,6 +921,13 @@ mod tests {
                 params![format!("turn-{id}"), id, state, created_at],
             ).await.unwrap();
         }
+    }
+
+    async fn owed(conn: &cairn_db::storage::TrackedConnection) -> Option<OwedWork> {
+        owed_work_conn(conn, &["e-1".to_string()])
+            .await
+            .unwrap()
+            .remove("e-1")
     }
 
     async fn dependency_result(
@@ -1239,24 +1300,22 @@ mod tests {
             ).await?;
             dependency_job(conn, "p-job", "planner", "running", Some("running"), 1).await;
             dependency_job(conn, "b-job", "builder", "pending", None, 2).await;
-            assert!(!has_ready_pending_job_conn(conn, "e-1").await?);
-            assert!(!has_owed_action_conn(conn, "e-1").await?);
+            assert_eq!(owed(conn).await, None);
 
             conn.execute("UPDATE jobs SET status='complete' WHERE id='p-job'", ()).await?;
             conn.execute("UPDATE turns SET state='complete' WHERE job_id='p-job'", ()).await?;
-            assert!(has_ready_pending_job_conn(conn, "e-1").await?);
-            assert!(!has_owed_action_conn(conn, "e-1").await?);
+            assert_eq!(owed(conn).await, Some(OwedWork::Job));
 
             conn.execute("UPDATE jobs SET status='complete' WHERE id='b-job'", ()).await?;
-            assert!(has_owed_action_conn(conn, "e-1").await?);
+            assert_eq!(owed(conn).await, Some(OwedWork::Action));
             conn.execute(
                 "INSERT INTO action_runs(id,execution_id,recipe_node_id,action_config_id,issue_id,project_id,status,created_at)
                    VALUES('pr-action','e-1','pr','builtin:pr','child','p-1','running',3)",
                 (),
             ).await?;
-            assert!(has_owed_action_conn(conn, "e-1").await?);
+            assert_eq!(owed(conn).await, Some(OwedWork::Action));
             conn.execute("UPDATE action_runs SET status='blocked' WHERE id='pr-action'", ()).await?;
-            assert!(!has_owed_action_conn(conn, "e-1").await?);
+            assert_eq!(owed(conn).await, None);
             Ok(())
         })).await.unwrap();
     }
@@ -1342,7 +1401,7 @@ mod tests {
             ).await?;
             dependency_job(conn, "b-job", "builder", "idle", Some("complete"), 1).await;
             assert!(issue_settled_conn(conn, "child").await?, "an Idle delivery builder is a rest state");
-            assert!(!has_owed_action_conn(conn, "e-1").await?, "nothing is published yet");
+            assert_eq!(owed(conn).await, None, "nothing is published yet");
 
             conn.execute(
                 "INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,confirmed,created_at,updated_at)
@@ -1350,10 +1409,10 @@ mod tests {
                 (),
             ).await?;
             assert!(issue_settled_conn(conn, "child").await?);
-            assert!(!has_owed_action_conn(conn, "e-1").await?, "an unconfirmed create-pr publishes nothing");
+            assert_eq!(owed(conn).await, None, "an unconfirmed create-pr publishes nothing");
 
             conn.execute("UPDATE artifacts SET confirmed=1 WHERE id='pr-artifact'", ()).await?;
-            assert!(has_owed_action_conn(conn, "e-1").await?, "the confirmed create-pr owes the PR");
+            assert_eq!(owed(conn).await, Some(OwedWork::Action), "the confirmed create-pr owes the PR");
             assert!(
                 !issue_settled_conn(conn, "child").await?,
                 "an owed PR is imminent work while the builder rests Idle"
@@ -1367,7 +1426,7 @@ mod tests {
             assert!(!issue_settled_conn(conn, "child").await?, "the PR opening is imminent work");
             conn.execute("UPDATE action_runs SET status='blocked' WHERE id='pr-action'", ()).await?;
             assert!(issue_settled_conn(conn, "child").await?, "the open PR and the Idle builder are at rest");
-            assert!(!has_owed_action_conn(conn, "e-1").await?);
+            assert_eq!(owed(conn).await, None);
             Ok(())
         })).await.unwrap();
     }

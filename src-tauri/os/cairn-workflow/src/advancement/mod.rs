@@ -14,6 +14,7 @@ mod core;
 mod inputs;
 mod job_creation;
 mod persistence;
+mod queue_readiness;
 mod readiness;
 pub mod recompute;
 mod restart;
@@ -40,9 +41,10 @@ pub use job_creation::{
     create_jobs_for_new_nodes_conn, ProjectDefaultBranchRow, ProjectDefaultBranches,
 };
 pub use persistence::{load_job, load_project_repo_path, run_advancement_db};
+pub use queue_readiness::{owed_work_conn, OwedWork};
 pub use readiness::{
-    find_ready_action_nodes, find_ready_condition_nodes, has_owed_action_conn,
-    has_ready_pending_job_conn, is_action_node_ready, issue_settled, job_head_cut_conn,
+    find_ready_action_nodes, find_ready_condition_nodes, is_action_node_ready, issue_settled,
+    job_head_cut_conn,
 };
 pub use recompute::{
     heal_parked_parents, heal_stuck_delegated_children, issue_is_terminal_conn,

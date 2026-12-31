@@ -30,15 +30,10 @@ pub async fn load_conn(
     execution_id: &str,
     json: &str,
 ) -> crate::storage::DbResult<ExecutionSnapshot> {
-    use crate::storage::{DbError, RowExt};
-    let mut value: Value =
-        serde_json::from_str(json).map_err(|error| DbError::Row(error.to_string()))?;
-    let needs_audit = value
-        .get("agents")
-        .and_then(Value::as_object)
-        .is_some_and(|agents| agents.values().any(legacy_edited));
-    let mut edits = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-    if needs_audit {
+    use crate::storage::RowExt;
+    let value = parse(json)?;
+    let mut edits = Vec::new();
+    if needs_audit(&value) {
         let mut rows = conn
             .query(
                 "SELECT agent_id, changed FROM execution_agent_edits WHERE execution_id = ?1",
@@ -46,11 +41,53 @@ pub async fn load_conn(
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            let agent_id = row.text(0)?;
-            let changed: Vec<String> = serde_json::from_str(&row.text(1)?)
-                .map_err(|error| DbError::Row(format!("Invalid agent edit audit: {error}")))?;
-            edits.entry(agent_id).or_default().extend(changed);
+            edits.push(AgentEdit {
+                agent_id: row.text(0)?,
+                changed: row.text(1)?,
+            });
         }
+    }
+    load_audited(value, &edits)
+}
+
+pub struct AgentEdit {
+    pub agent_id: String,
+    pub changed: String,
+}
+
+pub fn load_with_edits(
+    json: &str,
+    edits: &[AgentEdit],
+) -> crate::storage::DbResult<ExecutionSnapshot> {
+    let value = parse(json)?;
+    let edits = if needs_audit(&value) { edits } else { &[] };
+    load_audited(value, edits)
+}
+
+fn parse(json: &str) -> crate::storage::DbResult<Value> {
+    serde_json::from_str(json).map_err(|error| crate::storage::DbError::Row(error.to_string()))
+}
+
+fn needs_audit(snapshot: &Value) -> bool {
+    snapshot
+        .get("agents")
+        .and_then(Value::as_object)
+        .is_some_and(|agents| agents.values().any(legacy_edited))
+}
+
+fn load_audited(
+    mut value: Value,
+    rows: &[AgentEdit],
+) -> crate::storage::DbResult<ExecutionSnapshot> {
+    use crate::storage::DbError;
+    let mut edits = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for row in rows {
+        let changed: Vec<String> = serde_json::from_str(&row.changed)
+            .map_err(|error| DbError::Row(format!("Invalid agent edit audit: {error}")))?;
+        edits
+            .entry(row.agent_id.clone())
+            .or_default()
+            .extend(changed);
     }
     migrate_edited_keys(&mut value, &edits);
     load_value(value).map_err(DbError::Row)

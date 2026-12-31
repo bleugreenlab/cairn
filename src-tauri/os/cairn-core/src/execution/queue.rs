@@ -1479,43 +1479,75 @@ pub(super) type Located = HashMap<String, (Arc<LocalDb>, Option<String>)>;
 
 type LiveRow = (ExecutionFact, Option<String>);
 
-async fn external_wait(
+fn awaiting_person_sql(list: &str) -> String {
+    format!(
+        "SELECT j.execution_id FROM jobs j WHERE j.execution_id IN ({list})
+            AND (j.open_questions > 0 OR j.open_permissions > 0 OR EXISTS (
+              SELECT 1 FROM agent_waits w WHERE w.job_id = j.id
+                AND w.kind = 'operator_request' AND w.state = 'pending'))"
+    )
+}
+
+fn awaiting_provider_decision_sql(list: &str) -> String {
+    format!(
+        "SELECT j.execution_id FROM jobs j CROSS JOIN provider_limit_holds h ON h.job_id = j.id
+          WHERE j.execution_id IN ({list}) AND h.state = 'active' AND h.resume_gate IS NOT NULL"
+    )
+}
+
+fn open_reviews_sql(list: &str) -> String {
+    format!("SELECT issue_id FROM merge_requests WHERE issue_id IN ({list}) AND status = 'open'")
+}
+
+#[cfg(feature = "test-utils")]
+pub const EXTERNAL_WAIT_READS: [fn(&str) -> String; 3] = [
+    awaiting_person_sql,
+    awaiting_provider_decision_sql,
+    open_reviews_sql,
+];
+
+async fn listed_keys(
     conn: &TrackedConnection,
-    id: &str,
-    issue_id: &str,
-) -> DbResult<Option<&'static str>> {
-    let mut rows = conn
-        .query(
-            "SELECT CASE
-               WHEN EXISTS (SELECT 1 FROM jobs j WHERE j.execution_id=?1
-                   AND (j.open_questions>0 OR j.open_permissions>0 OR EXISTS (
-                     SELECT 1 FROM agent_waits w WHERE w.job_id=j.id
-                       AND w.kind='operator_request' AND w.state='pending'))) THEN 'person'
-               WHEN EXISTS (SELECT 1 FROM jobs j JOIN provider_limit_holds h ON h.job_id=j.id
-                   WHERE j.execution_id=?1 AND h.state='active' AND h.resume_gate IS NOT NULL)
-                   THEN 'provider decision'
-               WHEN EXISTS (SELECT 1 FROM merge_requests WHERE issue_id=?2 AND status='open')
-                   THEN 'review'
-             END",
-            params![id, issue_id],
-        )
-        .await?;
-    let reason = rows
-        .next()
-        .await?
-        .map(|row| row.opt_text(0))
-        .transpose()?
-        .flatten();
-    drop(rows);
-    match reason.as_deref() {
-        Some("person") => return Ok(Some("person")),
-        Some("provider decision") => return Ok(Some("provider decision")),
-        Some("review") => return Ok(Some("review")),
-        _ => {}
+    ids: &[String],
+    sql: fn(&str) -> String,
+) -> DbResult<HashSet<String>> {
+    let mut found = HashSet::new();
+    cairn_db::sql::each_listed_row(conn, ids, sql, |row| {
+        found.insert(row.text(0)?);
+        Ok(())
+    })
+    .await?;
+    Ok(found)
+}
+
+async fn external_waits(
+    conn: &TrackedConnection,
+    mut idle: Vec<(String, String)>,
+) -> DbResult<HashMap<String, &'static str>> {
+    let mut waits = HashMap::new();
+    for (reason, sql) in [
+        ("person", awaiting_person_sql as fn(&str) -> String),
+        ("provider decision", awaiting_provider_decision_sql),
+    ] {
+        let ids: Vec<String> = idle.iter().map(|(id, _)| id.clone()).collect();
+        let found = listed_keys(conn, &ids, sql).await?;
+        idle.retain(|(id, _)| !found.contains(id));
+        waits.extend(found.into_iter().map(|id| (id, reason)));
     }
-    let scope = super::approvals::ApprovalScope::Issues(vec![issue_id.to_owned()]);
+    let mut issues: Vec<String> = idle.iter().map(|(_, issue)| issue.clone()).collect();
+    issues.sort();
+    issues.dedup();
+    let mut reviewed = listed_keys(conn, &issues, open_reviews_sql).await?;
+    issues.retain(|issue| !reviewed.contains(issue));
+    let scope = super::approvals::ApprovalScope::Issues(issues);
     let approvals = super::approvals::pending_approvals_conn(conn, &scope).await?;
-    Ok((!approvals.is_empty()).then_some("review"))
+    reviewed.extend(approvals.into_iter().map(|approval| approval.issue_id));
+    waits.extend(
+        idle.into_iter()
+            .filter(|(_, issue)| reviewed.contains(issue))
+            .map(|(id, _)| (id, "review")),
+    );
+    Ok(waits)
 }
 
 async fn read_live(
@@ -1550,6 +1582,7 @@ pub async fn execution_facts(
     stored: &[StoredRow],
 ) -> Result<(HashMap<String, ExecutionFact>, HashSet<String>, Located), String> {
     use cairn_db::turso::Value;
+    use cairn_workflow::advancement::OwedWork;
     let device = orch.anon_device_manager.device_id();
     let mut facts = HashMap::new();
     let mut known = HashSet::new();
@@ -1596,24 +1629,30 @@ pub async fn execution_facts(
                         }
                     }
                     let doing = cairn_db::stored_status::jobs::non_dormant_executions(conn).await?;
+                    let resting: Vec<String> = live
+                        .keys()
+                        .filter(|id| !doing.contains_key(id.as_str()))
+                        .cloned()
+                        .collect();
+                    let owed = cairn_workflow::advancement::owed_work_conn(conn, &resting).await?;
                     for (id, (fact, _)) in &mut live {
-                        if let Some(activity) = doing.get(id.as_str()) {
-                            fact.activity = *activity;
-                        } else if cairn_workflow::advancement::has_ready_pending_job_conn(conn, id)
-                            .await?
-                        {
-                            fact.activity = if admitted.contains(id) {
-                                Activity::Active
-                            } else {
+                        fact.activity = match (doing.get(id.as_str()), owed.get(id)) {
+                            (Some(activity), _) => *activity,
+                            (None, Some(OwedWork::Job)) if !admitted.contains(id) => {
                                 Activity::Wanting
-                            };
-                        } else if cairn_workflow::advancement::has_owed_action_conn(conn, id)
-                            .await?
-                        {
-                            fact.activity = Activity::Active;
-                        }
-                        if fact.activity == Activity::Dormant {
-                            fact.external_wait = external_wait(conn, id, &fact.issue_id).await?;
+                            }
+                            (None, Some(_)) => Activity::Active,
+                            (None, None) => Activity::Dormant,
+                        };
+                    }
+                    let idle = live
+                        .iter()
+                        .filter(|(_, (fact, _))| fact.activity == Activity::Dormant)
+                        .map(|(id, (fact, _))| (id.clone(), fact.issue_id.clone()))
+                        .collect();
+                    for (id, wait) in external_waits(conn, idle).await? {
+                        if let Some((fact, _)) = live.get_mut(&id) {
+                            fact.external_wait = Some(wait);
                         }
                     }
                     Ok((live, present))

@@ -126,24 +126,46 @@ pub struct LiveNodeJob {
 pub async fn load_live_node_jobs(
     conn: &crate::storage::TrackedConnection,
     execution_id: &str,
-) -> DbResult<std::collections::HashMap<String, LiveNodeJob>> {
-    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "SELECT recipe_node_id, id, status FROM jobs
-             WHERE execution_id = ?1 AND recipe_node_id IS NOT NULL AND {LIVE_NODE_JOB_FILTER}
-             ORDER BY {LIVE_NODE_JOB_ORDER}"
-        )
-    });
-    let mut rows = conn.query(SQL.as_str(), (execution_id,)).await?;
-    let mut jobs = std::collections::HashMap::new();
-    while let Some(row) = rows.next().await? {
-        if let std::collections::hash_map::Entry::Vacant(entry) = jobs.entry(row.text(0)?) {
-            entry.insert(LiveNodeJob {
-                id: row.text(1)?,
-                status: row.text(2)?,
-            });
-        }
-    }
+) -> DbResult<LiveNodeJobs> {
+    let execution = execution_id.to_string();
+    Ok(
+        load_live_node_jobs_of(conn, std::slice::from_ref(&execution))
+            .await?
+            .remove(execution_id)
+            .unwrap_or_default(),
+    )
+}
+
+pub type LiveNodeJobs = std::collections::HashMap<String, LiveNodeJob>;
+
+pub async fn load_live_node_jobs_of(
+    conn: &crate::storage::TrackedConnection,
+    execution_ids: &[String],
+) -> DbResult<std::collections::HashMap<String, LiveNodeJobs>> {
+    let mut jobs = std::collections::HashMap::<String, LiveNodeJobs>::new();
+    crate::sql::each_listed_row(
+        conn,
+        execution_ids,
+        |list| {
+            format!(
+                "SELECT recipe_node_id, id, status, execution_id FROM jobs
+                 WHERE execution_id IN ({list}) AND recipe_node_id IS NOT NULL
+                   AND {LIVE_NODE_JOB_FILTER}
+                 ORDER BY {LIVE_NODE_JOB_ORDER}"
+            )
+        },
+        |row| {
+            let nodes = jobs.entry(row.text(3)?).or_default();
+            if let std::collections::hash_map::Entry::Vacant(entry) = nodes.entry(row.text(0)?) {
+                entry.insert(LiveNodeJob {
+                    id: row.text(1)?,
+                    status: row.text(2)?,
+                });
+            }
+            Ok(())
+        },
+    )
+    .await?;
     Ok(jobs)
 }
 
