@@ -157,8 +157,9 @@ async fn a_requested_and_a_renamed_thread_may_take_a_project_resources_name() {
         filed.contains("is with the operator") && filed.contains(&notice("issues")),
         "{filed}"
     );
-    let newest = cairn_core::operator_requests::create_thread::testing::newest_open(&f.orch).await;
-    cairn_core::operator_requests::create_thread::testing::accept(&f.orch, &newest)
+    let issues =
+        cairn_core::operator_requests::create_thread::testing::open_named(&f.orch, "issues").await;
+    cairn_core::operator_requests::create_thread::testing::accept(&f.orch, &issues)
         .await
         .unwrap();
     cairn_core::operator_requests::create_thread::testing::drain(&f.orch).await;

@@ -469,7 +469,7 @@ pub mod testing {
         (principal, appearance)
     }
 
-    pub async fn newest_open(orch: &Orchestrator) -> OperatorRequest {
+    async fn all_open(orch: &Orchestrator) -> Vec<OperatorRequest> {
         cairn_db::storage::requests::list_requests(
             &orch.db.local,
             crate::authorization::WORKSPACE_ID,
@@ -478,13 +478,26 @@ pub mod testing {
                 kind: Some(RequestKind::CreateThread),
                 ..Default::default()
             },
-            Some(1),
+            None,
         )
         .await
         .unwrap()
-        .into_iter()
-        .next()
-        .expect("an open create_thread request")
+    }
+
+    pub async fn newest_open(orch: &Orchestrator) -> OperatorRequest {
+        all_open(orch)
+            .await
+            .into_iter()
+            .next()
+            .expect("an open create_thread request")
+    }
+
+    pub async fn open_named(orch: &Orchestrator, name: &str) -> OperatorRequest {
+        all_open(orch)
+            .await
+            .into_iter()
+            .find(|request| super::decode_act(request.target.as_deref()).unwrap().name == name)
+            .unwrap_or_else(|| panic!("an open create_thread request for {name}"))
     }
 
     pub async fn drain(orch: &Orchestrator) {
