@@ -1852,6 +1852,8 @@ checks:
     - src-tauri/source-audits/**
     - src-tauri/verification-specs/**
     - src-tauri/workflow-specs/**
+    # The sensitive-reads audit holds this doc to the fence's hidden paths.
+    - docs/worktree-fence.md
     # The core-pack portability audit reads every bundled skill file, and the
     # thread-address audit reads all the text agents are given.
     - src-tauri/packs/core/**

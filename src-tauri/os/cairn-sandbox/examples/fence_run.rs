@@ -27,6 +27,7 @@ fn main() -> ExitCode {
     );
     policy.allow_job_sockets_in(&scratch);
 
+    let (program, rest) = cairn_sandbox::wrap_argv(program, rest, &policy);
     let mut child = Command::new(program);
     child
         .args(rest)

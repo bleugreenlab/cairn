@@ -505,6 +505,79 @@ async fn raise_fence_honors_policy_and_session_grant() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_read_follows_the_judged_credential_paths_and_an_approval() {
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    insert_permission_fixture(&db).await;
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let worktree = root.join("worktree");
+    for dir in [
+        &root.join("config"),
+        &home.join("dotfiles"),
+        &home.join(".docker"),
+        &worktree,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let plain = home.join(".npmrc");
+    std::fs::write(&plain, "registry=http://cache.lan/npm/\n").unwrap();
+    let target = home.join("dotfiles/pypirc");
+    std::fs::write(&target, "[pypi]\npassword = pw-marker\n").unwrap();
+    let link = home.join(".pypirc");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let dangling = home.join(".docker/config.json");
+    std::os::unix::fs::symlink(home.join("absent"), &dangling).unwrap();
+
+    let denied = cairn_sandbox::default_deny_read_in(&home);
+    assert!(!denied.contains(&dangling));
+    let list: String = denied
+        .iter()
+        .map(|path| format!("  - {}\n", path.display()))
+        .collect();
+    std::fs::write(
+        root.join("config/settings.yaml"),
+        format!("sandboxDenyRead:\n{list}"),
+    )
+    .unwrap();
+    let orch = orchestrator(&temp, db.clone());
+
+    let read = |path: &Path, run_id: Option<&str>| {
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: worktree.display().to_string(),
+            run_id: run_id.map(str::to_string),
+            tool: "read".to_string(),
+            payload: json!({"path": format!("file:{}", path.display())}),
+            tool_use_id: None,
+            origin: None,
+            callback_id: None,
+        };
+        let orch = &orch;
+        async move { cairn_mcp::handlers::read::handle_read_file(orch, &request).await }
+    };
+
+    let registry_only = read(&plain, None).await;
+    assert!(registry_only.contains("cache.lan"), "{registry_only}");
+    for path in [&link, &target] {
+        let refused = read(path, None).await;
+        assert!(!refused.contains("pw-marker"), "{refused}");
+        assert!(refused.contains("denied to agents"), "{refused}");
+    }
+
+    for path in [&link, &target] {
+        orch.containment_grants
+            .grant_crossing("session-1", &Crossing::read_denied(path).descriptor);
+    }
+    for path in [&link, &target] {
+        let approved = read(path, Some("run-1")).await;
+        assert!(approved.contains("pw-marker"), "{approved}");
+    }
+}
+
 fn authority_tool_input() -> String {
     json!({
         "kind": "authority_request",

@@ -22,6 +22,9 @@ mod profile_refusal;
 pub mod read_guard;
 pub mod scratch_refusal;
 pub mod screen_capture;
+mod sensitive_reads;
+#[cfg(all(test, target_os = "macos"))]
+mod sensitive_reads_live_tests;
 pub mod standing_grant;
 #[cfg(windows)]
 pub mod windows;
@@ -52,6 +55,7 @@ pub use operator_credential::{
 pub use profile_refusal::{
     explained_profile_refusal, profile_refusal, profile_refusal_note, recognize_refusal,
 };
+pub use sensitive_reads::{default_deny_read, default_deny_read_in};
 pub use withheld_login::{withheld_login_denial, withheld_login_refusal};
 pub use write_refusal::{out_of_bounds_write_note, sandbox_denial_clause, sandbox_denial_note};
 
@@ -663,22 +667,6 @@ pub(crate) fn shell_read_roots() -> Vec<PathBuf> {
     paths.iter().map(PathBuf::from).collect()
 }
 
-// WHY: Cairn's own ~/.cairn[-dev] is deliberately not denied: the workspace packages and the
-// worktree live there, and the callback secret reaches every spawn regardless.
-pub fn default_deny_read() -> Vec<PathBuf> {
-    match home_dir() {
-        Some(h) => default_deny_read_in(&h),
-        None => Vec::new(),
-    }
-}
-
-fn default_deny_read_in(home: &Path) -> Vec<PathBuf> {
-    [".aws", ".config/gcloud", ".netrc", ".ssh", ".gnupg"]
-        .iter()
-        .map(|rel| home.join(rel))
-        .collect()
-}
-
 pub fn is_available() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -829,6 +817,7 @@ pub fn install_pre_exec_with_bucket_view(
         for name in policy.withheld_logins.iter().flat_map(|tool| tool.env) {
             cmd.env_remove(name);
         }
+        sensitive_reads::skip_hidden_hugging_face_token(cmd, policy);
     }
     linux::install_pre_exec_with_bucket_view(cmd, policy, roots, payload, uid, gid)
 }
@@ -841,6 +830,7 @@ pub fn install_pre_exec(
     for name in policy.withheld_logins.iter().flat_map(|tool| tool.env) {
         cmd.env_remove(name);
     }
+    sensitive_reads::skip_hidden_hugging_face_token(cmd, policy);
     #[cfg(target_os = "linux")]
     {
         linux::install_pre_exec(cmd, policy)
