@@ -1028,7 +1028,7 @@ async fn setup_sign_in_and_disconnect_keep_every_secret_out_of_the_status() {
         setup::disconnect(&orch, &urls, &relay, project)
             .await
             .unwrap(),
-        Vec::<String>::new()
+        setup::Unrevoked::default()
     );
     assert!(linear
         .calls

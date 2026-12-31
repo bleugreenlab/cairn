@@ -60,13 +60,22 @@ pub struct ConnectionStatus {
     pub organization_url_key: Option<String>,
     pub endpoint_status: Option<String>,
     pub rejected_deliveries: i64,
+    pub last_event_at: Option<i64>,
     pub handler_thread: Option<String>,
     pub handler_thread_configured: bool,
+    pub closed_handler_thread: Option<String>,
     pub session_count: i64,
     pub last_session_at: Option<i64>,
     pub unsent_count: i64,
     pub last_error: Option<String>,
     pub last_error_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Unrevoked {
+    pub sign_in_problem: Option<String>,
+    pub endpoint_problem: Option<String>,
 }
 
 pub fn redirect_url(orch: &Orchestrator) -> String {
@@ -89,10 +98,18 @@ pub async fn status(
         Some(id) => crate::ingress::get_endpoint(db, id).await?,
         None => None,
     };
+    let last_event_at = match &endpoint {
+        Some(endpoint) => {
+            crate::ingress::endpoint_stats(db, &endpoint.id)
+                .await?
+                .last_event_at
+        }
+        None => None,
+    };
     let configured = connection
         .as_ref()
         .and_then(|connection| connection.handler_thread_id.clone());
-    let handler = handler(db, project.id, configured).await?;
+    let (handler, closed) = handler(db, project.id, configured).await?;
     let (session_count, last_session_at) = db
         .query_opt(
             "SELECT COUNT(*), MAX(updated_at) FROM linear_sessions WHERE project_id = ?1",
@@ -139,10 +156,12 @@ pub async fn status(
             }
         }),
         rejected_deliveries: endpoint.as_ref().map_or(0, |e| e.rejected_count),
+        last_event_at,
         handler_thread: handler.as_ref().map(|handler| handler.uri(project.key)),
         handler_thread_configured: connection
             .as_ref()
             .is_some_and(|c| c.handler_thread_id.is_some()),
+        closed_handler_thread: closed.map(|home| cairn_uri::build_thread_uri(project.key, &home)),
         session_count,
         last_session_at,
         unsent_count,
@@ -155,18 +174,22 @@ async fn handler(
     db: &LocalDb,
     project_id: &str,
     configured: Option<String>,
-) -> Result<Option<routing::Handler>, String> {
+) -> Result<(Option<routing::Handler>, Option<cairn_uri::ThreadHome>), String> {
     db.read(|conn| {
         let (project_id, configured) = (project_id.to_string(), configured.clone());
         Box::pin(async move {
+            let mut closed = None;
             if let Some(thread_id) = &configured {
                 if let Some(handler) =
                     routing::open_thread_conn(conn, &project_id, thread_id).await?
                 {
-                    return Ok(Some(handler));
+                    return Ok((Some(handler), None));
                 }
+                closed = cairn_db::lineage::home_for_thread_conn(conn, thread_id)
+                    .await?
+                    .map(|(_, home)| home);
             }
-            routing::default_conn(conn, &project_id).await
+            Ok((routing::default_conn(conn, &project_id).await?, closed))
         })
     })
     .await
@@ -466,12 +489,12 @@ pub async fn disconnect(
     urls: &LinearUrls,
     relay_url: &str,
     project: ProjectRef<'_>,
-) -> Result<Vec<String>, String> {
+) -> Result<Unrevoked, String> {
     let lock = orch.linear.refresh_lock(project.id);
     let _guard = lock.lock().await;
     let db = &orch.db.local;
     let Some(connection) = store::connection(db, project.id).await? else {
-        return Ok(Vec::new());
+        return Ok(Unrevoked::default());
     };
     orch.linear
         .sign_ins
@@ -480,10 +503,10 @@ pub async fn disconnect(
         .retain(|_, pending| pending.project_id != project.id);
     store::set_status(db, project.id, store::DISCONNECTED, None).await?;
 
-    let mut problems = Vec::new();
+    let mut unrevoked = Unrevoked::default();
     if let Some(client_id) = &connection.client_id {
         if let Err(error) = custody::revoke_at_linear(urls, project.id, client_id).await {
-            problems.push(format!(
+            unrevoked.sign_in_problem = Some(format!(
                 "Linear did not confirm that the sign-in was revoked ({error}). Remove the app in Linear's settings to be sure."
             ));
         }
@@ -495,8 +518,8 @@ pub async fn disconnect(
     {
         if let Err(error) = endpoints::revoke(orch, relay_url, &endpoint).await {
             endpoint_gone = false;
-            problems.push(format!(
-                "The webhook address could not be revoked ({error}). Cairn ignores what it receives; disconnect again to retry."
+            unrevoked.endpoint_problem = Some(format!(
+                "The webhook address could not be revoked ({error}). Cairn ignores what it receives."
             ));
         }
     }
@@ -531,5 +554,5 @@ pub async fn disconnect(
     })
     .await
     .map_err(|error| error.to_string())?;
-    Ok(problems)
+    Ok(unrevoked)
 }

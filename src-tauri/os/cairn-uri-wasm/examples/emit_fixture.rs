@@ -96,6 +96,7 @@ fn main() {
         ("issue", r#"["CAIRN",42]"#),
         ("project-metric", r#"["CAIRN","running #1"]"#),
         ("project-roadmaps", r#"["CAIRN"]"#),
+        ("project-linear-channel", r#"["CAIRN"]"#),
         ("project-roadmap", r#"["CAIRN","device-pairing"]"#),
         ("thread", r#"["CAIRN",{"name":"design-review","child":null}]"#),
         ("thread", r#"["CAIRN",{"name":"design-review","child":"child-x"}]"#),

@@ -149,52 +149,20 @@ fn operator_owes(status: &ConnectionStatus) -> Option<String> {
     }
 }
 
-async fn closed_handler(
-    db: &LocalDb,
-    project_id: &str,
-    project: &str,
-) -> Result<Option<String>, String> {
-    let Some(thread_id) = store::connection(db, project_id)
-        .await?
-        .and_then(|connection| connection.handler_thread_id)
-    else {
-        return Ok(None);
-    };
-    let project_id = project_id.to_string();
-    let home = db
-        .read(move |conn| {
-            Box::pin(async move {
-                if routing::open_thread_conn(conn, &project_id, &thread_id)
-                    .await?
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                cairn_db::lineage::home_for_thread_conn(conn, &thread_id).await
-            })
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(home.map(|(_, home)| cairn_uri::build_thread_uri(project, &home)))
-}
-
-async fn handler_text(db: &LocalDb, project: &str, page: &Page) -> Result<String, String> {
-    let root = match &page.status.handler_thread {
-        Some(uri) => uri.as_str(),
-        None => "none",
-    };
-    if !page.status.handler_thread_configured {
-        return Ok(match &page.status.handler_thread {
+fn handler_text(status: &ConnectionStatus) -> String {
+    let root = status.handler_thread.as_deref().unwrap_or("none");
+    if !status.handler_thread_configured {
+        return match &status.handler_thread {
             Some(uri) => format!("{uri} (the default: the project's root thread)"),
             None => "none: no thread is configured and the project has no open root thread, so new sessions are answered with an error".into(),
-        });
+        };
     }
-    Ok(match closed_handler(db, &page.project_id, project).await? {
+    match &status.closed_handler_thread {
         Some(closed) => {
             format!("{root} (the root thread, because the configured {closed} is closed)")
         }
         None => format!("{root} (configured)"),
-    })
+    }
 }
 
 pub(crate) async fn thread_named_like_this_page(
@@ -210,7 +178,6 @@ pub(crate) async fn thread_named_like_this_page(
 }
 
 pub(crate) async fn read_channels(orch: &Orchestrator, project: &str) -> Result<String, String> {
-    let db = &orch.db.local;
     let page = load(orch, project).await?;
     let mut out = format!("# Channels of {project}\n\n");
     let _ = writeln!(
@@ -218,7 +185,7 @@ pub(crate) async fn read_channels(orch: &Orchestrator, project: &str) -> Result<
         "- [Linear]({}) · {} · handler thread: {}",
         cairn_uri::build_project_linear_channel_uri(project),
         standing(&page.status),
-        handler_text(db, project, &page).await?
+        handler_text(&page.status)
     );
     if let Some(thread) = thread_named_like_this_page(orch, project).await? {
         let _ = writeln!(
@@ -274,11 +241,7 @@ pub(crate) async fn read_linear(orch: &Orchestrator, project: &str) -> Result<St
         None => "none".into(),
     };
     let _ = writeln!(out, "- **Webhook endpoint:** {endpoint}");
-    let _ = writeln!(
-        out,
-        "- **Handler thread:** {}",
-        handler_text(db, project, &page).await?
-    );
+    let _ = writeln!(out, "- **Handler thread:** {}", handler_text(status));
     let error = match (&status.last_error, status.last_error_at) {
         (Some(error), Some(at)) => format!("{} {}", outside(error), age(at)),
         (Some(error), None) => outside(error),

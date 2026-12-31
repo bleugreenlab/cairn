@@ -105,6 +105,7 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
         | "project-settings"
         | "project-metrics"
         | "project-roadmaps"
+        | "project-linear-channel"
         | "project-vcs-log"
         | "project-preferences" => {
             let (project,): (String,) = serde_json::from_str(args).ok()?;
@@ -119,6 +120,7 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
                 "project-preferences" => CairnResource::ProjectPreferences { project },
                 "project-metrics" => CairnResource::ProjectMetrics { project },
                 "project-roadmaps" => CairnResource::ProjectRoadmaps { project },
+                "project-linear-channel" => CairnResource::ProjectLinearChannel { project },
                 "project-vcs-log" => CairnResource::ProjectVcsLog { project },
                 _ => unreachable!(),
             }
