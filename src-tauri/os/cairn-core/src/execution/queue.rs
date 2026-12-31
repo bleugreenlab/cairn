@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use cairn_db::turso::params;
+use cairn_platform::stack::off_frame;
 pub use cairn_workflow::queue::Activity;
 use cairn_workflow::queue::{selection, Place, QueueEntry};
 use serde::Serialize;
@@ -1759,7 +1760,7 @@ async fn under_lock(
         .map_err(|error| format!("failed to read the run queue: {error}"))?;
     let before = stored.clone();
     let facts_started = std::time::Instant::now();
-    let (mut facts, known, located) = execution_facts(orch, &stored).await?;
+    let (mut facts, known, located) = off_frame(|| execution_facts(orch, &stored)).await?;
     if let Some(fact) = launching.and_then(|id| facts.get_mut(id)) {
         if fact.activity == Activity::Dormant {
             fact.activity = Activity::Wanting;
@@ -2860,7 +2861,7 @@ pub async fn set_parked(
 }
 
 pub async fn settle(orch: &Orchestrator) -> Result<QueueState, String> {
-    Ok(settle_timed(orch).await?.0)
+    Ok(off_frame(|| settle_timed(orch)).await?.0)
 }
 
 pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimings), String> {
@@ -2869,9 +2870,9 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
         located,
         mut timings,
         new_seat,
-    } = under_lock(orch, "settle", true, None).await?;
+    } = off_frame(|| under_lock(orch, "settle", true, None)).await?;
     let acted = std::time::Instant::now();
-    let acts = act(orch, &state, &located).await;
+    let acts = off_frame(|| act(orch, &state, &located)).await;
     if new_seat {
         super::jobs::promote_private_queue_after_reseat(orch);
     }
@@ -2879,7 +2880,7 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
     timings.act_resumes = acts.resumes;
     timings.act_resume_ms = acts.resume_ms;
     timings.act_displacements = acts.displacements;
-    if let Err(error) = publish_queue_stops(orch).await {
+    if let Err(error) = off_frame(|| publish_queue_stops(orch)).await {
         log::warn!("Could not publish queue stop evidence: {error}");
     }
     Ok((state, timings))

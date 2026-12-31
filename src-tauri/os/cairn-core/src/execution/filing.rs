@@ -1,5 +1,6 @@
 use cairn_common::protocol::CallbackRequest;
 use cairn_db::turso::params;
+use cairn_platform::stack::off_frame;
 
 use crate::models::AgentSnapshot;
 use crate::orchestrator::Orchestrator;
@@ -345,19 +346,22 @@ pub async fn start_execution(
     after: Vec<crate::routes::TriggerClause>,
     upstream: Option<impl Into<crate::upstream::UpstreamLaunch>>,
 ) -> Result<StartedExecution, String> {
-    start_execution_placed(
-        orch,
-        project_key,
-        number,
-        filing,
-        branch_target,
-        continuity,
-        intent,
-        after,
-        upstream.map(Into::into),
-        Some("external"),
-        crate::execution::recipe::LaunchPlacement::default(),
-    )
+    let upstream = upstream.map(Into::into);
+    off_frame(|| {
+        start_execution_placed(
+            orch,
+            project_key,
+            number,
+            filing,
+            branch_target,
+            continuity,
+            intent,
+            after,
+            upstream,
+            Some("external"),
+            crate::execution::recipe::LaunchPlacement::default(),
+        )
+    })
     .await
 }
 
@@ -391,28 +395,30 @@ pub async fn start_execution_placed(
         None
     };
 
-    let launched = crate::execution::recipe::start_execution_and_advance(
-        orch,
-        &issue_id,
-        &project_id,
-        initiated_via,
-        branch_target,
-        continuity,
-        input,
-        crate::models::TriggerType::Manual,
-        intent,
-        &after,
-        filing.principal.clone(),
-        crate::execution::recipe::FilingCapture::Caller,
-        upstream,
-        placement,
-    )
+    let launched = off_frame(|| {
+        crate::execution::recipe::start_execution_and_advance(
+            orch,
+            &issue_id,
+            &project_id,
+            initiated_via,
+            branch_target,
+            continuity,
+            input,
+            crate::models::TriggerType::Manual,
+            intent,
+            &after,
+            filing.principal.clone(),
+            crate::execution::recipe::FilingCapture::Caller,
+            upstream,
+            placement,
+        )
+    })
     .await?;
     let execution = launched.execution;
 
     let evaluation = match execution.status {
         crate::models::ExecutionStatus::Held => Some(
-            crate::execution::gates::sweep::evaluate_execution(orch, &execution.id)
+            off_frame(|| crate::execution::gates::sweep::evaluate_execution(orch, &execution.id))
                 .await
                 .unwrap_or_else(|error| {
                     log::warn!(
@@ -425,17 +431,19 @@ pub async fn start_execution_placed(
         _ => None,
     };
 
-    orch.wake_for_issue(&issue_id).await;
+    off_frame(|| orch.wake_for_issue(&issue_id)).await;
 
     let issue_uri = cairn_uri::build_issue_uri(&key, number);
     let seq = execution.seq.unwrap_or(0);
 
-    let steps = crate::execution::launch_preview::preview_execution(
-        orch,
-        &owning_db,
-        &execution.id,
-        &project_id,
-    )
+    let steps = off_frame(|| {
+        crate::execution::launch_preview::preview_execution(
+            orch,
+            &owning_db,
+            &execution.id,
+            &project_id,
+        )
+    })
     .await;
     let ends =
         match crate::execution::launch_preview::execution_recipe(&owning_db, &execution.id).await {
@@ -487,12 +495,14 @@ pub async fn start_execution_placed(
     let held_until = held
         .filter(|evaluation| !evaluation.waiting.is_empty())
         .map(|evaluation| format!("after {}", evaluation.waiting.join("; after ")));
-    let snapshot = crate::execution::placement::filing::filed_held(
-        orch,
-        &execution.id,
-        &project_id,
-        held_until.clone(),
-    )
+    let snapshot = off_frame(|| {
+        crate::execution::placement::filing::filed_held(
+            orch,
+            &execution.id,
+            &project_id,
+            held_until.clone(),
+        )
+    })
     .await;
 
     let standing = match (held, &snapshot) {
@@ -500,7 +510,7 @@ pub async fn start_execution_placed(
             held_until.as_deref(),
         )),
         (None, Some(snapshot)) => Some(snapshot.state.clone()),
-        (None, None) => queue_state(orch, &execution.id).await,
+        (None, None) => off_frame(|| queue_state(orch, &execution.id)).await,
     };
     let mut filing_reply = match &snapshot {
         Some(snapshot) => format!("Filed {}", snapshot.filing_line()),
@@ -577,7 +587,7 @@ pub async fn start_execution_placed(
     };
     let queued = match snapshot {
         Some(snapshot) => format!(" {}", snapshot.line()),
-        None => queue_standing(orch, &execution.id).await,
+        None => off_frame(|| queue_standing(orch, &execution.id)).await,
     };
     Ok(started(format!(
         "Started execution {} for {}/{} \"{}\" ({}).{}{} Watch {} for attention.\n{}",

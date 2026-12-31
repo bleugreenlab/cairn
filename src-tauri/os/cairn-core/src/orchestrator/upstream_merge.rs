@@ -11,6 +11,7 @@ use crate::orchestrator::upstream_sync::{UpstreamSyncRegistry, UPSTREAM_REMOTE};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_platform::stack::off_frame;
 
 const HOLD_SOURCE: &str = "upstream-sync";
 
@@ -279,7 +280,7 @@ enum Attempted {
 
 pub async fn attempt(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Result<(), String> {
     for _ in 0..2 {
-        if let Attempted::Done = attempt_once(orch, db, project_id).await? {
+        if let Attempted::Done = off_frame(|| attempt_once(orch, db, project_id)).await? {
             break;
         }
     }
@@ -322,7 +323,7 @@ async fn attempt_once(
         return Ok(Attempted::Done);
     }
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    sweep_orphans(orch, db, project_id, &jj, &store, &default, &consent.branch).await;
+    off_frame(|| sweep_orphans(orch, db, project_id, &jj, &store, &default, &consent.branch)).await;
 
     let (generation, fork, upstream) = {
         let gate = registry.gate(project_id);
@@ -366,9 +367,11 @@ async fn attempt_once(
     if let Some(open) = open_episode(db, project_id).await? {
         if let Some(issue) = open.issue_id.as_deref() {
             let _gate = registry.gate(project_id).lock_owned().await;
-            if super::upstream_resolution::recorded_issue_landing(
-                db, &store, &open.id, project_id, issue, &default, &fork,
-            )
+            if off_frame(|| {
+                super::upstream_resolution::recorded_issue_landing(
+                    db, &store, &open.id, project_id, issue, &default, &fork,
+                )
+            })
             .await?
             {
                 close_episode(orch, db, project_id, Some(&open.id)).await;
@@ -388,9 +391,12 @@ async fn attempt_once(
                 fork: &fork,
                 upstream: &upstream,
             };
-            settle_effects(
-                orch, db, project_id, &consent, &default, &mut open, pair, &paths, false,
-            )
+            let (consent, default, episode, paths) = (&consent, &default, &mut open, &paths);
+            off_frame(move || {
+                settle_effects(
+                    orch, db, project_id, consent, default, episode, pair, paths, false,
+                )
+            })
             .await?;
             remember_hold(orch, db, project_id, &open).await;
             return Ok(Attempted::Done);
@@ -456,7 +462,7 @@ async fn attempt_once(
                  unrelated histories",
                 consent.full_name, consent.branch
             );
-            cairn_platform::stack::off_frame(|| {
+            off_frame(|| {
                 block(
                     orch,
                     db,
@@ -475,7 +481,7 @@ async fn attempt_once(
         Relation::Behind | Relation::Diverged => {}
     }
     if !consent.can_land {
-        cairn_platform::stack::off_frame(|| {
+        off_frame(|| {
             block(
                 orch,
                 db,
@@ -508,30 +514,32 @@ async fn attempt_once(
         "{title}\n\nCairn-Upstream-Sync: {upstream}\n{}",
         cairn_core_base::jj::request_attempt_trailer(&attempt_id)
     );
-    let sealed = crate::orchestrator::landing::request_branch::seal_request_head(
-        orch,
-        project_id,
-        &branch,
-        &default,
-        |jj, store, base| {
-            if base != fork {
-                return Ok(Err(Unsealed::Moved));
-            }
-            if relation == Relation::Behind {
-                return Ok(Ok(upstream.clone()));
-            }
-            Ok(
-                match cairn_core_base::jj::plan_upstream_merge(
-                    jj, store, base, &upstream, &message,
-                )? {
-                    cairn_core_base::jj::UpstreamMerge::Clean { commit } => Ok(commit),
-                    cairn_core_base::jj::UpstreamMerge::Conflicted { paths } => {
-                        Err(Unsealed::Conflicted(paths))
-                    }
-                },
-            )
-        },
-    )
+    let sealed = off_frame(|| {
+        crate::orchestrator::landing::request_branch::seal_request_head(
+            orch,
+            project_id,
+            &branch,
+            &default,
+            |jj, store, base| {
+                if base != fork {
+                    return Ok(Err(Unsealed::Moved));
+                }
+                if relation == Relation::Behind {
+                    return Ok(Ok(upstream.clone()));
+                }
+                Ok(
+                    match cairn_core_base::jj::plan_upstream_merge(
+                        jj, store, base, &upstream, &message,
+                    )? {
+                        cairn_core_base::jj::UpstreamMerge::Clean { commit } => Ok(commit),
+                        cairn_core_base::jj::UpstreamMerge::Conflicted { paths } => {
+                            Err(Unsealed::Conflicted(paths))
+                        }
+                    },
+                )
+            },
+        )
+    })
     .await;
     let sealed = match sealed {
         Ok(Ok(sealed)) => sealed,
@@ -548,7 +556,7 @@ async fn attempt_once(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            cairn_platform::stack::off_frame(|| {
+            off_frame(|| {
                 block(
                     orch,
                     db,
@@ -566,7 +574,7 @@ async fn attempt_once(
         }
         Err(error) => {
             let reason = format!("the sync could not be prepared: {error}");
-            cairn_platform::stack::off_frame(|| {
+            off_frame(|| {
                 block(
                     orch,
                     db,
@@ -608,7 +616,7 @@ async fn attempt_once(
         Relation::Behind => SyncShape::FastForward,
         _ => SyncShape::Merge,
     };
-    let landed = cairn_platform::stack::off_frame(|| {
+    let landed = off_frame(|| {
         crate::orchestrator::landing::transaction::land_upstream_sync(
             orch,
             project_id,
@@ -624,13 +632,15 @@ async fn attempt_once(
     .await;
     match landed {
         Ok(landed) => {
-            if let Err(error) = crate::orchestrator::landing::request_branch::retire_request_branch(
-                orch,
-                project_id,
-                &branch,
-                &default,
-                &landed.landed_commit,
-            )
+            if let Err(error) = off_frame(|| {
+                crate::orchestrator::landing::request_branch::retire_request_branch(
+                    orch,
+                    project_id,
+                    &branch,
+                    &default,
+                    &landed.landed_commit,
+                )
+            })
             .await
             {
                 log::warn!("upstream sync {attempt_id}: {error}");
@@ -675,7 +685,7 @@ async fn attempt_once(
                 &consent.branch,
             )
             .await;
-            cairn_platform::stack::off_frame(|| {
+            off_frame(|| {
                 block(
                     orch,
                     db,
@@ -702,7 +712,7 @@ async fn attempt_once(
                 &consent.branch,
             )
             .await;
-            cairn_platform::stack::off_frame(|| {
+            off_frame(|| {
                 block(
                     orch,
                     db,
@@ -1256,10 +1266,8 @@ pub async fn settle_effects(
             .map_err(|error| format!("the upstream sync post was not claimed: {error}"))?;
         if claimed == 1 {
             episode.posted_at = Some(now);
-            let posted = cairn_platform::stack::off_frame(|| {
-                post(orch, db, project_id, consent, default, &*episode, pair)
-            })
-            .await;
+            let posted =
+                off_frame(|| post(orch, db, project_id, consent, default, &*episode, pair)).await;
             if posted == Posted::Failed {
                 db.execute(
                     "UPDATE upstream_sync_episodes SET posted_at = NULL WHERE id = ?1",
@@ -1292,8 +1300,7 @@ pub async fn sync_issue(
         consent.full_name, consent.branch
     );
     if let Some(issue) = episode.issue_id.as_deref() {
-        match cairn_platform::stack::off_frame(|| repair_sync_issue(db, &episode.id, issue)).await?
-        {
+        match off_frame(|| repair_sync_issue(db, &episode.id, issue)).await? {
             false => return Ok(None),
             true if advanced => {
                 let comment = format!(
@@ -1334,7 +1341,7 @@ pub async fn sync_issue(
     )
     .await
     .map_err(|error| format!("the Sync with upstream issue request was not recorded: {error}"))?;
-    let created = cairn_platform::stack::off_frame(|| {
+    let created = off_frame(|| {
         crate::issues::mutations::create_issue_in_project(
             orch,
             &consent.key,

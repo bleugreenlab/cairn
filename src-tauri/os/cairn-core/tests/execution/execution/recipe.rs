@@ -279,6 +279,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_futures_stay_small() {
+        use cairn_core::execution::filing::{
+            start_execution_from_collection, start_execution_placed, ExecutionFiling,
+        };
+        use cairn_core::execution::gates::sweep::testing::env;
+        use cairn_core::execution::queue;
+        use cairn_core::execution::recipe::{start_execution_and_advance, FilingCapture};
+        use cairn_core::models::{ExecutionSettings, LaunchInput};
+        use cairn_core::stack_headroom::assert_state;
+
+        let env = env("launch-futures.db").await;
+        let orch = &env.orch;
+        let filing = || ExecutionFiling::new(ExecutionSettings::default());
+        // WHY: measured at 912, 3256, 896 and 32 bytes; each limit leaves room for a
+        // new argument but not for a child future held inline.
+        assert_state(
+            "start_execution_from_collection",
+            1024,
+            &start_execution_from_collection(
+                orch,
+                "prj",
+                2,
+                filing(),
+                None,
+                None,
+                LaunchIntent::NewAttempt,
+                Vec::new(),
+            ),
+        );
+        assert_state(
+            "start_execution_placed",
+            3584,
+            &start_execution_placed(
+                orch,
+                "prj",
+                2,
+                filing(),
+                None,
+                None,
+                LaunchIntent::NewAttempt,
+                Vec::new(),
+                None,
+                None,
+                Default::default(),
+            ),
+        );
+        assert_state(
+            "start_execution_and_advance",
+            1024,
+            &start_execution_and_advance(
+                orch,
+                "i2",
+                "p",
+                None,
+                None,
+                None,
+                LaunchInput::Request(Default::default()),
+                TriggerType::Manual,
+                LaunchIntent::NewAttempt,
+                &[],
+                None,
+                FilingCapture::Caller,
+                None,
+                Default::default(),
+            ),
+        );
+        assert_state("queue::settle", 64, &queue::settle(orch));
+    }
+
+    #[tokio::test]
     async fn standalone_base_preview_and_launch_agree_on_delivery() {
         use cairn_core::execution::gates::sweep::testing::env;
         use serde_json::json;

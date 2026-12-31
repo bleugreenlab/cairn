@@ -21,6 +21,7 @@ use cairn_config::allotment::AllotmentEntry;
 use cairn_config::skills as config_skills;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
+use cairn_platform::stack::off_frame;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,23 +120,25 @@ pub async fn start_execution_and_advance(
         Some(UpstreamLaunch::Cut(cut)) => (None, Some(UpstreamWork::Cut(cut))),
         None => (None, None),
     };
-    start_and_advance(
-        orch,
-        minted_id,
-        issue_id,
-        project_id,
-        initiated_via,
-        branch_target,
-        continuity,
-        input,
-        trigger_type,
-        intent,
-        &gates,
-        principal,
-        filing_capture,
-        upstream,
-        placement,
-    )
+    off_frame(|| {
+        start_and_advance(
+            orch,
+            minted_id,
+            issue_id,
+            project_id,
+            initiated_via,
+            branch_target,
+            continuity,
+            input,
+            trigger_type,
+            intent,
+            &gates,
+            principal,
+            filing_capture,
+            upstream,
+            placement,
+        )
+    })
     .await
 }
 
@@ -189,23 +192,25 @@ async fn start_and_advance(
     placement: LaunchPlacement,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
-    let launched = launch_execution(
-        orch,
-        minted_id,
-        issue_id,
-        project_id,
-        input,
-        placement.initiator,
-        initiated_via,
-        placement.runner_device_id,
-        branch_target,
-        continuity,
-        trigger_type,
-        intent,
-        &gates,
-        principal,
-        upstream,
-    )
+    let launched = off_frame(|| {
+        launch_execution(
+            orch,
+            minted_id,
+            issue_id,
+            project_id,
+            input,
+            placement.initiator,
+            initiated_via,
+            placement.runner_device_id,
+            branch_target,
+            continuity,
+            trigger_type,
+            intent,
+            &gates,
+            principal,
+            upstream,
+        )
+    })
     .await?;
     let execution = &launched.execution;
     let execution_change =
@@ -216,12 +221,18 @@ async fn start_and_advance(
             crate::execution::gates::sweep::notify_gate_evidence_changed();
         }
         if filing_capture == FilingCapture::NoReply {
-            crate::execution::placement::filing::filed_unreported(orch, &execution.id, project_id)
-                .await;
+            off_frame(|| {
+                crate::execution::placement::filing::filed_unreported(
+                    orch,
+                    &execution.id,
+                    project_id,
+                )
+            })
+            .await;
         }
         return Ok(launched);
     }
-    let jobs = create_jobs_for_execution(orch, &execution.id).await?;
+    let jobs = off_frame(|| create_jobs_for_execution(orch, &execution.id)).await?;
     let _ = orch.services.emitter.emit("db-change", execution_change);
     for job in &jobs {
         let _ = orch
@@ -236,8 +247,10 @@ async fn start_and_advance(
         });
     }
     if filing_capture == FilingCapture::NoReply {
-        crate::execution::placement::filing::filed_unreported(orch, &execution.id, project_id)
-            .await;
+        off_frame(|| {
+            crate::execution::placement::filing::filed_unreported(orch, &execution.id, project_id)
+        })
+        .await;
     }
     Ok(launched)
 }
@@ -325,18 +338,20 @@ async fn launch_execution(
             (recipe, snapshot)
         }
         LaunchInput::Request(request) => {
-            compose_launch_snapshot(
-                orch,
-                Some(issue_id),
-                project_id,
-                &request,
-                initiated_via,
-                branch_target,
-                continuity,
-                trigger_type.clone(),
-                upstream.as_ref().map(crate::upstream::UpstreamWork::kind),
-                None,
-            )
+            off_frame(|| {
+                compose_launch_snapshot(
+                    orch,
+                    Some(issue_id),
+                    project_id,
+                    &request,
+                    initiated_via,
+                    branch_target,
+                    continuity,
+                    trigger_type.clone(),
+                    upstream.as_ref().map(crate::upstream::UpstreamWork::kind),
+                    None,
+                )
+            })
             .await?
         }
     };
@@ -361,51 +376,53 @@ async fn launch_execution(
     let held = !gates.is_empty();
 
     let exec_id = minted_id.unwrap_or_else(|| ids::mint_child(issue_id));
-    let launch = insert_issue_execution_atomic(
-        db.clone(),
-        orch.db.clone(),
-        issue_id.to_string(),
-        NewExecution {
-            id: exec_id.clone(),
-            recipe_id: recipe.id.clone(),
-            issue_id: Some(issue_id.to_string()),
-            project_id: None,
-            status: if held { "held" } else { "running" }.to_string(),
-            started_at: now,
-            completed_at: None,
-            snapshot: Some(snapshot_json),
-            seq: None,
-            initiator: initiator.clone(),
-            triggered_by: trigger_type.to_string(),
-            runner_device_id: owner_device.clone(),
-            lifecycle: crate::models::ExecutionLifecycle::Canonical,
-        },
-        intent,
-        match principal.as_ref() {
-            Some(principal) if principal.kind == "operator" => {
-                canonical::SupersessionActor::operator_ui()
-            }
-            Some(principal) => canonical::SupersessionActor {
-                kind: match principal.kind.as_str() {
-                    "node" => "node",
-                    "thread" => "thread",
-                    _ => "system",
-                },
-                reference: principal.id.clone(),
+    let launch = off_frame(|| {
+        insert_issue_execution_atomic(
+            db.clone(),
+            orch.db.clone(),
+            issue_id.to_string(),
+            NewExecution {
+                id: exec_id.clone(),
+                recipe_id: recipe.id.clone(),
+                issue_id: Some(issue_id.to_string()),
+                project_id: None,
+                status: if held { "held" } else { "running" }.to_string(),
+                started_at: now,
+                completed_at: None,
+                snapshot: Some(snapshot_json),
+                seq: None,
+                initiator: initiator.clone(),
+                triggered_by: trigger_type.to_string(),
+                runner_device_id: owner_device.clone(),
+                lifecycle: crate::models::ExecutionLifecycle::Canonical,
             },
-            None if initiated_via == Some("external") => {
-                canonical::SupersessionActor::external(None)
-            }
-            None => canonical::SupersessionActor::system(),
-        },
-        LaunchGates {
-            predicates: gates.to_vec(),
-            satisfied,
-            filed_at: orch.services.clock.now(),
-            principal,
-        },
-        reservation,
-    )
+            intent,
+            match principal.as_ref() {
+                Some(principal) if principal.kind == "operator" => {
+                    canonical::SupersessionActor::operator_ui()
+                }
+                Some(principal) => canonical::SupersessionActor {
+                    kind: match principal.kind.as_str() {
+                        "node" => "node",
+                        "thread" => "thread",
+                        _ => "system",
+                    },
+                    reference: principal.id.clone(),
+                },
+                None if initiated_via == Some("external") => {
+                    canonical::SupersessionActor::external(None)
+                }
+                None => canonical::SupersessionActor::system(),
+            },
+            LaunchGates {
+                predicates: gates.to_vec(),
+                satisfied,
+                filed_at: orch.services.clock.now(),
+                principal,
+            },
+            reservation,
+        )
+    })
     .await?;
 
     stop_superseded_agents(orch, &launch.supersessions);
@@ -414,7 +431,7 @@ async fn launch_execution(
             .iter()
             .any(|gate| cairn_workflow::gates::store::waited_edge(gate).is_some())
     {
-        settle_queue_after_filing(orch, &exec_id).await;
+        off_frame(|| settle_queue_after_filing(orch, &exec_id)).await;
     }
 
     let execution = Execution {
@@ -450,7 +467,7 @@ async fn launch_execution(
 }
 
 async fn settle_queue_after_filing(orch: &Orchestrator, execution_id: &str) {
-    if let Err(error) = crate::execution::queue::settle(orch).await {
+    if let Err(error) = off_frame(|| crate::execution::queue::settle(orch)).await {
         log::warn!("run queue could not settle after filing execution {execution_id}: {error}");
     }
 }
