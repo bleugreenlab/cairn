@@ -470,6 +470,19 @@ checks:
     - scripts/check-benchmark-ladder.ts
     - scripts/lib/pinned-tools.ts
     - package.json
+  repo-memory-eval:
+    command: bun run check:repo-memory-eval
+    executor:
+      requiredToolchains:
+      - bun
+    when: review
+    verdictPlatforms:
+    - linux
+    impact:
+    - bench/repo-memory-eval/**
+    - scripts/check-repo-memory-eval.ts
+    - scripts/check-benchmark-ladder.ts
+    - package.json
   cairn-sim:
     command: bun run bench:test:cairn-sim
     executor:
