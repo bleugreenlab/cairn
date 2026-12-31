@@ -459,9 +459,12 @@ async fn read_event(stdout: &mut BufReader<ChildStdout>) -> VoiceResult<Protocol
 
 #[cfg(unix)]
 async fn terminate_process_tree(child: &mut Child) {
-    if let Some(id) = child.id() {
+    if let Some(id) = child
+        .id()
+        .and_then(cairn_common::process_identity::signalable_pid)
+    {
         let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(-(id as i32)),
+            nix::unistd::Pid::from_raw(-id),
             nix::sys::signal::Signal::SIGKILL,
         );
     }

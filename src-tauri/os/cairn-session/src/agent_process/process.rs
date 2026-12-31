@@ -2067,13 +2067,24 @@ const KILL_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
 // sees a child that ignored SIGTERM as gone, not pending.
 #[cfg(unix)]
 pub fn graceful_stop(child: &mut dyn ChildProcess) {
+    graceful_stop_with(child, |pid| {
+        kill(Pid::from_raw(pid), Signal::SIGTERM).is_ok()
+    });
+}
+
+#[cfg(unix)]
+fn graceful_stop_with(
+    child: &mut dyn ChildProcess,
+    send_sigterm: impl FnOnce(libc::pid_t) -> bool,
+) {
     // WHY: a reaped child's pid may already belong to another process.
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
-    let pid = Pid::from_raw(child.id() as i32);
+    // WHY: a child with no OS process reports id 0, which kill would deliver to our own group.
+    let pid = cairn_common::process_identity::signalable_pid(child.id());
 
-    if kill(pid, Signal::SIGTERM).is_ok() {
+    if pid.is_some_and(send_sigterm) {
         for _ in 0..30 {
             if let Ok(Some(_)) = child.try_wait() {
                 return;
@@ -2140,6 +2151,46 @@ mod tests {
         assert_eq!(reaped.0.try_wait().unwrap(), None, "it was left running");
         let _ = reaped.0.kill();
         let _ = reaped.0.wait();
+    }
+
+    // WHY: the signal is recorded, never sent, because a regressed guard would turn u32::MAX into
+    // kill(-1), which reaches every process this user owns.
+    #[cfg(unix)]
+    fn sigterms_attempted_while_stopping(id: u32) -> Vec<libc::pid_t> {
+        let mut child = MockChildProcess::with_stdout(id, vec![]);
+        let mut attempted = Vec::new();
+        graceful_stop_with(&mut child, |pid| {
+            attempted.push(pid);
+            false
+        });
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the child is still killed"
+        );
+        attempted
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_with_no_os_process_is_killed_without_signalling_our_group() {
+        assert!(sigterms_attempted_while_stopping(0).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_id_that_would_wrap_negative_is_killed_without_a_signal() {
+        for id in [i32::MAX as u32 + 1, u32::MAX] {
+            assert!(sigterms_attempted_while_stopping(id).is_empty(), "{id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signalable_child_is_sent_sigterm_once() {
+        assert_eq!(
+            sigterms_attempted_while_stopping(i32::MAX as u32),
+            [i32::MAX]
+        );
     }
 
     #[test]
@@ -2259,7 +2310,7 @@ mod tests {
 
     #[test]
     fn test_graceful_stop_kills_process() {
-        let mut mock = MockChildProcess::with_stdout(123, vec![]);
+        let mut mock = MockChildProcess::with_stdout(0, vec![]);
         assert!(mock.try_wait().unwrap().is_none());
         graceful_stop(&mut mock);
         assert!(mock.try_wait().unwrap().is_some());

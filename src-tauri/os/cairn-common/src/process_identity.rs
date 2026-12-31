@@ -4,6 +4,13 @@ pub fn process_start_token(pid: u32) -> Option<String> {
 
 pub const START_TOKENS_SUPPORTED: bool = cairn_procmem::platform::MEMORY_SUPPORTED;
 
+// WHY: kill and killpg read 0 as the caller's own process group, and a u32 above i32::MAX wraps to
+// a negative id, which names another group or, at -1, every process this user may signal.
+#[cfg(unix)]
+pub fn signalable_pid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)
+}
+
 #[cfg(unix)]
 pub fn process_is_alive(pid: u32) -> bool {
     // WHY: signal 0 runs the existence and permission checks without delivering anything; EPERM
@@ -461,6 +468,20 @@ pub fn signal_anchored_group(
         }
     }
     Ok(Some(anchor.pid))
+}
+
+#[cfg(all(test, unix))]
+mod signalable_pid_tests {
+    use super::signalable_pid;
+
+    #[test]
+    fn only_a_positive_pid_is_signalable() {
+        for refused in [0, i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(signalable_pid(refused), None, "{refused}");
+        }
+        assert_eq!(signalable_pid(1), Some(1));
+        assert_eq!(signalable_pid(i32::MAX as u32), Some(i32::MAX));
+    }
 }
 
 #[cfg(all(test, any(target_os = "macos", windows)))]

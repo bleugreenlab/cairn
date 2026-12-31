@@ -155,9 +155,15 @@ impl Drop for LaneCleanup {
         // WHY: `kill_on_drop` reaches only the shell leading the process group;
         // the tools it started are the group's other members.
         #[cfg(unix)]
-        if let Some(group) = self.group.lock().ok().and_then(|group| *group) {
+        if let Some(group) = self
+            .group
+            .lock()
+            .ok()
+            .and_then(|group| *group)
+            .and_then(cairn_common::process_identity::signalable_pid)
+        {
             let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(group as i32),
+                nix::unistd::Pid::from_raw(group),
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
@@ -446,9 +452,12 @@ async fn spawn(
 
 async fn kill_group(child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = child
+        .id()
+        .and_then(cairn_common::process_identity::signalable_pid)
+    {
         let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid as i32),
+            nix::unistd::Pid::from_raw(pid),
             nix::sys::signal::Signal::SIGKILL,
         );
     }

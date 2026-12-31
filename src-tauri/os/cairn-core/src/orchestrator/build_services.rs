@@ -950,8 +950,10 @@ impl ListenerProcessControl for OsListenerProcessControl {
     fn terminate(&self, pid: u32) -> Result<(), String> {
         #[cfg(unix)]
         {
+            let target = cairn_common::process_identity::signalable_pid(pid)
+                .ok_or_else(|| format!("listener pid {pid} names no single process"))?;
             nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid as i32),
+                nix::unistd::Pid::from_raw(target),
                 nix::sys::signal::Signal::SIGKILL,
             )
             .map_err(|e| format!("terminate listener pid {pid}: {e}"))?;

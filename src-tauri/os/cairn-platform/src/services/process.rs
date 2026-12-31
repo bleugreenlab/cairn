@@ -332,9 +332,11 @@ impl ChildProcess for RealChildProcess {
 
     fn kill(&mut self) -> std::io::Result<()> {
         #[cfg(unix)]
-        {
-            let pgid = nix::unistd::Pid::from_raw(self.child.id() as i32);
-            match nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL) {
+        if let Some(pgid) = cairn_common::process_identity::signalable_pid(self.child.id()) {
+            match nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            ) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     log::debug!("failed to kill process group {}: {}", self.child.id(), err);
@@ -350,8 +352,18 @@ impl ChildProcess for RealChildProcess {
         if self.child.try_wait()?.is_some() {
             return Ok(());
         }
-        let pid = nix::unistd::Pid::from_raw(self.child.id() as i32);
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).map_err(std::io::Error::from)
+        let id = self.child.id();
+        let pid = cairn_common::process_identity::signalable_pid(id).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("pid {id} names no single process"),
+            )
+        })?;
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGINT,
+        )
+        .map_err(std::io::Error::from)
     }
 }
 

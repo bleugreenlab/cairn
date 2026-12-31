@@ -76,8 +76,11 @@ pub(crate) async fn run_group_within(
 
 #[cfg(unix)]
 async fn end_group(leader: u32) -> bool {
+    let Some(group) = cairn_common::process_identity::signalable_pid(leader) else {
+        return false;
+    };
     let _ = nix::sys::signal::killpg(
-        nix::unistd::Pid::from_raw(leader as i32),
+        nix::unistd::Pid::from_raw(group),
         nix::sys::signal::Signal::SIGKILL,
     );
     let until = tokio::time::Instant::now() + Duration::from_secs(5);

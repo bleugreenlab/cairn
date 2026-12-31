@@ -180,8 +180,14 @@ pub async fn sweep_terminal_dev_runners(orch: &Orchestrator) -> Result<usize, St
             reaped += 1;
             continue;
         }
+        let Some(target) = cairn_common::process_identity::signalable_pid(pid) else {
+            failures.push(format!(
+                "orphan dev runner {pid} ({key}) names no single process"
+            ));
+            continue;
+        };
         match nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
+            nix::unistd::Pid::from_raw(target),
             nix::sys::signal::Signal::SIGTERM,
         ) {
             Ok(()) => {}

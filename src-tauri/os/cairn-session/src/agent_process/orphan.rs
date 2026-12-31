@@ -154,7 +154,11 @@ impl ProcessTable for OsProcessTable {
     fn stop(&self, pid: u32) -> bool {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
-        let pid = Pid::from_raw(pid as i32);
+        let Some(pid) = cairn_common::process_identity::signalable_pid(pid).map(Pid::from_raw)
+        else {
+            log::warn!("orphan_reap: pid={pid} names no single process; not signalling it");
+            return false;
+        };
         // WHY: ESRCH means the process left on its own and EPERM that it was never
         // ours; neither is a stop we performed.
         if let Err(error) = kill(pid, Signal::SIGTERM) {
