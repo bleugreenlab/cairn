@@ -5337,7 +5337,14 @@ fn continue_job_launch_locked_inner(
         }
     }
     let step_started = std::time::Instant::now();
-    crate::runs::reap::reap_stale_runs_for_job(orch, &owning_db, job_id);
+    crate::runs::reap::reap_stale_runs_for_job(
+        orch,
+        &owning_db,
+        job_id,
+        preclaimed_successor_turn_id
+            .as_deref()
+            .or(preclaimed_retry_turn_id.as_deref()),
+    );
     emit_resume_step("resume_step_reap_runs", step_started, resume_id, job_id);
     let launch_session = cairn_core_base::storage::run_db_blocking({
         let db = owning_db.clone();

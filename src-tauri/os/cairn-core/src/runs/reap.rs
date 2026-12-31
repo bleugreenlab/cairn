@@ -21,8 +21,20 @@ struct RunCandidate {
 
 // WHY: The caller must hold the job launch lock across settlement: a resume
 // between run insertion and process registration can look stale.
-pub fn reap_stale_runs_for_job(orch: &Orchestrator, db: &Arc<LocalDb>, job_id: &str) -> usize {
-    reap_stale_runs_for_job_reading_claims(orch, db, job_id, read_pending_launch_claims)
+pub fn reap_stale_runs_for_job(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    resuming_turn_id: Option<&str>,
+) -> usize {
+    settle_stale_runs_for_job(
+        orch,
+        db,
+        job_id,
+        resuming_turn_id,
+        read_pending_launch_claims,
+    )
+    .len()
 }
 
 // WHY: Admission rows are runner-local even when the job belongs to a team.
@@ -43,13 +55,14 @@ pub fn reap_stale_runs_for_job_reading_claims(
     job_id: &str,
     read_claims: impl FnOnce(&Orchestrator) -> Result<HashSet<String>, String>,
 ) -> usize {
-    settle_stale_runs_for_job(orch, db, job_id, read_claims).len()
+    settle_stale_runs_for_job(orch, db, job_id, None, read_claims).len()
 }
 
 fn settle_stale_runs_for_job(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     job_id: &str,
+    resuming_turn_id: Option<&str>,
     read_claims: impl FnOnce(&Orchestrator) -> Result<HashSet<String>, String>,
 ) -> Vec<String> {
     let now = chrono::Utc::now().timestamp();
@@ -104,12 +117,20 @@ fn settle_stale_runs_for_job(
     let settled = match run_db_blocking({
         let db = db.clone();
         let stale = stale.clone();
+        let resuming_turn_id = resuming_turn_id.map(str::to_string);
         move || async move {
             db.write(move |conn| {
                 let stale = stale.clone();
+                let resuming_turn_id = resuming_turn_id.clone();
                 Box::pin(async move {
                     let mut settled = Vec::new();
                     for run_id in &stale {
+                        if let Some(turn_id) = &resuming_turn_id {
+                            crate::runs::queries::release_turn_of_stale_run(
+                                conn, turn_id, run_id, now,
+                            )
+                            .await?;
+                        }
                         if let Some(turns) = crate::runs::queries::settle_stale_run(
                             conn,
                             run_id,
@@ -186,7 +207,7 @@ pub fn reap_stale_runs(orch: &Orchestrator) -> usize {
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => continue,
             };
-            settle_stale_runs_for_job(orch, &db, &job_id, read_pending_launch_claims)
+            settle_stale_runs_for_job(orch, &db, &job_id, None, read_pending_launch_claims)
         };
         // WHY: Finalization reacquires the launch lock, and advancement can launch.
         for run_id in &settled_for_job {

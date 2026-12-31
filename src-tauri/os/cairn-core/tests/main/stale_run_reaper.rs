@@ -158,7 +158,7 @@ async fn settles_a_run_no_process_stands_behind() {
     insert_run(&db, "run-stale", "starting", seconds_ago(7200)).await;
     insert_turn(&db, "turn-1", "run-stale", "complete", true).await;
 
-    assert_eq!(reap_stale_runs_for_job(&orch, &db, "job-1"), 1);
+    assert_eq!(reap_stale_runs_for_job(&orch, &db, "job-1", None), 1);
     assert_eq!(
         run_status(&db, "run-stale").await.as_deref(),
         Some("crashed")
@@ -186,7 +186,7 @@ async fn leaves_a_just_inserted_run_alone() {
     insert_run(&db, "run-new", "starting", seconds_ago(0)).await;
     insert_turn(&db, "turn-1", "run-new", "pending", true).await;
 
-    assert_eq!(reap_stale_runs_for_job(&orch, &db, "job-1"), 0);
+    assert_eq!(reap_stale_runs_for_job(&orch, &db, "job-1", None), 0);
     assert_eq!(
         run_status(&db, "run-new").await.as_deref(),
         Some("starting")
@@ -259,7 +259,7 @@ async fn settles_the_turns_a_stale_run_stranded() {
     insert_turn(&db, "turn-running", "run-stale", "running", false).await;
     insert_turn(&db, "turn-pending", "run-stale", "pending", true).await;
 
-    assert_eq!(reap_stale_runs_for_job(&orch, &db, "job-1"), 1);
+    assert_eq!(reap_stale_runs_for_job(&orch, &db, "job-1", None), 1);
     assert_eq!(
         turn_state(&db, "turn-running").await.as_deref(),
         Some("interrupted")
@@ -267,6 +267,36 @@ async fn settles_the_turns_a_stale_run_stranded() {
     assert_eq!(
         turn_state(&db, "turn-pending").await.as_deref(),
         Some("failed")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resume_keeps_the_unstarted_turn_it_was_given() {
+    let (_temp, orch) = common::test_orchestrator().await;
+    let db = orch.db.local.clone();
+    seed_job(&db).await;
+    insert_run(&db, "run-stale", "starting", seconds_ago(7200)).await;
+    insert_turn(&db, "turn-running", "run-stale", "running", false).await;
+    insert_turn(&db, "turn-pending", "run-stale", "pending", true).await;
+    db.execute("UPDATE runs SET started_at = NULL", ())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        reap_stale_runs_for_job(&orch, &db, "job-1", Some("turn-pending")),
+        1
+    );
+    assert_eq!(
+        run_status(&db, "run-stale").await.as_deref(),
+        Some("crashed")
+    );
+    assert_eq!(
+        turn_state(&db, "turn-running").await.as_deref(),
+        Some("interrupted")
+    );
+    assert_eq!(
+        turn_state(&db, "turn-pending").await.as_deref(),
+        Some("pending")
     );
 }
 

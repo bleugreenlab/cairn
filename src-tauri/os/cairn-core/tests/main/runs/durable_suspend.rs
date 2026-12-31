@@ -7697,3 +7697,45 @@ fn scripted_durable_wait_rollback_stdin_for_test(
     );
     (Box::new(stdin), requests, current_turn_id)
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_that_never_starts_its_turn_ends_visibly_and_keeps_the_result() {
+    let (mut orch, base, _) = durable_env().await;
+    orch.boot_at = 1;
+    let record = Record {
+        id: "wait-never-starts".into(),
+        ..base
+    };
+    insert(&orch.db.local, &record).await.unwrap();
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE runs SET status='exited' WHERE id='run-1';
+             UPDATE jobs SET agent_config_id='no-such-agent' WHERE id='job-1';",
+        )
+        .await
+        .unwrap();
+    let redrive = || redrive_resolving(&orch, &orch.db.local, &record, Some(ELAPSED.into()), None);
+
+    set_resolving(&orch, &record.id, ELAPSED, STALE).await;
+    redrive().await;
+    let turns = wait_resolved_turns(&orch).await;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].1, "pending", "a short outage is still retried");
+    assert_eq!(wait_row(&orch, &record.id).await.0, "resolving");
+
+    set_resolving(&orch, &record.id, ELAPSED, Duration::from_secs(3600)).await;
+    redrive().await;
+    assert_eq!(
+        wait_resolved_turns(&orch).await,
+        vec![(turns[0].0.clone(), "failed".to_string())]
+    );
+    assert_eq!(wait_row(&orch, &record.id).await.0, "resolved");
+    assert_eq!(open_failures(&orch).await, 1);
+    let kept = refused_results(&orch).await;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].0.contains("elapsedMs"), "{}", kept[0].0);
+    assert_eq!(
+        sweep_stuck_resolutions(&orch).await,
+        SweepOutcome::default()
+    );
+}

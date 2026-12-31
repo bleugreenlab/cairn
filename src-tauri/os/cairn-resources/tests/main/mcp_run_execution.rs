@@ -223,7 +223,7 @@ async fn a_two_wave_workflow_survives_its_children_settling_and_the_reaper() {
         .await
         .unwrap();
         assert_eq!(
-            reap_stale_runs_for_job(&orch, &db, &job_id),
+            reap_stale_runs_for_job(&orch, &db, &job_id, None),
             0,
             "a workflow run with its runtime alive is not stale"
         );

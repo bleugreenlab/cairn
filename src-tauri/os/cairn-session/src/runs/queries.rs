@@ -956,6 +956,7 @@ pub enum SettledTurnOutcome {
     Cancelled,
     Failed,
     YieldedForHeldCall,
+    ReturnedToWait,
     OrphanedPending,
 }
 
@@ -2139,6 +2140,9 @@ async fn reconcile_stale_runs_db(
 
             let mut orphaned_pending_count = 0usize;
             for (turn_id, job_id) in &orphaned_pending {
+                if return_turn_to_wait(conn, turn_id, now).await? {
+                    continue;
+                }
                 let updated = conn
                     .execute(
                         "UPDATE turns
@@ -2500,6 +2504,132 @@ async fn recorded_end_for_run(
     }))
 }
 
+async fn release_unstarted_turn(
+    conn: &TrackedConnection,
+    turn_id: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let released = conn
+        .execute(
+            "UPDATE turns SET run_id = NULL, updated_at = ?2
+             WHERE id = ?1 AND state = 'pending'
+               AND NOT EXISTS (
+                   SELECT 1 FROM runs r WHERE r.id = turns.run_id AND r.started_at IS NOT NULL
+               )",
+            params![turn_id, now],
+        )
+        .await?;
+    if released == 0 {
+        return Ok(false);
+    }
+    {
+        use cairn_db::stored_status::notifications as stored;
+        let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
+    }
+    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+        conn,
+        turn_id,
+        cairn_db::stored_status::jobs::HeadTurn::Running,
+        now,
+    )
+    .await?;
+    return_unsent_input(
+        conn,
+        turn_id,
+        cairn_attention::push::TurnDelivery::NeverSent,
+    )
+    .await;
+    conn.on_commit(cairn_db::admission_hint::evidence_changed);
+    Ok(true)
+}
+
+pub async fn release_turn_of_stale_run(
+    conn: &TrackedConnection,
+    turn_id: &str,
+    run_id: &str,
+    now: i64,
+) -> DbResult<bool> {
+    if recorded_end_for_run(conn, run_id).await?.is_some() {
+        return Ok(false);
+    }
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM turns WHERE id = ?1 AND run_id = ?2",
+            params![turn_id, run_id],
+        )
+        .await?;
+    let bound = rows.next().await?.is_some();
+    drop(rows);
+    Ok(bound && release_unstarted_turn(conn, turn_id, now).await?)
+}
+
+async fn return_turn_to_wait(conn: &TrackedConnection, turn_id: &str, now: i64) -> DbResult<bool> {
+    // WHY: a wait reads `resolved` once its launch is handed over, which for a start deferred in
+    // memory leaves nothing durable. A hold on the job owns such a turn itself.
+    let mut rows = conn
+        .query(
+            "SELECT w.id, w.state, w.kind, w.job_id
+             FROM turns t
+             JOIN agent_waits w ON w.predecessor_turn_id = t.predecessor_id
+             WHERE t.id = ?1 AND t.start_reason = 'wait_resolved' AND w.job_id = t.job_id
+               AND (w.state = 'resolving'
+                    OR (w.state = 'resolved' AND w.successor_turn_id = t.id
+                        AND NOT EXISTS (
+                            SELECT 1 FROM provider_limit_holds h
+                            WHERE h.job_id = t.job_id AND h.state = 'active'
+                        )))
+               AND CASE WHEN json_valid(w.resolution_json)
+                        THEN COALESCE(json_extract(w.resolution_json, '$.outcome'), '')
+                        ELSE '' END <> 'abandoned'
+             ORDER BY w.state = 'resolving' DESC, w.created_at, w.id
+             LIMIT 1",
+            params![turn_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(false);
+    };
+    let (wait_id, state, kind, job_id) =
+        (row.text(0)?, row.text(1)?, row.opt_text(2)?, row.text(3)?);
+    drop(rows);
+    if !release_unstarted_turn(conn, turn_id, now).await? {
+        return Ok(false);
+    }
+    if state == "resolved" {
+        conn.execute(
+            "UPDATE agent_waits SET state = 'resolving', resolved_at = NULL, resolving_at = ?2
+             WHERE id = ?1 AND state = 'resolved'",
+            params![wait_id.as_str(), now.saturating_mul(1000)],
+        )
+        .await?;
+        let delta = cairn_db::stored_status::jobs::wait_delta(
+            Some(("resolved", kind.as_deref())),
+            Some(("resolving", kind.as_deref())),
+        );
+        let _ = cairn_db::stored_status::jobs::add_open_cairn_waits(conn, &job_id, delta).await?;
+    }
+    log::info!("returned never-started turn {turn_id} to wait {wait_id}");
+    Ok(true)
+}
+
+async fn return_unsent_input(
+    conn: &TrackedConnection,
+    turn_id: &str,
+    delivery: cairn_attention::push::TurnDelivery,
+) {
+    match cairn_attention::push::revert_turn_deliveries_conn(conn, turn_id, delivery).await {
+        Ok(0) => {}
+        Ok(restored) => log::info!(
+            "returned {restored} push(es) from never-started turn {turn_id} to the pending queue"
+        ),
+        // WHY: A failed revert must not fail the write: the run would stay unsettled, and a lost
+        // revert costs only one wake.
+        Err(error) => log::warn!(
+            "could not return turn {turn_id}'s attention delivery ({error}); that wake will not be redelivered"
+        ),
+    }
+}
+
 pub async fn settle_stranded_turns(
     conn: &TrackedConnection,
     run_id: &str,
@@ -2561,6 +2691,13 @@ pub async fn settle_stranded_turns(
             .await?;
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
             settled.push(settled_as(turn_id, SettledTurnOutcome::YieldedForHeldCall));
+            continue;
+        }
+        if recorded.is_none()
+            && turn_state == "pending"
+            && return_turn_to_wait(conn, &turn_id, now).await?
+        {
+            settled.push(settled_as(turn_id, SettledTurnOutcome::ReturnedToWait));
             continue;
         }
         if (recorded.is_some() || settlement == StaleRunSettlement::Reaped)
@@ -2652,23 +2789,7 @@ pub async fn settle_stranded_turns(
         .await?;
         conn.on_commit(cairn_db::admission_hint::evidence_changed);
         if settlement == StaleRunSettlement::HostRestart && turn_state == "pending" {
-            match cairn_attention::push::revert_turn_deliveries_conn(
-                conn,
-                &turn_id,
-                cairn_attention::push::TurnDelivery::Unknown,
-            )
-            .await
-            {
-                Ok(0) => {}
-                Ok(restored) => log::info!(
-                    "stale run {run_id}: returned {restored} push(es) from never-started turn {turn_id} to the pending queue"
-                ),
-                // WHY: A failed revert must not fail the write: the run would stay unsettled, and a lost
-                // revert costs only one wake.
-                Err(error) => log::warn!(
-                    "stale run {run_id}: could not return turn {turn_id}'s attention delivery ({error}); that wake will not be redelivered"
-                ),
-            }
+            return_unsent_input(conn, &turn_id, cairn_attention::push::TurnDelivery::Unknown).await;
         }
         settled.push(settled_as(turn_id, outcome));
     }

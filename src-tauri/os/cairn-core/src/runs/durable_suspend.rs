@@ -2174,7 +2174,8 @@ pub(crate) async fn resume_queue_wait(
     };
     let attempts =
         cairn_attention::wakes::provider_limits::resume_hold_attempts(db, hold_id).await?;
-    if attempts >= i64::from(DURABLE_RETRY_ATTEMPTS) && fail_refused_resume(orch, db, &record).await
+    if attempts >= i64::from(DURABLE_RETRY_ATTEMPTS)
+        && fail_refused_resume(orch, db, &record, None).await
     {
         return cairn_attention::wakes::provider_limits::give_up_resume_hold(db, hold_id).await;
     }
@@ -2318,6 +2319,14 @@ async fn resolve_inner(
         if overtaken(db, &r.id).await {
             return Ok(());
         }
+        if orch.fleet.runner_stopping_since().is_some() {
+            log::info!(
+                "suspension {} has its result; the runner is stopping, so the next one resumes job {}",
+                r.id,
+                r.job_id
+            );
+            return Ok(());
+        }
         match ensure_successor(orch, db, r, stored_successor.clone()).await? {
             SuccessorOutcome::Ready { turn_id, state } => {
                 if !claim_continuation(db, &r.id, &turn_id).await? {
@@ -2415,10 +2424,14 @@ fn readable_resolution<'a>(
     }
 }
 
+// WHY: a runner can end between creating this wait's successor and recording it on the wait, so an
+// unlaunched successor of the call's own turn is the continuation, not a turn that overtook it.
 async fn turn_moved_past(db: &LocalDb, r: &Record) -> bool {
     db.query_one(
         "SELECT EXISTS(SELECT 1 FROM turns t JOIN turns p ON p.id=?1 \
-            WHERE t.session_id=p.session_id AND t.sequence>p.sequence) \
+            WHERE t.session_id=p.session_id AND t.sequence>p.sequence \
+            AND NOT (t.predecessor_id IS p.id AND t.start_reason='wait_resolved' \
+                AND t.state='pending')) \
          OR EXISTS(SELECT 1 FROM jobs WHERE id=?2 AND current_session_id IS NOT NULL \
             AND current_session_id<>?3)",
         params![r.turn_id.clone(), r.job_id.clone(), r.session_id.clone()],
@@ -3865,7 +3878,7 @@ async fn drive_claimed(
         replay = true;
         durable_attempts += 1;
         if durable_attempts >= DURABLE_RETRY_ATTEMPTS {
-            if fail_refused_resume(orch, db, record).await {
+            if fail_refused_resume(orch, db, record, Some(&error)).await {
                 return;
             }
             log::warn!(
@@ -4573,15 +4586,59 @@ pub(crate) async fn results_of_failed_turn(
     kept
 }
 
-async fn fail_refused_resume(orch: &Orchestrator, db: &LocalDb, record: &Record) -> bool {
+// WHY: a live process of the session, such as one whose last turn is unconfirmed, defers a resume
+// for as long as it works, so only a session with none counts as unable to start.
+fn never_started_reason(
+    orch: &Orchestrator,
+    session_id: &str,
+    resolving_since_ms: i64,
+    error: Option<&str>,
+) -> Option<String> {
+    let error = error?;
+    let since = (resolving_since_ms / 1000).max(orch.boot_at);
+    let elapsed = chrono::Utc::now().timestamp() - since;
+    let spent = elapsed >= crate::runs::queries::RESTART_RESUME_WINDOW_SECS
+        && orch
+            .process_state
+            .find_process_by_session(session_id)
+            .is_none();
+    spent.then(|| {
+        format!(
+            "nothing could start it over {}: {error}",
+            crate::clock::format_elapsed(elapsed)
+        )
+    })
+}
+
+async fn fail_refused_resume(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+    last_error: Option<&str>,
+) -> bool {
     let refused = db
         .query_opt(
-            "SELECT t.id,t.failure_reason,w.resolution_json FROM agent_waits w JOIN turns t ON t.id=w.successor_turn_id WHERE w.id=?1 AND w.state='resolving' AND t.state='pending' AND t.failure_reason IS NOT NULL",
+            "SELECT t.id,t.failure_reason,w.resolution_json,t.session_id,COALESCE(w.resolving_at,w.created_at) FROM agent_waits w JOIN turns t ON t.id=w.successor_turn_id WHERE w.id=?1 AND w.state='resolving' AND t.state='pending'",
             params![record.id.as_str()],
-            |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.opt_text(1)?,
+                    row.opt_text(2)?,
+                    row.text(3)?,
+                    row.i64(4)?,
+                ))
+            },
         )
-        .await;
-    let (turn_id, reason, stored) = match refused {
+        .await
+        .map(|row| {
+            row.and_then(|(turn_id, refusal, stored, session_id, since)| {
+                let reason = refusal
+                    .or_else(|| never_started_reason(orch, &session_id, since, last_error))?;
+                Some((turn_id, reason, stored, session_id))
+            })
+        });
+    let (turn_id, reason, stored, session_id) = match refused {
         Ok(Some(refused)) => refused,
         Ok(None) => return false,
         Err(error) => {
@@ -4605,6 +4662,7 @@ async fn fail_refused_resume(orch: &Orchestrator, db: &LocalDb, record: &Record)
         orch,
         db,
         record,
+        &session_id,
         &turn_id,
         &reason,
         &notice,
@@ -4622,15 +4680,11 @@ async fn fail_refused_resume(orch: &Orchestrator, db: &LocalDb, record: &Record)
         }
     }
     log::warn!(
-        "the provider refused every resume of wait {} ({reason}); turn {turn_id} failed and its result waits for the job's next turn",
+        "every resume of wait {} was refused ({reason}); turn {turn_id} failed and its result waits for the job's next turn",
         record.id
     );
     cairn_db::admission_hint::evidence_changed();
-    crate::orchestrator::session::publish_turn_error_event(
-        orch,
-        &record.run_id,
-        Some(&record.session_id),
-    );
+    crate::orchestrator::session::publish_turn_error_event(orch, &record.run_id, Some(&session_id));
     let change = crate::notify::turn_db_change_for_id(db, &turn_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
     announce_failed_resume(orch, db, &record.job_id).await;
@@ -4650,6 +4704,7 @@ fn commit_refused_resume(
     orch: &Orchestrator,
     db: &LocalDb,
     record: &Record,
+    session_id: &str,
     turn_id: &str,
     reason: &str,
     notice: &str,
@@ -4663,7 +4718,7 @@ fn commit_refused_resume(
     }
     let event = crate::orchestrator::session::turn_error_event(
         &record.run_id,
-        Some(&record.session_id),
+        Some(session_id),
         Some(turn_id.to_string()),
         reason,
     );
@@ -4728,12 +4783,12 @@ fn commit_refused_resume(
 async fn unresumable_cause(db: &LocalDb, record: &Record) -> Option<String> {
     let job = db
         .query_opt(
-            "SELECT status,current_session_id FROM jobs WHERE id=?1",
-            params![record.job_id.as_str()],
-            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            "SELECT j.status,j.current_session_id,EXISTS(SELECT 1 FROM agent_waits w JOIN turns t ON t.id=w.successor_turn_id WHERE w.id=?2 AND t.state='pending' AND t.session_id=j.current_session_id) FROM jobs j WHERE j.id=?1",
+            params![record.job_id.as_str(), record.id.as_str()],
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.i64(2)? != 0)),
         )
         .await;
-    let (status, current_session) = match job {
+    let (status, current_session, successor_followed) = match job {
         Ok(Some(job)) => job,
         Ok(None) => return Some("its node no longer exists".into()),
         Err(_) => return None,
@@ -4741,9 +4796,10 @@ async fn unresumable_cause(db: &LocalDb, record: &Record) -> Option<String> {
     if matches!(status.as_str(), "failed" | "cancelled") {
         return Some(format!("its node's job is {status}"));
     }
-    if current_session
-        .as_deref()
-        .is_some_and(|current| current != record.session_id)
+    if !successor_followed
+        && current_session
+            .as_deref()
+            .is_some_and(|current| current != record.session_id)
     {
         return Some("its node has moved on to a newer session".into());
     }
@@ -5122,6 +5178,10 @@ pub struct SweepOutcome {
 
 #[doc(hidden)]
 pub async fn sweep_stuck_resolutions(orch: &Orchestrator) -> SweepOutcome {
+    // WHY: startup drives these rows itself, after it has settled the previous runner's runs.
+    if !orch.startup_readiness.is_ready() {
+        return SweepOutcome::default();
+    }
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - STUCK_AFTER.as_millis() as i64;
     let live = live_resolvers(orch);
     let mut outcome = SweepOutcome::default();
@@ -5189,6 +5249,9 @@ pub const ORPHANED_PENDING_SQL: &str = "SELECT id,job_id,run_id,session_id,prede
 
 #[doc(hidden)]
 pub async fn sweep_orphaned_waits(orch: &Orchestrator) -> usize {
+    if !orch.startup_readiness.is_ready() {
+        return 0;
+    }
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - STUCK_AFTER.as_millis() as i64;
     let resolving = live_resolvers(orch);
     let mut rearmed = 0;

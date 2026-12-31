@@ -1,7 +1,14 @@
 use cairn_core::internal::agent_process::process::RunHandle;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::durable_suspend::testing::run_batch_condition;
+use cairn_core::runs::durable_suspend::{
+    drive_resolution, park_for_test, redrive_resolving, sweep_orphaned_waits,
+    sweep_stuck_resolutions, Condition, Record, SweepOutcome,
+};
 use cairn_core::runs::queries::{
     self, restart_resume_tests::*, RESTART_RESUME_RETRY_SECS as RETRY_SECS,
 };
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
 const RESTART_NOTE: &str = "Cairn restarted while your previous turn was in progress";
@@ -486,4 +493,378 @@ async fn a_reboot_before_the_first_attempt_keeps_the_obligation() {
         ledger(&db, "turn-j").await,
         vec!["attempt:1/admitted".to_string()]
     );
+}
+
+fn answer(job: &str) -> String {
+    serde_json::json!({"outcome": "elapsed", "note": format!("answer-for-{job}")}).to_string()
+}
+
+async fn seed_parked_wait(db: &LocalDb, job: &str, number: i64) -> Record {
+    seed_node_job(db, job, number, "active").await;
+    seed_turn(
+        db,
+        &format!("t-{job}"),
+        job,
+        Some(&format!("r-{job}")),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    let record = Record {
+        id: format!("wait-{job}"),
+        job_id: job.into(),
+        run_id: format!("r-{job}"),
+        session_id: format!("s-{job}"),
+        turn_id: format!("t-{job}"),
+        tool_use_id: format!("tool-{job}"),
+        condition: Condition::Duration,
+        deadline: Some(1),
+        created: 1,
+    };
+    assert!(park_for_test(db, &record).await.unwrap());
+    db.execute(
+        "UPDATE agent_waits SET resume_cause = 'system' WHERE id = ?1",
+        params![record.id.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE id = ?1",
+        params![record.run_id.as_str()],
+    )
+    .await
+    .unwrap();
+    record
+}
+
+async fn seed_unlaunched_successor(db: &LocalDb, job: &str, number: i64) -> Record {
+    let record = seed_parked_wait(db, job, number).await;
+    db.execute(
+        "INSERT INTO runs(id,project_id,job_id,session_id,status,start_mode,created_at,updated_at)
+         VALUES('left-' || ?1,'p',?1,'s-' || ?1,'starting','resume',3,3)",
+        params![job],
+    )
+    .await
+    .unwrap();
+    seed_turn(
+        db,
+        &format!("next-{job}"),
+        job,
+        Some(&format!("left-{job}")),
+        2,
+        "pending",
+        "wait_resolved",
+        None,
+    )
+    .await;
+    db.execute(
+        "UPDATE turns SET predecessor_id = 't-' || ?1 WHERE id = 'next-' || ?1",
+        params![job],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE agent_waits SET state = 'resolving', resolution_json = ?2, resolving_at = ?3,
+                successor_turn_id = 'next-' || ?1 WHERE id = 'wait-' || ?1",
+        params![
+            job,
+            answer(job),
+            chrono::Utc::now().timestamp_millis() - 180_000
+        ],
+    )
+    .await
+    .unwrap();
+    record
+}
+
+async fn assert_answered_once(
+    db: &LocalDb,
+    prompts: &std::sync::Mutex<Vec<String>>,
+    job: &str,
+    successor: &str,
+) {
+    let carried = prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|prompt| prompt.contains(&format!("answer-for-{job}")))
+        .count();
+    assert_eq!(carried, 1, "{job}: the answer reaches the agent once");
+    assert_eq!(settlement(db, successor).await, "running/-", "{job}");
+    assert_eq!(status(db, job).await, "running", "{job}");
+    assert_eq!(
+        text(
+            db,
+            "SELECT status FROM executions WHERE id = 'exec-' || ?1",
+            job
+        )
+        .await
+        .as_deref(),
+        Some("running"),
+        "{job}"
+    );
+    assert_eq!(
+        text(
+            db,
+            "SELECT state FROM agent_waits WHERE id = 'wait-' || ?1",
+            job
+        )
+        .await
+        .as_deref(),
+        Some("resolved"),
+        "{job}"
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT open_cairn_waits FROM jobs WHERE id = ?1",
+            (job.to_string(),),
+        )
+        .await
+        .unwrap(),
+        Some(0),
+        "{job}"
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM runs WHERE job_id = ?1 AND created_at >= ?2",
+            (job.to_string(), BOOT_AT),
+        )
+        .await
+        .unwrap(),
+        Some(1),
+        "{job}: one launch"
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM turns WHERE job_id = ?1",
+            (job.to_string(),),
+        )
+        .await
+        .unwrap(),
+        Some(2),
+        "{job}: no turn beside the successor"
+    );
+}
+
+async fn await_state(db: &LocalDb, sql: &str, id: &str, state: &str) {
+    for _ in 0..500 {
+        if text(db, sql, id).await.as_deref() == Some(state) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{id} never became {state}");
+}
+
+async fn await_started(db: &LocalDb, turn: &str) {
+    await_state(db, "SELECT state FROM turns WHERE id = ?1", turn, "running").await;
+}
+
+async fn finish_startup(orch: &Orchestrator, db: &LocalDb, waits: &[&Record]) {
+    reconcile(orch).await;
+    orch.reconcile_owned_waits().await;
+    for wait in waits {
+        await_state(
+            db,
+            "SELECT state FROM agent_waits WHERE id = ?1",
+            &wait.id,
+            "resolved",
+        )
+        .await;
+    }
+    orch.mark_startup_recovery_ready();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_resolved_before_startup_reconciliation_runs_its_unlaunched_turn_once() {
+    let (orch, db, prompts, _backend) = host_with("wait-before-reconcile", true).await;
+    let wait = seed_unlaunched_successor(&db, "jw", 1).await;
+
+    redrive_resolving(&orch, &db, &wait, Some(answer("jw")), None).await;
+    assert_eq!(settlement(&db, "next-jw").await, "pending/-");
+    assert_eq!(
+        text(
+            &db,
+            "SELECT status || '/' || exit_reason FROM runs WHERE id = ?1",
+            "left-jw"
+        )
+        .await
+        .as_deref(),
+        Some("crashed/stale_run_recovery")
+    );
+
+    finish_startup(&orch, &db, &[&wait]).await;
+    await_prompts(&prompts, 1).await;
+    await_started(&db, "next-jw").await;
+    reconcile(&orch).await;
+    orch.reconcile_owned_waits().await;
+    assert_eq!(
+        sweep_stuck_resolutions(&orch).await,
+        SweepOutcome::default()
+    );
+    assert_eq!(resume(&orch).await.selected, 0);
+    assert_answered_once(&db, &prompts, "jw", "next-jw").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_reconciliation_leaves_an_unlaunched_turn_to_the_wait_that_owes_it() {
+    let (orch, db, prompts, _backend) = host_with("wait-after-reconcile", true).await;
+    let bound = seed_unlaunched_successor(&db, "jb", 1).await;
+    let unrecorded = seed_unlaunched_successor(&db, "ju", 2).await;
+    let resolved = seed_unlaunched_successor(&db, "jr", 3).await;
+    let batch = seed_unlaunched_successor(&db, "jc", 4).await;
+    db.execute(
+        "UPDATE agent_waits SET kind = 'run_batch', condition_json = ?1 WHERE id = 'wait-jc'",
+        params![serde_json::to_string(&run_batch_condition(false, None)).unwrap()],
+    )
+    .await
+    .unwrap();
+    db.execute_script(
+        "UPDATE agent_waits SET successor_turn_id = NULL WHERE id IN ('wait-ju', 'wait-jc');
+         UPDATE turns SET run_id = NULL WHERE id IN ('next-ju', 'next-jr', 'next-jc');
+         UPDATE agent_waits SET state = 'resolved', resolved_at = 5 WHERE id = 'wait-jr';
+         UPDATE jobs SET open_cairn_waits = open_cairn_waits - 1 WHERE id = 'jr';",
+    )
+    .await
+    .unwrap();
+
+    reconcile(&orch).await;
+    for job in ["jb", "ju", "jr", "jc"] {
+        assert_eq!(
+            settlement(&db, &format!("next-{job}")).await,
+            "pending/-",
+            "{job}"
+        );
+        assert_eq!(status(&db, job).await, "running", "{job}");
+    }
+
+    finish_startup(&orch, &db, &[&bound, &unrecorded, &resolved, &batch]).await;
+    await_prompts(&prompts, 4).await;
+    for job in ["jb", "ju", "jr", "jc"] {
+        await_started(&db, &format!("next-{job}")).await;
+    }
+    assert_eq!(resume(&orch).await.selected, 0);
+    for job in ["jb", "ju", "jr", "jc"] {
+        assert_answered_once(&db, &prompts, job, &format!("next-{job}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_sweeps_hold_until_startup_recovery_is_ready() {
+    let (orch, db, _prompts, _backend) = host_with("wait-sweeps-hold", true).await;
+    seed_unlaunched_successor(&db, "js", 1).await;
+    seed_parked_wait(&db, "jp", 2).await;
+    assert_eq!(
+        sweep_stuck_resolutions(&orch).await,
+        SweepOutcome::default()
+    );
+    assert_eq!(sweep_orphaned_waits(&orch).await, 0);
+
+    orch.mark_startup_recovery_ready();
+    assert_eq!(sweep_stuck_resolutions(&orch).await.redriven, 1);
+    assert_eq!(sweep_orphaned_waits(&orch).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopping_runner_leaves_a_resolved_wait_to_the_next_one() {
+    use cairn_core::internal::fleet::ColocatedFleetExt as _;
+    let (orch, db, prompts, _backend) = host("wait-while-stopping").await;
+    let wait = seed_parked_wait(&db, "jq", 1).await;
+    orch.fleet.begin_runner_shutdown();
+    drive_resolution(&orch, &db, &wait, &answer("jq"), false).await;
+    assert_eq!(
+        text(
+            &db,
+            "SELECT state || '/' || (result_stored_at IS NOT NULL) FROM agent_waits WHERE id = ?1",
+            &wait.id
+        )
+        .await
+        .as_deref(),
+        Some("resolving/1")
+    );
+    assert!(launched_turns(&db, "jq").await.is_empty());
+
+    let (next, _next_backend) = reboot_in_recovery(&orch, prompts.clone());
+    finish_startup(&next, &db, &[&wait]).await;
+    await_prompts(&prompts, 1).await;
+    let successor = launched_turns(&db, "jq").await.remove(0).0;
+    await_started(&db, &successor).await;
+    assert_answered_once(&db, &prompts, "jq", &successor).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reaper_returns_a_waits_unlaunched_turn_and_what_it_carried() {
+    let (orch, db, prompts, _backend) = host("wait-reaped").await;
+    let wait = seed_unlaunched_successor(&db, "ja", 1).await;
+    seed_unlaunched_successor(&db, "je", 2).await;
+    seed_unlaunched_successor(&db, "jl", 3).await;
+    db.execute_script(
+        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+           VALUES('brief','left-ja','s-ja','next-ja',3,3,'attention:briefing','{}',3);
+         INSERT INTO attention_pushes(id,recipient,content_ref,wake,boundary,key,created_at,delivered_event_id)
+           VALUES('push','ja','cairn://p/p/1','wake','event','direct:m',1,'brief');
+         UPDATE runs SET exit_reason = 'codex_overload_retry_expired' WHERE id = 'left-je';
+         UPDATE runs SET started_at = 3 WHERE id = 'left-jl';",
+    )
+    .await
+    .unwrap();
+    let delivered = || {
+        text(
+            &db,
+            "SELECT COALESCE(delivered_event_id, 'undelivered') FROM attention_pushes WHERE id = ?1",
+            "push",
+        )
+    };
+
+    let reaping = orch.clone();
+    tokio::task::spawn_blocking(move || cairn_core::runs::reap::reap_stale_runs(&reaping))
+        .await
+        .unwrap();
+    assert_eq!(settlement(&db, "next-ja").await, "pending/-");
+    assert_eq!(delivered().await.as_deref(), Some("undelivered"));
+    assert_eq!(
+        settlement(&db, "next-je").await,
+        "failed/provider_retry_terminal",
+        "a recorded end outranks the wait"
+    );
+    assert_eq!(
+        settlement(&db, "next-jl").await,
+        "failed/-",
+        "a run that started may have delivered its prompt"
+    );
+
+    redrive_resolving(&orch, &db, &wait, Some(answer("ja")), None).await;
+    await_prompts(&prompts, 1).await;
+    await_started(&db, "next-ja").await;
+    assert_answered_once(&db, &prompts, "ja", "next-ja").await;
+    let event = delivered().await.unwrap();
+    assert_ne!(event, "undelivered");
+    assert_ne!(event, "brief");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_returns_a_waits_unstarted_turn_and_the_next_runner_starts_it() {
+    let (orch, db, prompts, _backend) = host("wait-shutdown").await;
+    let wait = seed_unlaunched_successor(&db, "jd", 1).await;
+    orch.process_state
+        .register_process(
+            "left-jd".into(),
+            RunHandle::test_handle(Some("s-jd"), Some("jd")),
+        )
+        .unwrap();
+    let stopped = cairn_core::internal::orchestrator::lifecycle::stop_agents_for_host_shutdown(
+        &orch,
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(stopped.stopped, 1);
+    assert_eq!(settlement(&db, "next-jd").await, "pending/-");
+
+    let (next, _next_backend) = reboot_in_recovery(&orch, prompts.clone());
+    finish_startup(&next, &db, &[&wait]).await;
+    await_prompts(&prompts, 1).await;
+    await_started(&db, "next-jd").await;
+    assert_answered_once(&db, &prompts, "jd", "next-jd").await;
 }
