@@ -33,7 +33,7 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"], o
 hex = "0.4"
 # The per-card salt of an authority act binding (`authorization::ActBinding`).
 getrandom = "0.3"
-tokio = { version = "1", features = ["fs", "net", "process", "rt", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "process", "rt", "time"] }
 # The executor link's keepalive and TCP_USER_TIMEOUT (`link_transport`); `all`
 # is what exposes the keepalive probe count and the user timeout.
 socket2 = { version = "0.6", features = ["all"] }

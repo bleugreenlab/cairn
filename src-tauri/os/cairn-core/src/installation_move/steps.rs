@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::approval::{journaled, verify, Proved, SignedApproval, VerifiedApproval};
+use super::export::newest;
 use super::BuildIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +79,24 @@ fn in_time(terms: &MoveTerms, now_ms: i64) -> Result<(), String> {
     } else {
         Err("The approval's time to release the data key has passed; approve the move again".into())
     }
+}
+
+// WHY: `None` asks the operator again. An approval whose key was revoked, whose time is over or whose
+// copy was replaced would only be refused later, by the release.
+pub async fn approval_in_force(
+    home: &std::path::Path,
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    now_ms: i64,
+) -> Result<Option<SignedApproval>, String> {
+    let (move_id, snapshot) = newest(home)?;
+    let Some((approval, _)) = journaled(db, scope, &move_id).await? else {
+        return Ok(None);
+    };
+    let in_force = verify(db, scope, &approval).await.is_ok()
+        && approval.terms.snapshot == snapshot
+        && in_time(&approval.terms, now_ms).is_ok();
+    Ok(in_force.then_some(approval))
 }
 
 pub async fn authorize_release(

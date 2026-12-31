@@ -6,7 +6,7 @@ use cairn_common::auth::SECRET_STORE_FILE;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::installation_move::{
     can_finish, read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MoveDirection,
-    MovePhase, MoveRecord,
+    MovePhase, MoveRecord, CANNOT_FINISH,
 };
 use cairn_core_base::issues::authorship::installation_machine_appearance;
 use cairn_core_base::storage::LocalDb;
@@ -29,8 +29,6 @@ use crate::security::security_key_acts::DESKTOP_OPERATOR_CREDENTIAL_REF;
 pub const RELEASE_COMMAND: &str = "installation_move_release";
 
 pub const RELEASED: &str = "This installation has released its key to the other machine, so it no longer runs here and the move can no longer be abandoned. Finish the move there";
-
-const UNFINISHED: &str = "This version of Cairn can prepare and rehearse a move, but it cannot finish one yet, because some of the protections for stored secrets on the other machine are not built. Nothing was released. Abandon the move to use Cairn here again";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,7 +68,7 @@ pub async fn release(
     request: &ReleaseRequest,
 ) -> Result<InstallOrder, String> {
     if !can_finish() {
-        return Err(UNFINISHED.into());
+        return Err(CANNOT_FINISH.into());
     }
     if !orch.quiesce.is_moving() {
         return Err(NOT_QUIET.into());
@@ -167,6 +165,7 @@ async fn seal(
             packet: Box::new(sealed.packet),
             export_remains: true,
             way_back: None,
+            other_side: cairn_common::installation_move::OtherSide::Unknown,
         },
         since_ms: now_ms(),
         ..read_record(home)?.ok_or(NOT_QUIET)?

@@ -375,6 +375,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Approves sending this installation's data key to another machine, which checks the signature again, so a timestamp is not enough",
     ),
     fixed(
+        "installation_move_approval",
+        OperatorCredential,
+        Evidence::Any,
+        "Returns a quiet move's stored approval, which the Mac app sends to the other machine and checks its SSH key against; it holds signatures and no secret, and changes nothing",
+    ),
+    fixed(
         "installation_move_abandon",
         OperatorCredential,
         Evidence::Any,

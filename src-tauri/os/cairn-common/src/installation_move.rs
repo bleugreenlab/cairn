@@ -277,6 +277,23 @@ pub enum Reservation {
     Reserved,
 }
 
+// WHY: what the other machine last answered after the key was released. Anything but `Started` still owes
+// it the same packet or a start, which finishing again settles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OtherSide {
+    #[default]
+    Unknown,
+    Installed,
+    Started,
+}
+
+impl OtherSide {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "phase",
@@ -312,6 +329,8 @@ pub enum MovePhase {
         // that arrives after a restart still does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         way_back: Option<String>,
+        #[serde(default, skip_serializing_if = "OtherSide::is_unknown")]
+        other_side: OtherSide,
     },
     Installed {
         offer: BoxOffer,
@@ -344,13 +363,70 @@ pub const fn can_finish() -> bool {
     cfg!(debug_assertions)
 }
 
+pub const CANNOT_FINISH: &str = "This version of Cairn can prepare and rehearse a move, but it cannot finish one yet, because some of the protections for stored secrets on the other machine are not built. Nothing was released. Abandon the move to use Cairn here again";
+
+// WHY: the account that runs cairn-orch on the other machine. It is only an address: every connection
+// checks the host's key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SshDestination {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+impl SshDestination {
+    pub fn check(&self) -> Result<(), String> {
+        let plain = |text: &str| {
+            !text.is_empty()
+                && !text.starts_with('-')
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '%'))
+        };
+        match self.target.split_once('@') {
+            Some((user, host)) if plain(user) && plain(host) => Ok(()),
+            _ => Err("Name the other machine as user@host".into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveRecord {
     pub version: u32,
     pub move_id: String,
     pub since_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<SshDestination>,
     pub state: MovePhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "name",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum MoveStep {
+    Connecting,
+    Preparing,
+    Sending { sent: u64, total: u64 },
+    Restoring,
+    Checking,
+    Approving,
+    Confirming,
+    Releasing,
+    Installing,
+    Starting,
+}
+
+pub const STAGING_DIR: &str = "backup-staging";
+
+// WHY: inside the staging folder, which the next ordinary start empties, so an abandoned move leaves no
+// copy behind.
+pub fn copy_folder(home: &Path) -> PathBuf {
+    home.join(STAGING_DIR).join("installation-move")
 }
 
 pub fn record_path(home: &Path) -> PathBuf {
@@ -501,6 +577,33 @@ mod tests {
         assert!(start_mode(home.path()).is_err());
     }
 
+    #[test]
+    fn a_destination_is_one_account_on_one_host() {
+        let check = |target: &str| {
+            SshDestination {
+                target: target.into(),
+                port: None,
+            }
+            .check()
+        };
+        for good in ["cairn@halo", "cairn-orch@10.0.0.4", "cairn@fe80::1%en0"] {
+            assert_eq!(check(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "halo",
+            "@halo",
+            "cairn@",
+            "-oProxyCommand=x@halo",
+            "cairn@-halo",
+            "cairn@halo ls",
+            "cairn@a@b",
+            "cairn@$(id)",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+    }
+
     // WHY: these words are inside the signed bytes, so two builds that word them differently refuse
     // each other's approvals. Change this text only on purpose.
     #[test]
@@ -554,6 +657,7 @@ mod tests {
     fn record(state: MovePhase) -> MoveRecord {
         MoveRecord {
             version: RECORD_VERSION,
+            destination: None,
             move_id: "move-1".into(),
             since_ms: 1,
             state,
@@ -565,6 +669,7 @@ mod tests {
             packet: packet(),
             export_remains: true,
             way_back: Some("challenge".into()),
+            other_side: OtherSide::Unknown,
         }
     }
 

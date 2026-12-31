@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::backup::migrate::{self, PreflightRequest};
-use crate::backup::{now_ms, JobContext, STAGING_DIR, STATE_DIR};
+use crate::backup::{now_ms, JobContext, STATE_DIR};
 use crate::orchestrator::Orchestrator;
 
 const DESTINATION: &str = "installation-move";
@@ -101,11 +101,7 @@ impl MoveExports {
     }
 }
 
-// WHY: inside `backup-staging`, which the next ordinary start empties, so an abandoned move leaves
-// no copy behind. The caller cannot name another place.
-pub fn folder(home: &Path) -> PathBuf {
-    home.join(STAGING_DIR).join(DESTINATION)
-}
+pub use cairn_common::installation_move::copy_folder as folder;
 
 pub(super) const NOT_QUIET: &str =
     "This installation is not quiet for a move, so there is nothing to export or approve";

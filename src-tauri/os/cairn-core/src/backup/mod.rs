@@ -43,7 +43,7 @@ pub use summary::{
 
 pub const KILL_SWITCH_ENV: &str = "CAIRN_STORAGE_BACKUP";
 pub const DB_SUBJECT: &str = "cairn.db";
-pub const STAGING_DIR: &str = "backup-staging";
+pub use cairn_common::installation_move::STAGING_DIR;
 pub const STATE_DIR: &str = "backup-state";
 
 pub fn kill_switch_allows() -> bool {

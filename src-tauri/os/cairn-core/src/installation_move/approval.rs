@@ -17,6 +17,7 @@ use crate::security::security_key_acts::{
 };
 
 pub const APPROVE_COMMAND: &str = "installation_move_approve";
+pub const APPROVAL_COMMAND: &str = "installation_move_approval";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

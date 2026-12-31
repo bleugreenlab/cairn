@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use cairn_common::installation_move::{
-    read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MovePhase, MoveRecord, RetiredCopy,
+    read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MovePhase, MoveRecord, OtherSide,
+    RetiredCopy,
 };
 use cairn_core_base::account::device_enrollment::remote_client;
 use cairn_core_base::storage::LocalDb;
@@ -54,7 +55,10 @@ fn claim(packet: &KeyPacket, challenge: &str) -> NeverStarted {
 pub fn ask_back(home: &Path) -> Result<RetireOrder, String> {
     let mut record = read_record(home)?.ok_or("This installation is not moving")?;
     let MovePhase::Released {
-        packet, way_back, ..
+        packet,
+        way_back,
+        other_side,
+        ..
     } = &mut record.state
     else {
         return Err(
@@ -62,6 +66,9 @@ pub fn ask_back(home: &Path) -> Result<RetireOrder, String> {
                 .into(),
         );
     };
+    if *other_side == OtherSide::Started {
+        return Err("This installation has already started on the other machine, so it cannot come back this way: what it did since would be lost".into());
+    }
     let packet = packet.as_ref().clone();
     if let Some(challenge) = way_back {
         return Ok(RetireOrder {
@@ -218,6 +225,7 @@ pub async fn lift(
         MovePhase::Released {
             packet,
             way_back: Some(challenge),
+            other_side: OtherSide::Unknown | OtherSide::Installed,
             ..
         } => (packet, challenge),
         _ => return Err("This installation did not ask to go back".into()),

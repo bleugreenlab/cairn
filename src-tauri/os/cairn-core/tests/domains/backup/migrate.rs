@@ -733,6 +733,7 @@ async fn a_quiet_installation_exports_itself_once_its_access_is_reserved() {
             &source.home,
             &MoveRecord {
                 version: RECORD_VERSION,
+                destination: None,
                 move_id: "move-1".into(),
                 since_ms: 1,
                 state: MovePhase::Quiet {
@@ -1023,6 +1024,7 @@ async fn clearing_a_waiting_home_takes_only_what_the_move_placed_and_can_be_fini
         .unwrap();
     let record = |state| MoveRecord {
         version: RECORD_VERSION,
+        destination: None,
         move_id: "move-1".into(),
         since_ms: 1,
         state,
@@ -1273,6 +1275,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
 
     let record = |state| MoveRecord {
         version: RECORD_VERSION,
+        destination: None,
         move_id: "move-1".into(),
         since_ms: 1,
         state,
@@ -1557,6 +1560,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
             packet,
             export_remains: true,
             way_back: None,
+            other_side: cairn_common::installation_move::OtherSide::Unknown,
         }),
     )
     .unwrap();

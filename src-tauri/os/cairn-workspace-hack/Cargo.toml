@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: 97497430f3c7823fda94de35ae0c5dad6d46b3de58b0f39540e1208b42091537
+# inputs-fingerprint: fba8f35d04e524a4b940af373fe23a5db4912cd5b2558bda549b35ceb9c1ee6a
 
 [package]
 name = "cairn-workspace-hack"
