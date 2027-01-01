@@ -3,7 +3,7 @@ use serde_json::json;
 
 // WHY: A literal, never derived from the protocol constants, so the fixtures' era moves
 // only by an edit.
-pub(in crate::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 220;
+pub(in crate::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 221;
 const _: () = assert!(
     HISTORICAL_FIXTURE_PEER_PROTOCOL >= MIN_SUPPORTED_EXECUTOR_PROTOCOL,
     "the placement-sim fixtures' era is below the supported executor minimum, which replay refuses: raise HISTORICAL_FIXTURE_PEER_PROTOCOL to the new minimum"

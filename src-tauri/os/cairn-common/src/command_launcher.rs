@@ -10,7 +10,44 @@ pub const PAYLOAD_FD: RawFd = 3;
 const MAX_PAYLOAD: u64 = 512 * 1024;
 pub const PAYLOAD_RANGE_ARG: &str = "--payload-range";
 const MIN_VERSION: u32 = 2;
-const MAX_VERSION: u32 = 2;
+const MAX_VERSION: u32 = HIDDEN_PATHS_VERSION;
+pub const HIDDEN_PATHS_VERSION: u32 = 3;
+const MAX_HIDDEN_PATHS: usize = 256;
+const MAX_HIDDEN_PATH_BYTES: usize = 4096;
+pub const MASK_SUPPORT_ARG: &str = "--mask-support";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaskSupport {
+    Able,
+    Unable(String),
+    Unmeasured(String),
+}
+
+impl MaskSupport {
+    pub const MAX_REPLY: usize = 4096;
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Able => "masked".to_string(),
+            Self::Unable(reason) => format!("unavailable ({reason})"),
+            Self::Unmeasured(reason) => format!("unmeasured ({reason})"),
+        }
+    }
+
+    pub fn to_reply(&self) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    pub fn from_reply(reply: &[u8]) -> io::Result<Self> {
+        if reply.len() > Self::MAX_REPLY {
+            return Err(invalid(
+                "launcher mask support reply exceeds its size limit",
+            ));
+        }
+        Ok(serde_json::from_slice(reply)?)
+    }
+}
+
 pub const PAYLOAD_RANGE_REPLY: [u8; 8] = {
     let [a, b, c, d] = MIN_VERSION.to_le_bytes();
     let [e, f, g, h] = MAX_VERSION.to_le_bytes();
@@ -47,6 +84,9 @@ pub struct LinuxFence {
     pub runtime_mask_roots: Vec<PathBuf>,
     pub projection: Option<ProjectionView>,
     pub node_scratch: Option<NodeScratchView>,
+    // WHY: a version 2 launcher refuses unknown fields, so an empty list is not sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<HiddenPath>,
 }
 
 impl LinuxFence {
@@ -64,6 +104,14 @@ impl LinuxFence {
         self.node_scratch = Some(scratch);
         Ok(self)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenPath {
+    pub path: PathBuf,
+    pub reopened: Vec<PathBuf>,
+    pub judged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,8 +243,8 @@ impl LaunchPayload {
 
     fn seal(&self, version: u32) -> io::Result<OwnedFd> {
         let encoded = match version {
-            2 => {
-                self.validate()?;
+            MIN_VERSION..=MAX_VERSION => {
+                self.validate(version)?;
                 serde_json::to_vec(&PayloadEnvelope {
                     version,
                     payload: self,
@@ -245,16 +293,34 @@ impl LaunchPayload {
         file.read_exact_at(&mut bytes, 0)?;
         let header: PayloadEnvelope<serde::de::IgnoredAny> = serde_json::from_slice(&bytes)?;
         match header.version {
-            2 => {
+            version @ MIN_VERSION..=MAX_VERSION => {
                 let envelope: PayloadEnvelope<Self> = serde_json::from_slice(&bytes)?;
-                envelope.payload.validate()?;
+                envelope.payload.validate(version)?;
                 Ok(envelope.payload)
             }
             _ => Err(invalid("unsupported launcher payload version")),
         }
     }
 
-    fn validate(&self) -> io::Result<()> {
+    fn validate(&self, version: u32) -> io::Result<()> {
+        let hidden = &self.policy.hidden;
+        if version < HIDDEN_PATHS_VERSION && !hidden.is_empty() {
+            return Err(invalid("this launcher payload version cannot hide paths"));
+        }
+        let hidden_paths = || {
+            hidden
+                .iter()
+                .flat_map(|entry| std::iter::once(&entry.path).chain(&entry.reopened))
+        };
+        if hidden_paths().count() > MAX_HIDDEN_PATHS
+            || hidden_paths().any(|path| {
+                path.as_os_str().len() > MAX_HIDDEN_PATH_BYTES
+                    || path.parent().is_none()
+                    || path.components().any(|part| part == Component::ParentDir)
+            })
+        {
+            return Err(invalid("invalid or too many hidden launcher paths"));
+        }
         if [&self.program, &self.cwd]
             .into_iter()
             .any(|path| !path.starts_with(b"/") || path.contains(&0))
@@ -290,6 +356,7 @@ impl LaunchPayload {
             .iter()
             .chain(&self.policy.resolvable)
             .chain(&self.policy.runtime_mask_roots)
+            .chain(hidden_paths())
             .chain(self.policy.readable.iter().flatten())
             .chain(
                 self.policy
@@ -496,20 +563,76 @@ mod tests {
                 runtime_mask_roots: vec![],
                 projection: None,
                 node_scratch: None,
+                hidden: vec![],
             },
+        }
+    }
+
+    #[test]
+    fn hidden_paths_need_version_3_and_stay_within_their_bounds() {
+        let hide = |path: &str| HiddenPath {
+            path: path.into(),
+            reopened: vec![],
+            judged: false,
+        };
+        let mut payload = payload();
+        let sent = String::from_utf8(serde_json::to_vec(&payload.policy).unwrap()).unwrap();
+        assert!(!sent.contains("hidden"), "{sent}");
+        payload.seal(2).unwrap();
+
+        payload.policy.hidden = vec![hide("/home/dev/.ssh")];
+        assert!(payload.seal(2).is_err());
+        let received = LaunchPayload::read_sealed(payload.seal(3).unwrap()).unwrap();
+        assert_eq!(received.policy.hidden, payload.policy.hidden);
+
+        for refused in [
+            vec![hide("relative")],
+            vec![hide("/")],
+            vec![hide("/home/dev/../root")],
+            vec![hide(&format!("/{}", "x".repeat(MAX_HIDDEN_PATH_BYTES)))],
+            vec![hide("/home/dev/.ssh"); MAX_HIDDEN_PATHS + 1],
+            vec![HiddenPath {
+                path: "/home/dev".into(),
+                reopened: vec!["/home/dev/work".into(); MAX_HIDDEN_PATHS],
+                judged: false,
+            }],
+        ] {
+            payload.policy.hidden = refused;
+            assert!(payload.seal(3).is_err());
+        }
+    }
+
+    #[test]
+    fn a_mask_support_reply_round_trips_and_refuses_anything_else() {
+        for support in [
+            MaskSupport::Able,
+            MaskSupport::Unable("refused".into()),
+            MaskSupport::Unmeasured("no memory".into()),
+        ] {
+            let reply = support.to_reply().unwrap();
+            assert_eq!(MaskSupport::from_reply(&reply).unwrap(), support);
+        }
+        let long = MaskSupport::Unable("x".repeat(MaskSupport::MAX_REPLY));
+        for refused in [
+            Vec::new(),
+            b"\"Perhaps\"".to_vec(),
+            PAYLOAD_RANGE_REPLY.to_vec(),
+            long.to_reply().unwrap(),
+        ] {
+            assert!(MaskSupport::from_reply(&refused).is_err());
         }
     }
 
     #[test]
     fn selects_highest_overlapping_payload_version() {
         let reply = |min: u32, max: u32| [min.to_le_bytes(), max.to_le_bytes()].concat();
-        for (min, max) in [(2, 2), (1, 2), (2, 3), (1, u32::MAX)] {
-            assert_eq!(select_payload_version(&reply(min, max)).unwrap(), 2);
+        for (min, max, selected) in [(2, 2, 2), (1, 2, 2), (2, 3, 3), (3, 4, 3), (1, u32::MAX, 3)] {
+            assert_eq!(select_payload_version(&reply(min, max)).unwrap(), selected);
         }
-        for (min, max) in [(1, 1), (3, 4), (2, 1), (0, 2)] {
+        for (min, max) in [(1, 1), (4, 5), (2, 1), (0, 2)] {
             assert!(select_payload_version(&reply(min, max)).is_err());
         }
-        assert_eq!(select_payload_version(&PAYLOAD_RANGE_REPLY).unwrap(), 2);
+        assert_eq!(select_payload_version(&PAYLOAD_RANGE_REPLY).unwrap(), 3);
         for len in [0, 7, 9] {
             assert!(select_payload_version(&vec![0; len]).is_err());
         }
@@ -517,12 +640,12 @@ mod tests {
 
     #[test]
     fn rejects_unknown_version_before_decoding_workload_fields() {
-        let sealed = LaunchPayload::seal_bytes(br#"{"version":3,"payload":null}"#).unwrap();
+        let sealed = LaunchPayload::seal_bytes(br#"{"version":4,"payload":null}"#).unwrap();
         let error = LaunchPayload::read_sealed(sealed).unwrap_err();
         assert_eq!(error.to_string(), "unsupported launcher payload version");
         let sealed = LaunchPayload::seal_bytes(br#"{"version":2,"payload":null}"#).unwrap();
         assert!(LaunchPayload::read_sealed(sealed).is_err());
-        assert!(payload().handoff(3, &[]).is_err());
+        assert!(payload().handoff(4, &[]).is_err());
     }
 
     #[test]

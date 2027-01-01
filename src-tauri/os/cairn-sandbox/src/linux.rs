@@ -1,8 +1,12 @@
+mod credential_mask;
 pub(crate) mod seccomp;
 mod thread_names;
 pub(crate) mod user_runtime;
 
+pub use user_runtime::{mask_support, measure_launcher_mask_support};
+
 use super::{NetworkScope, ReadScope, SandboxPolicy};
+use cairn_common::command_launcher::{HiddenPath, MaskSupport};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -126,8 +130,11 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
     } else {
         format!("refused-on-linux[{}]", policy.writable_regex.len())
     };
+    let support = LAUNCHER_SUPPORT
+        .last()
+        .unwrap_or_else(user_runtime::last_mask_support);
     format!(
-        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={} kernel-floor={} own-thread-names={} launcher-own-thread-names={}",
+        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] credential-reads={} user-runtime={} kernel-floor={} own-thread-names={} launcher-own-thread-names={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
         if abstract_scoped { "AbstractUnixSocket" } else { "" },
         is_available(),
@@ -136,9 +143,13 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         policy
             .withheld_logins
             .iter()
-            .map(|tool| format!("{}:environment-only", tool.provider))
+            .map(|tool| match support {
+                MaskSupport::Able => format!("{}:masked", tool.provider),
+                _ => format!("{}:environment-only", tool.provider),
+            })
             .collect::<Vec<_>>()
             .join(","),
+        support.summary(),
         user_runtime::host().summary(),
         seccomp::KERNEL_FLOOR_DESCRIPTION,
         thread_names::describe(policy, thread_names::Host::measure()),
@@ -162,9 +173,30 @@ pub(crate) fn fence_unavailable() -> Option<String> {
 }
 
 pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) -> io::Result<()> {
+    install_pre_exec_supported(cmd, policy, &mask_support())
+}
+
+pub(crate) fn install_pre_exec_supported(
+    cmd: &mut std::process::Command,
+    policy: &SandboxPolicy,
+    support: &MaskSupport,
+) -> io::Result<()> {
+    install_pre_exec_hiding(
+        cmd,
+        policy,
+        credential_masks(&hidden_credential_paths(policy, None), support)?,
+    )
+}
+
+fn install_pre_exec_hiding(
+    cmd: &mut std::process::Command,
+    policy: &SandboxPolicy,
+    credentials: Option<credential_mask::CredentialMasks>,
+) -> io::Result<()> {
     install_pre_exec_given(
         cmd,
         policy,
+        credentials,
         fence_unavailable(),
         thread_names::Host::measure(),
         None,
@@ -193,7 +225,7 @@ pub(crate) fn install_pre_exec_with_bucket_view(
         let runtime_mask = user_runtime::bucket_runtime_mask()?;
         unsafe {
             cmd.pre_exec(move || {
-                view.install(runtime_mask.as_ref())?;
+                view.install(runtime_mask.as_ref(), None)?;
                 restrict_process_inspection()
             });
         }
@@ -202,6 +234,7 @@ pub(crate) fn install_pre_exec_with_bucket_view(
     install_pre_exec_given(
         cmd,
         policy,
+        credential_masks(&hidden_credential_paths(policy, None), &mask_support())?,
         fence_unavailable(),
         thread_names::Host::measure(),
         Some(view),
@@ -211,6 +244,7 @@ pub(crate) fn install_pre_exec_with_bucket_view(
 fn install_pre_exec_given(
     cmd: &mut std::process::Command,
     policy: &SandboxPolicy,
+    credentials: Option<credential_mask::CredentialMasks>,
     unavailable: Option<String>,
     host: thread_names::Host,
     bucket_view: Option<user_runtime::ProjectionMask>,
@@ -227,14 +261,20 @@ fn install_pre_exec_given(
             _ => None,
         }
     };
+    let namespace = user_runtime::Mask::new(Vec::new()).map_err(io::Error::other);
+    let namespace = if runtime_mask.is_some() || credentials.is_some() {
+        Some(namespace?)
+    } else {
+        None
+    };
     let _ = seccomp::floor_with(sockets(&fence));
     // SAFETY: the closure uses prepared mask data and installs the kernel fence.
     unsafe {
         cmd.pre_exec(move || {
             if let Some(view) = &bucket_view {
-                view.install(runtime_mask.as_ref())?;
-            } else if let Some(mask) = &runtime_mask {
-                mask.install()?;
+                view.install(runtime_mask.as_ref(), credentials.as_ref())?;
+            } else if let Some(namespace) = &namespace {
+                namespace.install(runtime_mask.as_ref(), credentials.as_ref())?;
             }
             apply_linux_fence(&fence, None)
         });
@@ -248,6 +288,69 @@ fn install_pre_exec_given(
         }
     }
     Ok(())
+}
+
+pub fn hidden_credential_paths(
+    policy: &SandboxPolicy,
+    command_home: Option<&Path>,
+) -> Vec<HiddenPath> {
+    credential_mask::hidden_paths(
+        policy,
+        &crate::OperatorCredentialFloor::for_this_machine(),
+        crate::executor_private::held_executor_credential(),
+        crate::withheld_login::os_home().as_deref(),
+        command_home,
+    )
+}
+
+fn credential_masks(
+    hidden: &[HiddenPath],
+    support: &MaskSupport,
+) -> io::Result<Option<credential_mask::CredentialMasks>> {
+    if *support != MaskSupport::Able {
+        return Ok(None);
+    }
+    let masks = credential_mask::CredentialMasks::prepare(hidden)?;
+    Ok((!masks.is_empty()).then_some(masks))
+}
+
+static LAUNCHER_SUPPORT: user_runtime::SettledSupport = user_runtime::SettledSupport::new();
+
+pub fn settle_launcher_mask_support(measure: impl FnOnce() -> MaskSupport) -> MaskSupport {
+    LAUNCHER_SUPPORT.settle(measure)
+}
+
+pub(crate) fn launcher_support() -> Option<MaskSupport> {
+    LAUNCHER_SUPPORT.last()
+}
+
+// WHY: only the executor can start its root-owned launcher, so it lends the credential probe the
+// path its commands really take.
+pub struct LauncherProbe {
+    pub command_home: &'static Path,
+    pub cell: fn() -> io::Result<tempfile::TempDir>,
+    pub share: fn(&Path) -> io::Result<()>,
+    pub run: fn(&[String], &Path, &SandboxPolicy) -> io::Result<std::process::Output>,
+}
+
+static LAUNCHER_PROBE: std::sync::OnceLock<LauncherProbe> = std::sync::OnceLock::new();
+
+pub fn register_launcher_probe(probe: LauncherProbe) {
+    let _ = LAUNCHER_PROBE.set(probe);
+}
+
+pub(crate) fn launcher_probe() -> Option<&'static LauncherProbe> {
+    LAUNCHER_PROBE.get()
+}
+
+pub(crate) fn hides_credentials() -> bool {
+    mask_support() == MaskSupport::Able
+}
+
+// WHY: the launcher calls this after its credential drop, so whether the command account has a
+// token is asked as that account.
+pub fn skip_launcher_hidden_token(command: &mut std::process::Command, fence: &LinuxFence) {
+    crate::sensitive_reads::skip_hugging_face_token_under(command, &fence.hidden);
 }
 
 fn restrict_process_inspection() -> io::Result<()> {
@@ -357,6 +460,7 @@ fn resolve_fence_given(
         runtime_mask_roots: Vec::new(),
         projection: None,
         node_scratch: None,
+        hidden: Vec::new(),
     })
 }
 
@@ -377,6 +481,7 @@ pub fn apply_linux_launcher_fence(
         fence.projection.as_ref(),
         pins,
         &fence.runtime_mask_roots,
+        &fence.hidden,
         scratch,
     )?;
     apply_linux_fence(fence, mounted_scratch)
@@ -597,6 +702,7 @@ mod tests {
         let refused = install_pre_exec_given(
             &mut command,
             &policy,
+            None,
             crate::landlock_floor_shortfall(None, false),
             thread_names::Host::measure(),
             None,
@@ -662,6 +768,7 @@ mod tests {
             &mut command,
             &policy,
             None,
+            None,
             thread_names::Host::measure(),
             None,
         )
@@ -685,6 +792,7 @@ mod tests {
         install_pre_exec_given(
             &mut command,
             &policy,
+            None,
             None,
             thread_names::Host::measure(),
             None,

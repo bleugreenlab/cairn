@@ -7,7 +7,11 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+use cairn_common::command_launcher::{HiddenPath, MaskSupport};
+
+use super::credential_mask::{CredentialMasks, Reopened};
 
 const RUN_USER: &str = "/run/user";
 
@@ -65,6 +69,110 @@ pub(super) fn at_launch() -> RuntimeMask {
     match host() {
         RuntimeMask::NothingToHide | RuntimeMask::Unavailable(_) => measure_host(),
         settled => settled.clone(),
+    }
+}
+
+// WHY: a settled answer stands until the executor restarts. Re-measuring would let a command that
+// uses up the host's namespaces turn a host that hides credentials into one that does not.
+pub(crate) struct SettledSupport(Mutex<Option<MaskSupport>>);
+
+impl SettledSupport {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn held(&self) -> MutexGuard<'_, Option<MaskSupport>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn settle(&self, measure: impl FnOnce() -> MaskSupport) -> MaskSupport {
+        let mut held = self.held();
+        match &*held {
+            None | Some(MaskSupport::Unmeasured(_)) => {}
+            Some(settled) => return settled.clone(),
+        }
+        let measured = measure();
+        *held = Some(measured.clone());
+        measured
+    }
+
+    pub(crate) fn last(&self) -> Option<MaskSupport> {
+        self.held().clone()
+    }
+}
+
+static HOST_SUPPORT: SettledSupport = SettledSupport::new();
+
+pub fn mask_support() -> MaskSupport {
+    HOST_SUPPORT.settle(|| measure_support(false))
+}
+
+pub(crate) fn last_mask_support() -> MaskSupport {
+    HOST_SUPPORT.last().unwrap_or_else(mask_support)
+}
+
+pub fn measure_launcher_mask_support() -> MaskSupport {
+    measure_support(true)
+}
+
+fn measure_support(from_command_launcher: bool) -> MaskSupport {
+    // WHY: the command account may have nowhere to write, so the probe covers paths every Linux
+    // system has. Only its own child sees the covers, and that child exits without running anything.
+    let prepared = CredentialMasks::prepare(&[
+        HiddenPath {
+            path: "/usr".into(),
+            reopened: vec!["/usr/bin".into()],
+            judged: false,
+        },
+        HiddenPath {
+            path: "/etc/passwd".into(),
+            reopened: Vec::new(),
+            judged: false,
+        },
+    ]);
+    let masks = match prepared {
+        Ok(masks) if masks.covers_a_reopened_directory_and_a_file() => masks,
+        Ok(_) => {
+            return MaskSupport::Unmeasured(
+                "this host lacks the system paths the mask probe covers".to_string(),
+            )
+        }
+        Err(error) => {
+            return MaskSupport::Unmeasured(format!("could not prepare the mask probe: {error}"))
+        }
+    };
+    let namespace = match Mask::new(Vec::new()) {
+        Ok(namespace) => namespace,
+        Err(reason) => return MaskSupport::Unable(reason),
+    };
+    match namespace.probe(Some(&masks), from_command_launcher) {
+        Ok(()) => MaskSupport::Able,
+        Err(failure) if failure.host_refused() => MaskSupport::Unable(failure.reason),
+        Err(failure) => MaskSupport::Unmeasured(failure.reason),
+    }
+}
+
+#[derive(Debug)]
+struct ProbeFailure {
+    errno: Option<i32>,
+    reason: String,
+}
+
+impl ProbeFailure {
+    fn unclear(reason: String) -> Self {
+        Self {
+            errno: None,
+            reason,
+        }
+    }
+
+    // WHY: ENOSPC, EAGAIN and ENOMEM can come from a momentary shortage of namespaces, processes
+    // or memory, so they say nothing about what the host permits.
+    fn host_refused(&self) -> bool {
+        matches!(
+            self.errno,
+            Some(libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        )
     }
 }
 
@@ -157,9 +265,9 @@ fn detect(abi: Option<i32>, runtime: Option<&OsStr>) -> RuntimeMask {
         Ok(mask) => mask,
         Err(reason) => return RuntimeMask::Unavailable(reason),
     };
-    match mask.probe() {
+    match mask.probe(None, false) {
         Ok(()) => RuntimeMask::Masked(mask),
-        Err(reason) => RuntimeMask::Unavailable(reason),
+        Err(failure) => RuntimeMask::Unavailable(failure.reason),
     }
 }
 
@@ -226,10 +334,11 @@ enum Step {
     CloneProjectionTree,
     SetProjectionAttributes,
     EnterScratch,
+    HideCredential,
 }
 
 impl Step {
-    const ALL: [Step; 22] = [
+    const ALL: [Step; 23] = [
         Step::ReadCwd,
         Step::Unshare,
         Step::UidMap,
@@ -252,6 +361,7 @@ impl Step {
         Step::CloneProjectionTree,
         Step::SetProjectionAttributes,
         Step::EnterScratch,
+        Step::HideCredential,
     ];
 
     fn describe(self) -> &'static str {
@@ -278,6 +388,7 @@ impl Step {
             Step::CloneProjectionTree => "clone the projection tree",
             Step::SetProjectionAttributes => "set the projection mount attributes",
             Step::EnterScratch => "enter the pinned scratch directory",
+            Step::HideCredential => "hide a credential path",
         }
     }
 }
@@ -295,7 +406,7 @@ impl From<Failure> for io::Error {
 }
 
 impl Mask {
-    fn new(roots: Vec<PathBuf>) -> Result<Self, String> {
+    pub(super) fn new(roots: Vec<PathBuf>) -> Result<Self, String> {
         // SAFETY: the id getters cannot fail.
         let (uid, euid, gid, egid) = unsafe {
             (
@@ -330,19 +441,30 @@ impl Mask {
         })
     }
 
-    fn probe(&self) -> Result<(), String> {
+    fn probe(
+        &self,
+        credentials: Option<&CredentialMasks>,
+        from_command_launcher: bool,
+    ) -> Result<(), ProbeFailure> {
         let mut command = cairn_common::spawn::command("/bin/true");
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mask = self.clone();
-        // SAFETY: `install` makes only syscalls on data prepared above, and
+        let credentials = credentials.cloned();
+        // SAFETY: `install_view` makes only syscalls on data prepared above, and
         // the report is one write to the child's own stdout. The child exits
         // before exec, which std reads as a successful spawn.
         unsafe {
             command.pre_exec(move || {
-                let code = match mask.install() {
+                let code = match mask.install_view(
+                    Some(&mask),
+                    None,
+                    credentials.as_ref(),
+                    None,
+                    from_command_launcher,
+                ) {
                     Ok(()) => 0,
                     Err(failure) => {
                         let errno = failure.errno.to_le_bytes();
@@ -354,9 +476,9 @@ impl Mask {
                 libc::_exit(code)
             });
         }
-        let output = command
-            .output()
-            .map_err(|error| format!("the namespace probe could not start: {error}"))?;
+        let output = command.output().map_err(|error| {
+            ProbeFailure::unclear(format!("the namespace probe could not start: {error}"))
+        })?;
         if output.status.success() {
             return Ok(());
         }
@@ -366,17 +488,25 @@ impl Mask {
                     .into_iter()
                     .find(|candidate| *candidate as u8 == step)
                     .map_or("an unknown step", Step::describe);
-                Err(format!(
-                    "could not {step}: {}",
-                    io::Error::from_raw_os_error(i32::from_le_bytes([a, b, c, d]))
-                ))
+                let errno = i32::from_le_bytes([a, b, c, d]);
+                Err(ProbeFailure {
+                    errno: Some(errno),
+                    reason: format!("could not {step}: {}", io::Error::from_raw_os_error(errno)),
+                })
             }
-            _ => Err(format!("the namespace probe exited {}", output.status)),
+            _ => Err(ProbeFailure::unclear(format!(
+                "the namespace probe exited {}",
+                output.status
+            ))),
         }
     }
 
-    pub(super) fn install(&self) -> Result<(), Failure> {
-        self.install_view(Some(self), None, None, false)
+    pub(super) fn install(
+        &self,
+        runtime: Option<&Mask>,
+        credentials: Option<&CredentialMasks>,
+    ) -> Result<(), Failure> {
+        self.install_view(runtime, None, credentials, None, false)
     }
 
     pub(super) fn roots(&self) -> &[PathBuf] {
@@ -388,6 +518,7 @@ impl Mask {
         &self,
         runtime: Option<&Mask>,
         projection: Option<&ProjectionMask>,
+        credentials: Option<&CredentialMasks>,
         scratch: Option<&NodeScratchMount<'_>>,
         from_command_launcher: bool,
     ) -> Result<(), Failure> {
@@ -463,19 +594,18 @@ impl Mask {
                     )?;
                 }
             }
+            if let Some(credentials) = credentials {
+                hide_credentials(credentials)?;
+            }
             if let Some(scratch) = scratch {
                 scratch.mount()?;
             }
             check(Step::EnterCwd, libc::chdir(cwd.as_ptr()))?;
-            if from_command_launcher {
-                // WHY: CLONE_NEWUSER starts with a fresh bounding set in the new namespace.
-                cairn_common::command_launcher::clear_capability_bounds().map_err(|error| {
-                    Failure {
-                        step: Step::DropCapabilities,
-                        errno: error.raw_os_error().unwrap_or(libc::EPERM),
-                    }
-                })?;
-            }
+            // WHY: CLONE_NEWUSER starts with a fresh bounding set in the new namespace.
+            cairn_common::command_launcher::clear_capability_bounds().map_err(|error| Failure {
+                step: Step::DropCapabilities,
+                errno: error.raw_os_error().unwrap_or(libc::EPERM),
+            })?;
             drop_capabilities()?;
         }
         Ok(())
@@ -620,9 +750,13 @@ impl ProjectionMask {
         })
     }
 
-    pub(super) fn install(&self, runtime: Option<&Mask>) -> io::Result<()> {
+    pub(super) fn install(
+        &self,
+        runtime: Option<&Mask>,
+        credentials: Option<&CredentialMasks>,
+    ) -> io::Result<()> {
         self.namespace
-            .install_view(runtime, Some(self), None, false)?;
+            .install_view(runtime, Some(self), credentials, None, false)?;
         Ok(())
     }
 
@@ -664,8 +798,11 @@ pub(super) fn install_launcher_view(
     view: Option<&cairn_common::command_launcher::ProjectionView>,
     pins: Vec<OwnedFd>,
     runtime_roots: &[PathBuf],
+    hidden: &[HiddenPath],
     scratch: Option<(&cairn_common::command_launcher::NodeScratchView, OwnedFd)>,
 ) -> io::Result<Option<File>> {
+    let credentials = CredentialMasks::prepare(hidden)?;
+    let credentials = (!credentials.is_empty()).then_some(credentials);
     let pins: Vec<_> = pins.into_iter().map(File::from).collect();
     let projection = if let Some(view) = view {
         if view.roots.len() != pins.len() {
@@ -708,15 +845,20 @@ pub(super) fn install_launcher_view(
         projection.namespace.install_view(
             runtime.as_ref(),
             Some(projection),
+            credentials.as_ref(),
             scratch.as_ref(),
             true,
         )
-    } else if let Some(runtime) = &runtime {
-        runtime.install_view(Some(runtime), None, scratch.as_ref(), true)
-    } else if let Some(scratch) = &scratch {
+    } else if runtime.is_some() || credentials.is_some() || scratch.is_some() {
         Mask::new(Vec::new())
             .map_err(io::Error::other)?
-            .install_view(None, None, Some(scratch), true)
+            .install_view(
+                runtime.as_ref(),
+                None,
+                credentials.as_ref(),
+                scratch.as_ref(),
+                true,
+            )
     } else {
         Ok(())
     };
@@ -939,6 +1081,86 @@ unsafe fn mount_mask(root: &CStr, readonly: bool, mode: &CStr, step: Step) -> Re
     )
 }
 
+unsafe fn open_path(parent: libc::c_int, path: &CStr, resolve: u64) -> Result<OwnedFd, Failure> {
+    let mut how: libc::open_how = std::mem::zeroed();
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = resolve | libc::RESOLVE_NO_SYMLINKS;
+    projection_fd(
+        Step::HideCredential,
+        libc::syscall(
+            libc::SYS_openat2,
+            parent,
+            path.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of_val(&how),
+        ),
+    )
+}
+
+unsafe fn hide_credentials(masks: &CredentialMasks) -> Result<(), Failure> {
+    for entry in &masks.entries {
+        let target = match open_path(libc::AT_FDCWD, &entry.c_path, 0) {
+            Err(gone) if gone.errno == libc::ENOENT => continue,
+            opened => opened?,
+        };
+        if entry.directory {
+            hide_directory(&target, &entry.reopened)
+        } else {
+            hide_file(&target)
+        }
+        .map_err(|failure| Failure {
+            step: Step::HideCredential,
+            ..failure
+        })?;
+    }
+    Ok(())
+}
+
+// WHY: a device node on a nodev mount refuses every open with EACCES, so a reader is told it was
+// denied; an empty file would read as a missing login.
+unsafe fn hide_file(target: &OwnedFd) -> Result<(), Failure> {
+    let null = open_path(libc::AT_FDCWD, c"/dev/null", 0)?;
+    let cover = clone_tree(null.as_raw_fd())?;
+    readonly(cover.as_raw_fd())?;
+    attach_mount(cover.as_raw_fd(), target.as_raw_fd())
+}
+
+unsafe fn hide_directory(target: &OwnedFd, reopened: &[Reopened]) -> Result<(), Failure> {
+    let mask = new_tmpfs(if reopened.is_empty() { c"000" } else { c"0555" })?;
+    for grant in reopened {
+        for ancestor in &grant.ancestors {
+            create_mount_point(mask.as_raw_fd(), ancestor, true)?;
+        }
+        create_mount_point(mask.as_raw_fd(), &grant.relative, grant.directory)?;
+    }
+    readonly(mask.as_raw_fd())?;
+    attach_mount(mask.as_raw_fd(), target.as_raw_fd())?;
+    for grant in reopened {
+        // WHY: `target` was opened before the mask covered it, so it still reaches the original.
+        let source = open_path(target.as_raw_fd(), &grant.relative, libc::RESOLVE_BENEATH)?;
+        let detached = clone_tree(source.as_raw_fd())?;
+        let destination = open_path(mask.as_raw_fd(), &grant.relative, libc::RESOLVE_BENEATH)?;
+        attach_mount(detached.as_raw_fd(), destination.as_raw_fd())?;
+    }
+    Ok(())
+}
+
+unsafe fn create_mount_point(
+    parent: libc::c_int,
+    relative: &CStr,
+    directory: bool,
+) -> Result<(), Failure> {
+    let kind = if directory {
+        libc::mkdirat(parent, relative.as_ptr(), 0o555)
+    } else {
+        libc::mknodat(parent, relative.as_ptr(), libc::S_IFREG, 0)
+    };
+    match check(Step::HideCredential, kind) {
+        Err(exists) if exists.errno == libc::EEXIST => Ok(()),
+        created => created,
+    }
+}
+
 unsafe fn clone_tree(fd: libc::c_int) -> Result<OwnedFd, Failure> {
     // WHY: a recursive clone would import nested mounts from outside the pinned tree.
     projection_fd(
@@ -1053,7 +1275,7 @@ unsafe fn write_proc(step: Step, path: &CStr, value: &CStr) -> Result<(), Failur
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1168,7 +1390,7 @@ mod tests {
         let mask = ProjectionMask::prepare(&[measure(fixture.path())], None, uid ^ 1, gid).unwrap();
         let mut child = cairn_common::spawn::command("/bin/true");
         unsafe {
-            child.pre_exec(move || mask.install(None));
+            child.pre_exec(move || mask.install(None, None));
         }
         assert_eq!(child.spawn().unwrap_err().raw_os_error(), Some(libc::EPERM));
     }
@@ -1246,7 +1468,7 @@ fi
                 .arg(script)
                 .arg(mode);
             unsafe {
-                child.pre_exec(move || mask.install(Some(&runtime_mask)));
+                child.pre_exec(move || mask.install(Some(&runtime_mask), None));
             }
             let output = child
                 .output()
@@ -1260,6 +1482,108 @@ fi
         }
         assert_eq!(std::fs::read(payload.join("content")).unwrap(), b"mine");
         assert_eq!(std::fs::read(sibling.join("content")).unwrap(), b"sibling");
+    }
+
+    pub(in crate::linux) fn skip_without_mount_namespace(test: &str) -> bool {
+        let fixture = tempfile::tempdir().unwrap();
+        let Err(failure) = Mask::new(vec![fixture.path().to_path_buf()])
+            .unwrap()
+            .probe(None, false)
+        else {
+            return false;
+        };
+        eprintln!("skipping {test}: {}", failure.reason);
+        cairn_common::skip_ledger::record_skip(test, "mount-namespace-unavailable");
+        true
+    }
+
+    #[test]
+    fn a_rename_uncovers_a_masked_file_but_not_a_file_in_a_masked_directory() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+
+        if skip_without_mount_namespace(
+            "a_rename_uncovers_a_masked_file_but_not_a_file_in_a_masked_directory",
+        ) {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let directory = home.join("private");
+        std::fs::create_dir(&directory).unwrap();
+        let file = home.join("credential");
+        let nested = directory.join("credential");
+        for path in [&file, &nested] {
+            std::fs::write(path, "original").unwrap();
+        }
+
+        let mut mask = Mask::new(vec![directory]).unwrap();
+        mask.control_sockets = vec![Box::leak(
+            CString::new(file.as_os_str().as_bytes())
+                .unwrap()
+                .into_boxed_c_str(),
+        )];
+        let mut command = cairn_common::spawn::command("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"show() { printf 'file=%s nested=%s\n' "$(cat "$1" 2>/dev/null)" "$(cat "$2" 2>/dev/null)"; }
+show "$@"; read -r _; show "$@""#,
+                "_",
+            ])
+            .args([&file, &nested])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        // SAFETY: `install` makes only syscalls on data prepared above.
+        unsafe {
+            command.pre_exec(move || mask.install(Some(&mask), None).map_err(io::Error::from));
+        }
+        let mut child = command.spawn().unwrap();
+        let mut output = io::BufReader::new(child.stdout.take().unwrap());
+        let mut before = String::new();
+        output.read_line(&mut before).unwrap();
+        for path in [&file, &nested] {
+            let next = path.with_extension("next");
+            std::fs::write(&next, "replaced").unwrap();
+            std::fs::rename(&next, path).unwrap();
+        }
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let mut after = String::new();
+        output.read_to_string(&mut after).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        assert_eq!(before, "file= nested=\n");
+        assert_eq!(after, "file=replaced nested=\n");
+    }
+
+    #[test]
+    fn a_settled_host_answer_stands_and_only_an_unclear_one_is_measured_again() {
+        let unmeasured = || MaskSupport::Unmeasured("no memory".to_string());
+        for settled_as in [
+            MaskSupport::Able,
+            MaskSupport::Unable("refused".to_string()),
+        ] {
+            let support = SettledSupport::new();
+            assert_eq!(support.last(), None);
+            assert_eq!(support.settle(unmeasured), unmeasured());
+            assert_eq!(support.last(), Some(unmeasured()));
+            assert_eq!(support.settle(|| settled_as.clone()), settled_as);
+            assert_eq!(support.settle(unmeasured), settled_as);
+            assert_eq!(support.last(), Some(settled_as));
+        }
+        for (errno, refused) in [
+            (Some(libc::EPERM), true),
+            (Some(libc::ENOSYS), true),
+            (Some(libc::ENOSPC), false),
+            (Some(libc::EAGAIN), false),
+            (Some(libc::ENOMEM), false),
+            (None, false),
+        ] {
+            let failure = ProbeFailure {
+                errno,
+                reason: String::new(),
+            };
+            assert_eq!(failure.host_refused(), refused, "{errno:?}");
+        }
     }
 
     #[test]

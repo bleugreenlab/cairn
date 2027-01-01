@@ -59,6 +59,47 @@ pub fn default_deny_read_in(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+// WHY: a terminal or REPL carries the runner's list, which names the runner's home. An entry both
+// machines know is refused in this account's home too, and a list the operator changed keeps its
+// meaning. When the whole default list was sent, the judged files are judged here, because each
+// account has its own.
+pub fn deny_read_for_this_machine(sent: &[PathBuf]) -> Vec<PathBuf> {
+    match crate::home_dir() {
+        Some(home) => deny_read_in(&home, sent),
+        None => sent.to_vec(),
+    }
+}
+
+fn deny_read_in(home: &Path, sent: &[PathBuf]) -> Vec<PathBuf> {
+    let named = |relative: &str| sent.iter().any(|path| path.ends_with(relative));
+    let whole_default = SENSITIVE_HOME_READS
+        .iter()
+        .all(|(relative, when)| matches!(when, HoldsSecret(_)) || named(relative));
+    let mut denied = sent.to_vec();
+    for (relative, when) in SENSITIVE_HOME_READS {
+        let path = home.join(relative);
+        let hidden = match when {
+            HoldsSecret(holds_secret) if whole_default => may_hold_secret(&path, *holds_secret),
+            _ => named(relative),
+        };
+        if hidden && !denied.contains(&path) {
+            denied.push(path);
+        }
+    }
+    denied
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn judged_to_hold_a_secret(path: &Path) -> bool {
+    SENSITIVE_HOME_READS
+        .iter()
+        .filter(|(relative, _)| path.ends_with(relative))
+        .any(|(_, when)| match when {
+            Always => true,
+            HoldsSecret(holds_secret) => may_hold_secret(path, *holds_secret),
+        })
+}
+
 fn may_hold_secret(path: &Path, holds_secret: fn(&str) -> bool) -> bool {
     match std::fs::metadata(path) {
         Err(error) => !matches!(
@@ -245,26 +286,41 @@ pub(crate) fn skip_hidden_hugging_face_token(
     command: &mut std::process::Command,
     policy: &crate::SandboxPolicy,
 ) {
-    // WHY: only Seatbelt enforces `deny_read`; elsewhere the token stays readable, so pointing
-    // past it would sign the run out and protect nothing.
-    #[cfg(target_os = "macos")]
-    if hugging_face_token_is_hidden(command, policy) {
+    // WHY: where `deny_read` is not enforced the token stays readable, so pointing past it would
+    // sign the run out and protect nothing.
+    #[cfg(target_os = "linux")]
+    let enforced = crate::linux::hides_credentials();
+    #[cfg(not(target_os = "linux"))]
+    let enforced = cfg!(target_os = "macos");
+    if enforced && hugging_face_token_is_hidden(command, policy) {
         command.env(HF_TOKEN_PATH, NO_HUGGING_FACE_TOKEN);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (command, policy);
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) fn skip_hugging_face_token_under(
+    command: &mut std::process::Command,
+    hidden: &[cairn_common::command_launcher::HiddenPath],
+) {
+    let Some(token) = implicit_hugging_face_token(command) else {
+        return;
+    };
+    let covers = |path: &PathBuf| {
+        path.canonicalize()
+            .is_ok_and(|path| token.starts_with(path))
+    };
+    if hidden
+        .iter()
+        .any(|entry| covers(&entry.path) && !entry.reopened.iter().any(covers))
+    {
+        command.env(HF_TOKEN_PATH, NO_HUGGING_FACE_TOKEN);
+    }
+}
+
 const HF_TOKEN_PATH: &str = "HF_TOKEN_PATH";
-#[cfg(target_os = "macos")]
 const NO_HUGGING_FACE_TOKEN: &str = "/nonexistent/hidden-by-cairn/token";
 
-#[cfg(any(test, target_os = "macos"))]
-fn hugging_face_token_is_hidden(
-    command: &std::process::Command,
-    policy: &crate::SandboxPolicy,
-) -> bool {
+fn implicit_hugging_face_token(command: &std::process::Command) -> Option<PathBuf> {
     let env = |name: &str| {
         match command.get_envs().find(|(key, _)| *key == name) {
             Some((_, value)) => value.map(ToOwned::to_owned),
@@ -273,14 +329,24 @@ fn hugging_face_token_is_hidden(
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
     };
-    if env(HF_TOKEN_PATH).is_some() || !matches!(policy.reach.reads, crate::ReadScope::Broad) {
-        return false;
+    if env(HF_TOKEN_PATH).is_some() {
+        return None;
     }
-    let token = env("HF_HOME")
+    env("HF_HOME")
         .or_else(|| env("XDG_CACHE_HOME").map(|cache| cache.join("huggingface")))
         .map(|home| home.join("token"))
-        .or_else(|| env("HOME").map(|home| home.join(HUGGING_FACE_TOKEN)));
-    let Some(token) = token.and_then(|path| path.canonicalize().ok()) else {
+        .or_else(|| env("HOME").map(|home| home.join(HUGGING_FACE_TOKEN)))
+        .and_then(|path| path.canonicalize().ok())
+}
+
+fn hugging_face_token_is_hidden(
+    command: &std::process::Command,
+    policy: &crate::SandboxPolicy,
+) -> bool {
+    if !matches!(policy.reach.reads, crate::ReadScope::Broad) {
+        return false;
+    }
+    let Some(token) = implicit_hugging_face_token(command) else {
         return false;
     };
     let covers = |paths: &[PathBuf]| {

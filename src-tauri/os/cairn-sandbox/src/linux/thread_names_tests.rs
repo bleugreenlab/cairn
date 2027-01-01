@@ -70,7 +70,7 @@ fn report(output: &Output) -> String {
 }
 
 fn fence(command: &mut Command, policy: &SandboxPolicy, host: Host) {
-    super::super::install_pre_exec_given(command, policy, None, host, None)
+    super::super::install_pre_exec_given(command, policy, None, None, host, None)
         .expect("install the fence");
 }
 

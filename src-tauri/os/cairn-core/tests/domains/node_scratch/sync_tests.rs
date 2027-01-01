@@ -514,8 +514,8 @@ async fn concurrent_writers_to_one_path_both_survive_and_the_conflict_is_named()
     for (a, b) in [
         (legacy, legacy),
         (current, current),
-        (current, PeerProtocol::accept(220).unwrap()),
-        (PeerProtocol::accept(220).unwrap(), current),
+        (current, legacy),
+        (legacy, current),
     ] {
         concurrent_conflict(world_with_peers(None, a, b).await).await;
     }

@@ -208,6 +208,28 @@ mod unix {
     }
 }
 
+#[test]
+fn a_sent_list_is_refused_in_this_accounts_home_and_a_changed_list_stays_changed() {
+    let (runner, here) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (runner, here) = (runner.path(), here.path());
+    write(runner, ".npmrc", "_authToken=planted");
+    write(here, ".npmrc", "registry=https://registry.example");
+    write(here, ".pypirc", "password = planted");
+
+    let default = deny_read_in(here, &default_deny_read_in(runner));
+    for hidden in [".ssh", ".aws", ".pypirc"] {
+        assert!(default.contains(&here.join(hidden)), "{hidden}");
+    }
+    assert!(!default.contains(&here.join(".npmrc")));
+
+    let changed = deny_read_in(here, &[runner.join(".ssh"), runner.join("notes")]);
+    assert_eq!(
+        changed,
+        [runner.join(".ssh"), runner.join("notes"), here.join(".ssh")]
+    );
+    assert!(deny_read_in(here, &[]).is_empty());
+}
+
 mod hugging_face {
     use super::*;
     use crate::SandboxPolicy;
@@ -273,6 +295,10 @@ mod hugging_face {
         let set = command
             .get_envs()
             .any(|(name, value)| name == HF_TOKEN_PATH && value.is_some());
-        assert_eq!(set, cfg!(target_os = "macos"));
+        #[cfg(target_os = "linux")]
+        let enforced = crate::linux::hides_credentials();
+        #[cfg(not(target_os = "linux"))]
+        let enforced = cfg!(target_os = "macos");
+        assert_eq!(set, enforced);
     }
 }

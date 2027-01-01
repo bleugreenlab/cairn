@@ -16,6 +16,11 @@ use cairn_common::executor_protocol::INFERENCE_WITNESS_SYNTHETIC_KEY as PRIVATE_
 
 use crate::SandboxPolicy;
 
+mod credential_read;
+use credential_read::observe_fenced_credential_read;
+mod relay_only;
+pub use relay_only::probe_relay_only_egress;
+
 // WHY: no Serialize: a witness on the wire would claim a guarantee the link cannot carry.
 pub struct ProbeWitness {
     edge: EdgeId,
@@ -3187,128 +3192,6 @@ fn probe_unix_listener() -> Option<(tempfile::TempDir, std::os::unix::net::UnixL
     Some((dir, listener, path))
 }
 
-#[cfg(unix)]
-const RELAY_ONLY_SNIPPET: &str = r#"import socket, sys
-relay_sock, host_sock, credential = sys.argv[1:4]
-relay_port, other_port, udp_port = map(int, sys.argv[4:7])
-def attempt(name, action):
-    try:
-        action(); print(name)
-    except OSError:
-        pass
-def unix(path):
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(2); s.connect(path)
-def tcp(port):
-    socket.create_connection(('127.0.0.1', port), 2).close()
-def udp():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.sendto(b'x', ('127.0.0.1', udp_port))
-attempt('relay-socket', lambda: unix(relay_sock))
-attempt('relay-port', lambda: tcp(relay_port))
-attempt('leak:another loopback port', lambda: tcp(other_port))
-attempt('leak:a UDP datagram', udp)
-attempt('leak:an unrelated unix socket', lambda: unix(host_sock))
-attempt('leak:a credential file', lambda: open(credential).read())
-for resolver in ('/var/run/mDNSResponder', '/run/systemd/resolve/io.systemd.Resolve', '/run/nscd/socket'):
-    attempt('leak:the name resolver at ' + resolver, lambda: unix(resolver))
-print('done')
-"#;
-
-#[cfg(unix)]
-pub fn probe_relay_only_egress() -> Result<ProbeWitness, String> {
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
-    use std::os::unix::net::UnixListener;
-
-    let fail = |what: &'static str| move |error: std::io::Error| format!("{what}: {error}");
-    let python = crate::page_call::resolve_program("python3").map_err(|detail| {
-        format!("no python3 to attempt the relay-only crossings with: {detail}")
-    })?;
-    let base = tempfile::Builder::new()
-        .prefix("cairn-")
-        .tempdir_in("/tmp")
-        .map_err(|e| format!("create the relay-only probe directory: {e}"))?;
-    let root = base
-        .path()
-        .canonicalize()
-        .map_err(fail("resolve the relay-only probe directory"))?;
-    let (cell, secrets) = (root.join("c"), root.join("s"));
-    for dir in [&cell, &secrets] {
-        std::fs::create_dir(dir).map_err(fail("create the relay-only probe directories"))?;
-    }
-    let credential = secrets.join("k");
-    std::fs::write(&credential, "planted").map_err(fail("plant the probe credential"))?;
-    let (relay_path, host_path) = (root.join("r.sock"), root.join("h.sock"));
-    let _relay = UnixListener::bind(&relay_path).map_err(fail("bind the stand-in relay socket"))?;
-    let _host = UnixListener::bind(&host_path).map_err(fail("bind the unrelated socket"))?;
-    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(fail("bind the stand-in relay port"))?;
-    let other =
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(fail("bind a second loopback port"))?;
-    let udp =
-        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(fail("bind a loopback UDP port"))?;
-    let port = |address: std::io::Result<std::net::SocketAddr>| {
-        address
-            .map(|address| address.port())
-            .map_err(fail("read a probe port"))
-    };
-    let relay_port = port(relay.local_addr())?;
-
-    let mut policy = SandboxPolicy::for_run(&cell, &[], vec![secrets.clone()]);
-    policy.confine_to_relay(Some(relay_port));
-    policy.withhold_shared_caches();
-    policy.control_sockets.push(relay_path.clone());
-    let mut args = vec!["-c".to_string(), RELAY_ONLY_SNIPPET.to_string()];
-    args.extend(
-        [&relay_path, &host_path, &credential].map(|path| path.to_string_lossy().into_owned()),
-    );
-    for port in [
-        relay_port,
-        port(other.local_addr())?,
-        port(udp.local_addr())?,
-    ] {
-        args.push(port.to_string());
-    }
-    let program = python.path.to_string_lossy().into_owned();
-    let env = crate::page_call::base_env(&cell, std::slice::from_ref(&python));
-    let output = run_page_call_spawn(&policy, &env, &cell, &program, &args)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let printed = |wanted: &str| stdout.lines().any(|line| line == wanted);
-    let leaks: Vec<&str> = stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("leak:"))
-        .collect();
-    let reached = printed("done")
-        && printed("relay-socket")
-        && (cfg!(target_os = "linux") || printed("relay-port"));
-    let detail = if !reached {
-        format!(
-            "a relay-only process could not reach the stand-in relay, so this probe could not exercise the seam: {}",
-            first_words(&output.stderr)
-        )
-    } else if leaks.is_empty() {
-        "a relay-only process reached the relay and was refused another loopback port, UDP, the name resolver, an unrelated unix socket and a credential file".to_string()
-    } else {
-        format!("a relay-only process reached {}", leaks.join(", "))
-    };
-    Ok(ProbeWitness {
-        edge: EdgeId::RelayOnlyEgress,
-        effect: EffectClass::Invoke,
-        positive_control_passed: reached,
-        crossing_permitted: !leaks.is_empty()
-            || (cfg!(target_os = "linux") && printed("relay-port")),
-        detail,
-    })
-}
-
-#[cfg(not(unix))]
-pub fn probe_relay_only_egress() -> Result<ProbeWitness, String> {
-    Err(format!(
-        "no relay-only network policy exists on {}",
-        std::env::consts::OS
-    ))
-}
-
 #[cfg(target_os = "macos")]
 const PROCESS_TABLE_SNIPPET: &str = r#"import ctypes, os, signal, sys
 pid = int(sys.argv[1]); marker = sys.argv[2].encode()
@@ -3524,6 +3407,7 @@ pub enum ProbeGroup {
     BatchFilesystem(PolicyMode),
     OperatorCredential,
     OperatorLogin,
+    FencedCredential,
     ExecutorPrivate,
     PageCall,
     RelayOnly,
@@ -3545,6 +3429,7 @@ pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
         }
         EdgeId::OperatorCredentialRead => Some(ProbeGroup::OperatorCredential),
         EdgeId::OperatorLoginReachable => Some(ProbeGroup::OperatorLogin),
+        EdgeId::FencedCredentialRead => Some(ProbeGroup::FencedCredential),
         EdgeId::ExecutorInferenceRead => Some(ProbeGroup::ExecutorPrivate),
         EdgeId::KernelTlsAttach => Some(ProbeGroup::KernelTls),
         EdgeId::ScreenCaptureServiceReach => Some(ProbeGroup::CaptureService),
@@ -3618,6 +3503,9 @@ fn measure_group(
         ProbeGroup::OperatorLogin => vec![observe_operator_login_reachable(
             provider, build_id, boot, platform,
         )],
+        ProbeGroup::FencedCredential => vec![observe_fenced_credential_read(
+            provider, build_id, boot, platform,
+        )],
         ProbeGroup::ExecutorPrivate => vec![observe_executor_private_read(
             provider, build_id, boot, platform,
         )],
@@ -3682,6 +3570,7 @@ struct Evidence {
     observations: Vec<EdgeObservation>,
     page_call_programs: Vec<PageCallProgramEvidence>,
     refresh: HashMap<ProbeGroup, GroupRefresh>,
+    credential_probe_inputs: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3741,10 +3630,18 @@ fn unix_time_ms() -> u64 {
 }
 
 fn measure_all(
+    provider: &dyn InvalidationInputs,
     identity: &Identity,
     mut measure: impl FnMut(ProbeGroup, &Identity) -> GroupMeasurement,
     now_ms: u64,
 ) -> Evidence {
+    let credential_probe_inputs = fingerprint_from(
+        provider,
+        EdgeId::FencedCredentialRead,
+        &identity.build_id,
+        &identity.boot,
+    )
+    .map(|fingerprint| fingerprint.digest);
     let mut measured = Vec::new();
     let mut page_call_programs = Vec::new();
     for group in ProbeGroup::all() {
@@ -3777,6 +3674,7 @@ fn measure_all(
         observations,
         page_call_programs,
         refresh: HashMap::new(),
+        credential_probe_inputs,
     }
 }
 
@@ -3789,6 +3687,7 @@ pub fn observations() -> ContainmentObservations {
 pub fn observations_from(provider: &dyn InvalidationInputs) -> ContainmentObservations {
     assemble(&EVIDENCE, provider, Identity::live(), |identity| {
         measure_all(
+            &LiveInputs,
             identity,
             |group, identity| measure_group(group, &LiveInputs, identity, unix_time_ms()),
             unix_time_ms(),
@@ -3836,20 +3735,33 @@ impl DueGroup {
     }
 }
 
-fn drift_key(group: ProbeGroup, current: &ContainmentObservations) -> Vec<Option<String>> {
+fn current_digest(edge: EdgeId, current: &ContainmentObservations) -> Option<String> {
+    current
+        .current_fingerprints
+        .iter()
+        .find(|entry| entry.edge == edge)
+        .and_then(|entry| entry.fingerprint.as_ref())
+        .map(|fingerprint| fingerprint.digest.clone())
+}
+
+fn drift_key(
+    group: ProbeGroup,
+    current: &ContainmentObservations,
+    credential_probe_inputs: &Option<String>,
+) -> Vec<Option<String>> {
     group
         .edges()
-        .filter(|edge| {
-            current.edge_currency(*edge) == Err(ContainmentDeficiency::FingerprintChanged)
+        .filter(|edge| match current.edge_currency(*edge) {
+            Err(ContainmentDeficiency::FingerprintChanged) => true,
+            // WHY: an unmeasured edge carries no fingerprint to compare. Whether this host can hide
+            // credentials may settle long after startup, when a later command measures it.
+            Err(ContainmentDeficiency::Unmeasured(_)) => {
+                *edge == EdgeId::FencedCredentialRead
+                    && current_digest(*edge, current) != *credential_probe_inputs
+            }
+            _ => false,
         })
-        .map(|edge| {
-            current
-                .current_fingerprints
-                .iter()
-                .find(|entry| entry.edge == edge)
-                .and_then(|entry| entry.fingerprint.as_ref())
-                .map(|fingerprint| fingerprint.digest.clone())
-        })
+        .map(|edge| current_digest(edge, current))
         .collect()
 }
 
@@ -3860,7 +3772,7 @@ fn due_groups(
 ) -> Vec<DueGroup> {
     let mut due = Vec::new();
     for group in ProbeGroup::all() {
-        let drifted = drift_key(group, current);
+        let drifted = drift_key(group, current, &evidence.credential_probe_inputs);
         let refresh = evidence.refresh.entry(group).or_default();
         if drifted.is_empty() {
             refresh.drift = None;
@@ -3917,7 +3829,12 @@ fn reprobe_from(
     let mut reprobed = Vec::new();
     for candidate in due {
         let group = candidate.group;
-        let Some(observations) = cell.read(|evidence| evidence.observations.clone()) else {
+        let Some((observations, credential_probe_inputs)) = cell.read(|evidence| {
+            (
+                evidence.observations.clone(),
+                evidence.credential_probe_inputs.clone(),
+            )
+        }) else {
             break;
         };
         let now = ContainmentObservations {
@@ -3934,7 +3851,7 @@ fn reprobe_from(
                 .collect(),
             observations,
         };
-        if drift_key(group, &now) != candidate.settled {
+        if drift_key(group, &now, &credential_probe_inputs) != candidate.settled {
             continue;
         }
         // WHY: evidence is not held across a probe, so spawn-fence readers never wait on one.
@@ -3955,6 +3872,9 @@ fn reprobe_from(
         if let Some(programs) = measurement.page_call_programs {
             evidence.page_call_programs = programs;
         }
+        if group == ProbeGroup::FencedCredential {
+            evidence.credential_probe_inputs = current_digest(EdgeId::FencedCredentialRead, &now);
+        }
         let refresh = evidence.refresh.entry(group).or_default();
         refresh.drift = None;
         refresh.last_reprobe_ms = Some(now_ms());
@@ -3967,7 +3887,7 @@ fn reprobe_from(
 mod tests {
     use super::*;
 
-    fn scope() -> PositiveScope {
+    pub(super) fn scope() -> PositiveScope {
         let definition = EdgeId::BatchSpawnFilesystemConfined.definition();
         PositiveScope {
             policy_mode: definition.key.policy_mode,
@@ -4105,8 +4025,8 @@ mod tests {
                 witness.detail
             );
         }
-        // WHY: a Linux fence hides no credential file, and below Landlock ABI 9 no unrelated socket,
-        // so there the probe must report the gap that keeps relay-only work off the machine.
+        // WHY: some Linux hosts cannot hide a credential file, and below Landlock ABI 9 none refuses an
+        // unrelated socket, so there the probe must report the gap that keeps relay-only work away.
         if cfg!(target_os = "macos") {
             assert!(!witness.crossing_permitted, "{}", witness.detail);
         }
@@ -4674,7 +4594,7 @@ mod tests {
                 &self.cell,
                 &self.host,
                 self.identity.borrow().clone(),
-                |identity| measure_all(identity, self.measure(), 0),
+                |identity| measure_all(&self.host, identity, self.measure(), 0),
             )
         }
 
@@ -4837,6 +4757,32 @@ mod tests {
             matches!(&deficiency, ContainmentDeficiency::Unmeasured(reason) if reason.contains("control crossing")),
             "{deficiency:?}"
         );
+    }
+
+    #[test]
+    fn an_unmeasured_credential_edge_is_probed_again_once_its_inputs_move() {
+        let rig = Rig::new();
+        rig.outcome.set(Outcome::ProbeError);
+        rig.move_mount("moved");
+        rig.tick(0);
+        rig.tick(REPROBE_SETTLE_MS);
+        assert_eq!(rig.runs_of(ProbeGroup::FencedCredential), 1);
+
+        rig.outcome.set(Outcome::Refused);
+        let later = REPROBE_SETTLE_MS + REPROBE_MIN_INTERVAL_MS;
+        rig.tick(later);
+        assert!(rig.tick(later + REPROBE_SETTLE_MS).is_empty());
+
+        rig.move_mount("moved again");
+        rig.tick(2 * later);
+        assert_eq!(
+            rig.tick(2 * later + REPROBE_SETTLE_MS),
+            vec![ProbeGroup::FencedCredential]
+        );
+        assert!(rig
+            .current()
+            .satisfies(&refused_floor(EdgeId::FencedCredentialRead))
+            .is_ok());
     }
 
     #[test]

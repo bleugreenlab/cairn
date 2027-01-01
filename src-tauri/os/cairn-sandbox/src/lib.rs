@@ -12,7 +12,12 @@ mod isolated;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{apply_linux_launcher_fence, resolve_linux_fence, resolve_linux_projection_fence};
+pub use linux::{
+    apply_linux_launcher_fence, hidden_credential_paths, mask_support,
+    measure_launcher_mask_support, register_launcher_probe, resolve_linux_fence,
+    resolve_linux_projection_fence, settle_launcher_mask_support, skip_launcher_hidden_token,
+    LauncherProbe,
+};
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod nested;
@@ -39,9 +44,9 @@ pub use approved_crossing::{
 #[cfg(target_os = "macos")]
 pub use executor_private::private_storage_activated;
 pub use executor_private::{
-    activate_private_storage, held_executor_private_roots, hold_executor_private_roots,
-    native_dev_host_eligible, BUCKET_PROJECTIONS_DIR, EXECUTOR_PRIVATE_REFUSAL,
-    SANDBOX_HOST_REFUSED,
+    activate_private_storage, held_executor_private_roots, hold_executor_credential,
+    hold_executor_private_roots, native_dev_host_eligible, BUCKET_PROJECTIONS_DIR,
+    EXECUTOR_PRIVATE_REFUSAL, SANDBOX_HOST_REFUSED,
 };
 pub use here::{
     nested_sandbox_here, skip_without_nested_sandbox, CrossCheck, LaneNestedSandboxRecord,
@@ -57,7 +62,7 @@ pub use operator_credential::{
 pub use profile_refusal::{
     explained_profile_refusal, profile_refusal, profile_refusal_note, recognize_refusal,
 };
-pub use sensitive_reads::{default_deny_read, default_deny_read_in};
+pub use sensitive_reads::{default_deny_read, default_deny_read_in, deny_read_for_this_machine};
 pub use withheld_login::{withheld_login_denial, withheld_login_refusal};
 pub use write_refusal::{out_of_bounds_write_note, sandbox_denial_clause, sandbox_denial_note};
 
@@ -631,7 +636,6 @@ impl SandboxPolicy {
         paths
     }
 
-    #[cfg(any(test, target_os = "macos"))]
     fn readable_paths(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.worktree.clone()];
         paths.extend(self.writable_extra.iter().cloned());

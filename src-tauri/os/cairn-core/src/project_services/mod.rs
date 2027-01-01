@@ -95,8 +95,8 @@ impl std::fmt::Debug for ProjectServices {
 
 pub const CONFINEMENT_NOTE: &str = "Confinement: the process runs under the executor's \
      confined sandbox with a write fence, and its only channel to Cairn is its own stdio pipe \
-     (no listening endpoint). Not covered today: on Linux, filesystem reads are not enforced \
-     (cairn/5492) and pathname unix sockets are reachable below Landlock ABI 9 (cairn/5505); on \
+     (no listening endpoint). Not covered today: on Linux, only credential files are hidden from \
+     reads, and only where the host permits it, and pathname unix sockets are reachable below Landlock ABI 9 (cairn/5505); on \
      macOS, outbound unix sockets and XPC are not blocked (cairn/5493). The measured edges for \
      each machine are at cairn://executors.";
 

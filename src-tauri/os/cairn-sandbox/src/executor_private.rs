@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -65,6 +67,17 @@ pub fn hold_executor_private_roots(roots: impl IntoIterator<Item = PathBuf>) -> 
 
 pub fn held_executor_private_roots() -> &'static [PathBuf] {
     HELD.get().map_or(&[], Vec::as_slice)
+}
+
+static CREDENTIAL: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn hold_executor_credential(path: PathBuf) {
+    let _ = CREDENTIAL.set(path);
+}
+
+#[cfg(unix)]
+pub(crate) fn held_executor_credential() -> Option<&'static Path> {
+    CREDENTIAL.get().map(PathBuf::as_path)
 }
 
 pub(crate) fn spellings(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {

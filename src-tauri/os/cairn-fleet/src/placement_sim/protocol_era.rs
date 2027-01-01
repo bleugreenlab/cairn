@@ -309,6 +309,14 @@ pub const RETIRED_PEER_FEATURES: &[RetiredPeerFeature] = &[
         retired_by: "cairn://p/cairn/10828",
         minimum_raised_to: 219,
     },
+    RetiredPeerFeature {
+        name: "BucketTransfers",
+        since: 221,
+        retired_in: 229,
+        gated_at: "cairn://p/cairn/10830",
+        retired_by: "cairn://p/cairn/11539",
+        minimum_raised_to: 221,
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -989,6 +997,14 @@ mod tests {
                     "cairn://p/cairn/10828",
                     219
                 ),
+                (
+                    "BucketTransfers",
+                    221,
+                    229,
+                    "cairn://p/cairn/10830",
+                    "cairn://p/cairn/11539",
+                    221
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -1034,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn a_requirement_retired_below_the_minimum_is_refused_with_its_corpus() {
+    fn a_requirement_retired_by_the_basis_is_refused_and_a_later_one_counts_as_derived() {
         let corpus = fixture();
         assert_eq!(corpus.header.peer_protocol_basis, HISTORICAL);
         let bytes = corpus.to_jsonl().unwrap();
@@ -1052,6 +1068,12 @@ mod tests {
         for retired in RETIRED_PEER_FEATURES {
             let mut named = corpus.clone();
             named.traces[0].arrivals[0].required_peer_features = vec![retired.name.into()];
+            if !retired.retired_at_basis(HISTORICAL) {
+                let inventory = named.peer_protocol_inventory().unwrap();
+                assert_eq!(inventory.retired_requirements[retired.name].arrivals, 1);
+                assert!(inventory.derived_satisfaction());
+                continue;
+            }
             let error = named.validate().unwrap_err();
             assert!(error.contains(retired.name), "{error}");
         }

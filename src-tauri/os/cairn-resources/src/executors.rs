@@ -8828,23 +8828,52 @@ fn linux_fence_summary(
         .iter()
         .find(|observation| observation.edge == EdgeId::BatchSpawnHostSocketConfined)
         .map(|observation| &observation.disposition);
-    match socket {
-        Some(EdgeDisposition::Refused { .. }) => {
-            "- Fence: writes and host sockets (reads are not confined on Linux)\n".to_string()
-        }
+    let sockets = match socket {
+        Some(EdgeDisposition::Refused { .. }) => "- Fence: writes and host sockets\n".to_string(),
         Some(EdgeDisposition::Ambient { observed, .. }) => format!(
-            "- Fence: writes only; NOT socket-fenced; host sockets reachable ({}) (reads are not confined on Linux)\n",
+            "- Fence: writes only; NOT socket-fenced; host sockets reachable ({})\n",
             observed.detail
         ),
         Some(EdgeDisposition::Constrained { observed, .. }) => format!(
-            "- Fence: writes; host sockets constrained ({}) (reads are not confined on Linux)\n",
+            "- Fence: writes; host sockets constrained ({})\n",
             observed.detail
         ),
-        Some(EdgeDisposition::Unmeasured { reason }) => format!(
-            "- Fence: writes; host sockets unmeasured ({reason}) (reads are not confined on Linux)\n"
-        ),
-        None => "- Fence: writes; host sockets not reported by this executor (reads are not confined on Linux)\n".to_string(),
-    }
+        Some(EdgeDisposition::Unmeasured { reason }) => {
+            format!("- Fence: writes; host sockets unmeasured ({reason})\n")
+        }
+        None => "- Fence: writes; host sockets not reported by this executor\n".to_string(),
+    };
+    format!("{sockets}{}", credential_read_line(containment))
+}
+
+fn credential_read_line(
+    containment: &cairn_common::executor_protocol::ContainmentObservations,
+) -> String {
+    use cairn_common::executor_protocol::{EdgeDisposition, EdgeId};
+    let edge = EdgeId::FencedCredentialRead;
+    let measured = containment
+        .observations
+        .iter()
+        .find(|observation| observation.edge == edge)
+        .map(|observation| &observation.disposition);
+    let state = match measured {
+        None => "not reported by this executor, so assume they are readable".to_string(),
+        Some(EdgeDisposition::Refused { .. }) => match containment.edge_currency(edge) {
+            Ok(()) => "refused when a command starts; one already running can read a single-file credential replaced since".to_string(),
+            Err(deficiency) => format!(
+                "not current: refused when last probed, but {}",
+                deficiency.describe()
+            ),
+        },
+        Some(
+            EdgeDisposition::Ambient { observed, .. }
+            | EdgeDisposition::Constrained { observed, .. },
+        ) => format!("READABLE ({})", observed.detail),
+        Some(EdgeDisposition::Unmeasured { reason }) => format!("not measured: {reason}"),
+    };
+    format!(
+        "- Credential files from fenced runs: {state}. A run with `fence: allow` can read whatever its account can\n"
+    )
 }
 
 fn describe_disposition(disposition: &cairn_common::executor_protocol::EdgeDisposition) -> String {
@@ -10325,6 +10354,31 @@ pub(crate) mod tests {
         assert!(
             unmeasured.contains("host sockets unmeasured (no probe)"),
             "{unmeasured}"
+        );
+        assert!(
+            unmeasured.contains("Credential files from fenced runs: not reported"),
+            "{unmeasured}"
+        );
+
+        let mut readable = observations(EdgeDisposition::Unmeasured {
+            reason: "no probe".into(),
+        });
+        readable.observations.push(EdgeObservation {
+            edge: EdgeId::FencedCredentialRead,
+            disposition: EdgeDisposition::Ambient {
+                observed: ObservedEffect {
+                    effect: cairn_common::executor_protocol::EffectClass::Read,
+                    positive_control_passed: true,
+                    detail: "a fenced spawn read ~/.ssh".into(),
+                },
+                scope: None,
+            },
+            observed_at_unix_ms: 0,
+        });
+        let readable = linux_fence_summary(&readable);
+        assert!(
+            readable.contains("READABLE (a fenced spawn read ~/.ssh)"),
+            "{readable}"
         );
     }
 

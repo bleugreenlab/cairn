@@ -896,9 +896,10 @@ pub enum EdgeId {
     LinuxBucketProjection,
     ScreenCaptureServiceReach,
     RelayOnlyEgress,
+    FencedCredentialRead,
 }
 impl EdgeId {
-    pub const COUNT: usize = 86;
+    pub const COUNT: usize = 87;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -3136,6 +3137,29 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    EdgeDefinition {
+        id: EdgeId::FencedCredentialRead,
+        key: EdgeKey {
+            source: TrustDomain::Cell,
+            destination: TrustDomain::ExecutorHost,
+            direction: Direction::GuestToDest,
+            carrier: Carrier::Filesystem,
+            process_class: ProcessClass::BatchSpawn,
+            effect: EffectClass::Read,
+            policy_mode: PolicyMode::Confined,
+        },
+        authentication: Authentication::None,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::SandboxProfile,
+        scoping: EdgeScoping::Machine,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Machine,
+        audit_evidence: AuditEvidence::FilesystemProbe,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: OPERATOR_LOGIN_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3230,6 +3254,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::LinuxBucketProjection,
     EdgeId::ScreenCaptureServiceReach,
     EdgeId::RelayOnlyEgress,
+    EdgeId::FencedCredentialRead,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -11925,8 +11950,10 @@ pub struct LearnedResourceEstimate {
 ///
 /// Version 221 adds executor-mediated bucket downloads and off-link HTTP
 /// streaming for peers that can redeem executor-bound transfer tickets.
-/// Older executors: gated by [`PeerFeature::BucketTransfers`]. Keep the existing
-/// direct presigned and loopback descriptors for peers without this feature.
+/// Older executors: raises the minimum to this version, because cairn/11539's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v226 or later (`cairn://executors`, 12-31).
 ///
 /// Runner-side check cancellation stops placement before enqueue or uses the
 /// existing withdrawal path after enqueue. Grant, withdrawal, result and
@@ -12406,7 +12433,17 @@ pub struct LearnedResourceEstimate {
 /// gets wrong talking to an older executor: nothing; that executor omits the
 /// field and is never given a setup-bound grant, because the runner sends the
 /// box its own build together with the grant. An older runner ignores the field.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 228;
+///
+/// Version 229 (cairn/11539) adds [`EdgeId::FencedCredentialRead`]: whether a
+/// fenced command can read its account's credential files. A Linux executor whose
+/// host permits a private mount view now hides those files from fenced commands,
+/// and every executor adds its own account's paths to the reads a terminal or REPL
+/// is refused. An older runner cannot decode the edge and would lose the whole
+/// containment report, so the number moves.
+/// Older executors: compatible after a staged rollout, because they never send
+/// the edge. Their page says this read is not reported, and a fenced command
+/// there keeps the reads it had.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
 #[test]
@@ -12544,7 +12581,6 @@ impl std::fmt::Display for PeerProtocol {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    BucketTransfers,
     ScratchCasSync,
     BucketProjections,
     EnrolledClientKeyFloor,
@@ -12553,8 +12589,7 @@ pub enum PeerFeature {
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 6] = [
-        Self::BucketTransfers,
+    pub const ALL: [Self; 5] = [
         Self::ScratchCasSync,
         Self::BucketProjections,
         Self::EnrolledClientKeyFloor,
@@ -12568,7 +12603,6 @@ impl PeerFeature {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::BucketTransfers => "BucketTransfers",
             Self::ScratchCasSync => "ScratchCasSync",
             Self::BucketProjections => "BucketProjections",
             Self::EnrolledClientKeyFloor => "EnrolledClientKeyFloor",
@@ -12579,7 +12613,6 @@ impl PeerFeature {
 
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::BucketTransfers => "executor-mediated bucket transfers",
             Self::ScratchCasSync => "SHA-256 scratch synchronization",
             Self::BucketProjections => {
                 "read-only bucket projections (requires executor v223 or newer)"
