@@ -87,6 +87,7 @@ pub fn reserving(since_ms: Ms) -> Phase {
     Phase::Reserving {
         since_ms,
         waiting_on: None,
+        withheld: false,
     }
 }
 

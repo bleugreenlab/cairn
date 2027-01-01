@@ -12373,6 +12373,11 @@ pub struct LearnedResourceEstimate {
 /// admits each one by its own rules, so an older executor only sees a different
 /// choice of offers.
 ///
+/// The runner reads the owed memory an executor already reports when it decides
+/// whether a model start has room and which checks to preempt for it. No message
+/// or field changes. An older executor that reports no owed memory counts as
+/// owing none, which is how the runner treated every executor before.
+///
 /// Version 228 (cairn/11540) confines work to Cairn's relay. An executor measures
 /// [`EdgeId::RelayOnlyEgress`], and work that requires it runs with no other
 /// network: a batch by naming the edge in its containment envelope, a resident

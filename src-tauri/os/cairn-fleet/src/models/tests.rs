@@ -302,6 +302,7 @@ fn a_request_waits_visibly_through_fit_load_and_ready() {
         Phase::Reserving {
             since_ms: 1_000,
             waiting_on: Some("memory: sp2 has 64.0 GiB free and needs 101.0 GiB".into()),
+            withheld: false,
         },
     );
     let plan = h.tick(2_000);
@@ -945,6 +946,80 @@ fn work_refused_room_evicts_only_the_idlest_resident_there() {
     h.refused(&["sp1"]);
     h.tick(31 * MIN);
     assert!(h.residents().is_empty(), "refused again: the next goes");
+}
+#[test]
+fn nothing_is_placed_beside_a_verification_until_it_ends() {
+    let mut h = Harness::with_loaded("inkling");
+    sized(
+        &mut h,
+        &[("inkling", 5), ("qwen36-fast", 30), ("third", 20)],
+    );
+    h.phases.insert(d("inkling"), healthy(0));
+    h.tick(0);
+    h.pins.insert(
+        d("qwen36-fast"),
+        Pin {
+            holder: "verify:v1".into(),
+            at: MIN,
+        },
+    );
+    h.tick(MIN);
+    assert_eq!(
+        h.residents(),
+        ["inkling", "qwen36-fast"],
+        "what was already there stays"
+    );
+
+    h.requests.push(request(1, "third", 2 * MIN));
+    h.requests.push(request(2, "other", 2 * MIN));
+    h.tick(2 * MIN);
+    assert_eq!(
+        h.residents(),
+        ["inkling", "other", "qwen36-fast"],
+        "third fits by memory, and only the verified machine is closed to it"
+    );
+    let Wait::Held { by } = h.wait(1) else {
+        panic!("{:?}", h.wait(1));
+    };
+    assert!(by.iter().any(|hold| hold.because
+        == HoldCause::Pinned {
+            holder: "verify:v1".into()
+        }));
+
+    h.pins.clear();
+    h.tick(3 * MIN);
+    assert!(h.residents().contains(&"third"));
+}
+#[test]
+fn a_start_withheld_by_a_verification_is_not_evicted_for_room_it_does_not_hold() {
+    let mut h = Harness::new();
+    sized(&mut h, &[("inkling", 20), ("qwen36-fast", 30)]);
+    h.phases.insert(d("inkling"), reserving(0));
+    h.requests.push(request(1, "inkling", 0));
+    assert!(h.tick(0).withheld.is_empty());
+    h.pins.insert(
+        d("qwen36-fast"),
+        Pin {
+            holder: "verify:v1".into(),
+            at: MIN,
+        },
+    );
+    let plan = h.tick(MIN);
+    assert_eq!(plan.withheld, [(d("inkling"), "v1".to_string())].into());
+    let Wait::Held { by } = h.wait(1) else {
+        panic!("{:?}", h.wait(1));
+    };
+    assert_eq!(by.len(), 1);
+    assert_eq!(by[0].deployment, d("qwen36-fast"));
+    h.requests.clear();
+    h.phases.insert(d("qwen36-fast"), healthy(MIN));
+    h.refused(&["sp1"]);
+    let plan = h.tick(2 * MIN);
+    assert_eq!(h.residents(), ["inkling", "qwen36-fast"]);
+    assert!(plan.stops.is_empty());
+    h.pins.clear();
+    assert!(h.tick(3 * MIN).withheld.is_empty());
+    assert!(h.residents().contains(&"inkling"));
 }
 #[test]
 fn a_pin_displaces_only_what_it_does_not_fit_beside() {

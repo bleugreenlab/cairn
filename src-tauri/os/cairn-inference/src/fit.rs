@@ -194,7 +194,11 @@ impl MachineHw {
     pub fn usable_bytes(&self) -> Result<u64, String> {
         match self.family {
             AcceleratorFamily::Apple => match self.wired_limit {
-                Some(limit) => Ok(limit.min(self.memory_bytes())),
+                // WHY: Metal's limit is what the GPU may wire, which an operator can raise
+                // past what macOS itself needs to keep running.
+                Some(limit) => {
+                    Ok(limit.min((self.memory_bytes() as f64 * UNIFIED_USABLE) as u64))
+                }
                 None => Err(format!(
                     "{name} reports no Metal working set (recommendedMaxWorkingSetSize), so how much of its memory its GPU may wire is unknown and the fit does not guess it; update {name}'s executor so it reports one, then try again",
                     name = self.name
@@ -1172,6 +1176,19 @@ mod tests {
         let predicted = fit(&model, 14 * GIB, &pool).unwrap();
         assert_eq!(predicted.machines, 1);
         assert!(predicted.per_machine_bytes <= 19_069_665_280);
+    }
+
+    #[test]
+    fn a_raised_wired_limit_still_leaves_macos_its_share() {
+        let mut pool = studio();
+        pool.machines[0].wired_limit = Some(240 * GIB);
+        let usable = pool.machines[0].usable_bytes().unwrap();
+        assert_eq!(usable, (256.0 * GIB as f64 * UNIFIED_USABLE) as u64);
+        let model = Model::named("m");
+        let predicted = fit(&model, 204 * GIB, &pool).unwrap();
+        assert!(predicted.per_machine_bytes <= usable);
+        let why = fit(&model, 215 * GIB, &pool).unwrap_err();
+        assert!(why.contains("217.6 GiB to give"), "{why}");
     }
 
     #[test]

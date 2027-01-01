@@ -191,6 +191,17 @@ pub async fn by_hand(
                 ))
             }
         };
+        let pins = store::load_pins(db).await?;
+        if let Some((resident, verification)) =
+            rules::verifying_on(&id, &acquirable.machines, &book.state.residents, |other| {
+                pins.get(other).map(|stored| stored.pin.holder.as_str())
+            })
+        {
+            return Err(format!(
+                "Cairn cannot start {id}: {}",
+                held_by_verification(&resident.model, verification)
+            ));
+        }
         let beside: Vec<&rules::Resident> = book
             .state
             .residents
@@ -199,13 +210,11 @@ pub async fn by_hand(
             .collect();
         if !beside.is_empty() {
             let history = load_history(db).await?;
-            let phases = deployment_phases(db).await?;
             let ids = beside
                 .iter()
                 .map(|r| &r.deployment)
                 .chain(std::iter::once(&id));
-            let (needs, capacity) =
-                memory_of(&inventory, ids, &history, &host.heads().readings(), &phases);
+            let (needs, capacity) = memory_of(&inventory, ids, &history, &host.heads().readings());
             let others: Vec<(&DeploymentId, &BTreeSet<String>)> = beside
                 .iter()
                 .map(|r| (&r.deployment, &r.machines))

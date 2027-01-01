@@ -575,6 +575,16 @@ fn phase_summary(view: &InferenceView, id: &DeploymentId) -> String {
         DeploymentPhase::Reserving {
             since_ms,
             waiting_on,
+            withheld: true,
+        } => format!(
+            "chosen {} and withheld: {}",
+            at(view, *since_ms),
+            waiting_on.as_deref().unwrap_or("a verification is running")
+        ),
+        DeploymentPhase::Reserving {
+            since_ms,
+            waiting_on,
+            withheld: false,
         } => format!(
             "reserving since {}: placement holds its footprint's room and has not sent the start yet{}",
             at(view, *since_ms),
@@ -874,6 +884,11 @@ pub(crate) fn render_deployment(
 fn phase_label(phase: Option<&DeploymentPhase>) -> String {
     match phase {
         None => "chosen; the start is being asked for".to_string(),
+        Some(DeploymentPhase::Reserving {
+            waiting_on: Some(on),
+            withheld,
+            ..
+        }) if *withheld => format!("withheld: {on}"),
         Some(DeploymentPhase::Reserving {
             waiting_on: Some(on),
             ..

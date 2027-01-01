@@ -6,6 +6,7 @@ use cairn_inference::{DeploymentId, Inventory};
 use cairn_models_types::catalog::VerbKind;
 use serde::{Deserialize, Serialize};
 
+use super::pins::verification_holding;
 use super::requests::{Hold, HoldCause, Request, RequestId, RequestState, Wait};
 use super::settings::{relative, EffectiveSettings, Ms};
 use crate::pools::{Pool, PoolKey};
@@ -511,6 +512,7 @@ pub struct Plan {
     pub starts: Vec<DeploymentId>,
     pub holds: BTreeMap<DeploymentId, Option<Hold>>,
     pub evictable_at: BTreeMap<DeploymentId, Option<Ms>>,
+    pub withheld: BTreeMap<DeploymentId, String>,
 }
 
 struct Pass<'a> {
@@ -620,6 +622,18 @@ fn idlest_first(pass: &Pass<'_>, resident: &Resident) -> (Ms, Ms, DeploymentId) 
     )
 }
 
+pub fn verifying_on<'r, 'h>(
+    id: &DeploymentId,
+    machines: &BTreeSet<String>,
+    residents: &'r BTreeMap<DeploymentId, Resident>,
+    holder: impl Fn(&DeploymentId) -> Option<&'h str>,
+) -> Option<(&'r Resident, &'h str)> {
+    residents
+        .values()
+        .filter(|r| &r.deployment != id && !r.machines.is_disjoint(machines))
+        .find_map(|r| Some((r, verification_holding(holder(&r.deployment)?)?)))
+}
+
 fn displaced(
     pass: &Pass<'_>,
     residents: &BTreeMap<DeploymentId, Resident>,
@@ -627,6 +641,14 @@ fn displaced(
     may_go: impl Fn(&Resident) -> bool,
 ) -> Option<Vec<DeploymentId>> {
     let id = &acquirable.deployment;
+    // WHY: a load beside a verification changes the speed and peak memory it is measuring.
+    if verifying_on(id, &acquirable.machines, residents, |other| {
+        pass.input.pins.get(other).map(|pin| pin.holder.as_str())
+    })
+    .is_some()
+    {
+        return None;
+    }
     let mut staying: Vec<&Resident> = residents
         .values()
         .filter(|r| &r.deployment != id && !r.machines.is_disjoint(&acquirable.machines))
@@ -919,6 +941,26 @@ pub fn plan_with_workspace_fence(
         residents.insert(id.clone(), resident);
     }
 
+    // WHY: a start by hand is recorded only as its resident, so a neighbour that has yet
+    // to load is kept and its launch withheld, never released.
+    let holder = |id: &DeploymentId| input.pins.get(id).map(|pin| pin.holder.as_str());
+    let withheld: BTreeMap<DeploymentId, String> = residents
+        .values()
+        .filter(|r| {
+            holder(&r.deployment)
+                .and_then(verification_holding)
+                .is_none()
+                && !matches!(
+                    phase(&r.deployment),
+                    Some(Phase::Starting { .. } | Phase::Healthy { .. } | Phase::Stopping { .. })
+                )
+        })
+        .filter_map(|r| {
+            let (_, verification) = verifying_on(&r.deployment, &r.machines, &residents, holder)?;
+            Some((r.deployment.clone(), verification.to_string()))
+        })
+        .collect();
+
     let mut reserved: BTreeMap<String, RequestId> = BTreeMap::new();
     let mut considered = BTreeSet::new();
     for request in &waiting {
@@ -983,7 +1025,11 @@ pub fn plan_with_workspace_fence(
             }
             if let Some(idlest) = residents
                 .values()
-                .filter(|r| r.machines.contains(machine) && pass.hold(r).is_none())
+                .filter(|r| {
+                    r.machines.contains(machine)
+                        && pass.hold(r).is_none()
+                        && !withheld.contains_key(&r.deployment)
+                })
                 .min_by_key(|r| idlest_first(&pass, r))
             {
                 chosen.insert(idlest.deployment.clone());
@@ -1112,6 +1158,14 @@ pub fn plan_with_workspace_fence(
             .unwrap_or_default();
         let wait = if let Some(resident) = residents.get(id) {
             match phase(id) {
+                _ if withheld.contains_key(id) => Wait::Held {
+                    by: pass.holds(residents.values().filter(|r| {
+                        !r.machines.is_disjoint(&needs)
+                            && holder(&r.deployment)
+                                .and_then(verification_holding)
+                                .is_some()
+                    })),
+                },
                 Some(Phase::Healthy { .. }) => {
                     settled.push((request.id, RequestState::Ready { at: now }));
                     continue;
@@ -1126,6 +1180,7 @@ pub fn plan_with_workspace_fence(
                 Some(Phase::Reserving {
                     since_ms,
                     waiting_on,
+                    ..
                 }) => Wait::Fitting {
                     since: *since_ms,
                     waiting_on: waiting_on.clone(),
@@ -1228,6 +1283,7 @@ pub fn plan_with_workspace_fence(
         starts,
         holds,
         evictable_at,
+        withheld,
     }
 }
 

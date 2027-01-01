@@ -84,6 +84,7 @@ impl FakeHeads {
                 gpu_allocated_bytes: Some(allocated_gib << 30),
                 engines: Measurement::default(),
                 free_bytes: Some(free_gib << 30),
+                owed_bytes: 0,
                 free_is_host_memory: true,
                 capacity_limited: false,
                 total_bytes: Some(SPARK_TOTAL_GIB << 30),
@@ -94,6 +95,10 @@ impl FakeHeads {
     pub fn usable(&self, name: &str, gib: u64) {
         let mut readings = self.readings.lock().unwrap();
         readings.get_mut(name).expect("attached first").usable_bytes = Some(gib << 30);
+    }
+    pub fn owe(&self, name: &str, gib: u64) {
+        let mut readings = self.readings.lock().unwrap();
+        readings.get_mut(name).expect("attached first").owed_bytes = gib << 30;
     }
     pub fn detach(&self, name: &str) {
         self.readings.lock().unwrap().remove(name);
@@ -123,6 +128,7 @@ impl FakeHeads {
                 attempt_id: format!("{request_id}-a"),
                 restartable,
                 resident_bytes: Some(resident_gib << 30),
+                owed_bytes: 0,
                 preempted: false,
             });
     }

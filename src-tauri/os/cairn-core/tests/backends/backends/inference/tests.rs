@@ -543,6 +543,7 @@ fn catalog_availability_tracks_residents_stops_and_loading_without_discovery_ref
             Some(Phase::Reserving {
                 since_ms: 2_000,
                 waiting_on: None,
+                withheld: false,
             }),
             json!({"state":"loading", "pool":"sparks", "expectedLoadMs":1211000, "elapsedMs":60000}),
         ),

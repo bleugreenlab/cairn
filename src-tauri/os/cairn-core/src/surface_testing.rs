@@ -307,6 +307,16 @@ impl DeploymentControl for InferenceTripwire {
         tripped("inference", "note_waiting")
     }
 
+    fn note_withheld<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a DeploymentId,
+        _: String,
+        _: i64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        tripped("inference", "note_withheld")
+    }
+
     fn refuse<'a>(
         &'a self,
         _: &'a LocalDb,

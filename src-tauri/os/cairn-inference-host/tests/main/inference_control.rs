@@ -284,6 +284,7 @@ fn load_peak_is_reserved_until_healthy() {
         Phase::Reserving {
             since_ms: 0,
             waiting_on: None,
+            withheld: false,
         },
         Phase::Starting {
             since_ms: 0,
@@ -1035,7 +1036,8 @@ async fn a_reserving_start_records_what_it_waits_on_and_gives_up_at_its_bound() 
         phase(&db, DSV4F).await,
         Phase::Reserving {
             since_ms: 1_000,
-            waiting_on: Some("memory: bginf-sp2 has 20.0 GiB free and needs 100.0 GiB".into())
+            waiting_on: Some("memory: bginf-sp2 has 20.0 GiB free and needs 100.0 GiB".into()),
+            withheld: false,
         }
     );
     tick(&db, &heads, &mut probes, 3_000).await.unwrap();

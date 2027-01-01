@@ -32,6 +32,13 @@ pub trait DeploymentControl: Send + Sync {
         on: String,
         now_ms: i64,
     ) -> BoxFuture<'a, Result<(), String>>;
+    fn note_withheld<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        id: &'a DeploymentId,
+        on: String,
+        now_ms: i64,
+    ) -> BoxFuture<'a, Result<(), String>>;
     fn refuse<'a>(
         &'a self,
         db: &'a LocalDb,

@@ -136,8 +136,14 @@ pub async fn pin_inner(
                         .is_err()
             })
     };
+    let verified_beside = |other: &DeploymentId, holder: &str| {
+        verification_holding(holder).is_some()
+            && catalog
+                .get(other)
+                .is_some_and(|a| !a.machines.is_disjoint(&chosen.machines))
+    };
     for (other, stored) in &pins {
-        if !in_the_way(other) {
+        if !in_the_way(other) && !verified_beside(other, &stored.pin.holder) {
             continue;
         }
         if stored.pin.holder != holder && !outrank {

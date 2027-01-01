@@ -210,7 +210,9 @@ fn model_resident_rejection(
 }
 
 use crate::connection::executor_public_name;
-use cairn_common::executor_protocol::{DeploymentPhaseReport, MACHINE_READING_STALE_AFTER_MS};
+use cairn_common::executor_protocol::{
+    DeploymentPhaseReport, LiveUsageSubject, OwingWork, MACHINE_READING_STALE_AFTER_MS,
+};
 use cairn_common::wire_vocabulary::CellPriority;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::mpsc;
@@ -221,6 +223,7 @@ pub struct RunningBatch {
     pub attempt_id: String,
     pub restartable: bool,
     pub resident_bytes: Option<u64>,
+    pub owed_bytes: u64,
     pub preempted: bool,
 }
 
@@ -259,6 +262,23 @@ impl<H> crate::runtime::FleetRuntime<H> {
                                 <= MACHINE_READING_STALE_AFTER_MS
                         })
                         .and_then(|sample| sample.resident_bytes),
+                    owed_bytes: entry
+                        .health
+                        .admission
+                        .owing
+                        .iter()
+                        .filter(|row| {
+                            matches!(
+                                &row.subject,
+                                LiveUsageSubject::Command {
+                                    request_id,
+                                    attempt_id,
+                                } if *request_id == request.request_id
+                                    && *attempt_id == request.attempt_id
+                            )
+                        })
+                        .map(OwingWork::owed_bytes)
+                        .sum(),
                     preempted: causes
                         .preempted(&(request.request_id.clone(), request.attempt_id.clone())),
                     request_id: request.request_id,

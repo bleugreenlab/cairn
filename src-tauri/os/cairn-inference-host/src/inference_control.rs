@@ -467,6 +467,26 @@ pub async fn note_waiting(
     .map(|_| ())
 }
 
+pub(crate) async fn note_withheld(
+    db: &LocalDb,
+    id: &DeploymentId,
+    on: String,
+    now_ms: i64,
+) -> Result<(), String> {
+    let inventory = load_inventory(db).await?;
+    apply(
+        db,
+        &inventory,
+        id,
+        Observation::Withheld { on },
+        Matching::Any,
+        None,
+        now_ms,
+    )
+    .await
+    .map(|_| ())
+}
+
 pub(crate) async fn refuse(
     db: &LocalDb,
     id: &DeploymentId,

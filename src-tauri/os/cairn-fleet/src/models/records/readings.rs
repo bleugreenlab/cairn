@@ -22,6 +22,7 @@ pub struct MachineReading {
     pub gpu_allocated_bytes: Option<u64>,
     pub engines: Measurement<Vec<EngineMemoryReading>>,
     pub free_bytes: Option<u64>,
+    pub owed_bytes: u64,
     pub free_is_host_memory: bool,
     pub capacity_limited: bool,
     pub total_bytes: Option<u64>,
@@ -59,6 +60,10 @@ impl MachineReading {
             free_is_host_memory: discrete_free.is_none(),
             capacity_limited: false,
             free_bytes: discrete_free.or(host_free),
+            owed_bytes: match discrete_free {
+                Some(_) => 0,
+                None => snapshot.admission.owed_memory_bytes.unwrap_or(0),
+            },
             total_bytes: discrete_total.or(host_total),
             usable_bytes: reported_hardware(
                 &cairn_inference::MachineName::from(snapshot.public_name.as_str()),
@@ -79,6 +84,12 @@ impl MachineReading {
             .value()?
             .iter()
             .find(|engine| engine.name == name)
+    }
+
+    pub fn engine_peak(&self, deployment: &DeploymentId) -> Option<u64> {
+        let engine = self.engine_of(deployment)?;
+        engine.complete_bytes()?;
+        engine.peak_bytes
     }
 
     pub fn engine_identity(&self, deployment: &DeploymentId) -> Option<EngineIdentity> {
@@ -233,7 +244,9 @@ impl Heads for Fleet {
                     .filter(|_| reading.free_is_host_memory)
                 {
                     reading.capacity_limited = true;
+                    // WHY: a leased machine's remaining bytes already leave out what is owed.
                     reading.free_bytes = capacity.remaining_bytes;
+                    reading.owed_bytes = 0;
                     reading.usable_bytes = reading
                         .usable_bytes
                         .zip(capacity.ceiling_bytes)

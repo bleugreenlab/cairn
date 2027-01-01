@@ -61,7 +61,6 @@ pub(crate) fn memory_of<'i>(
     ids: impl IntoIterator<Item = &'i DeploymentId>,
     history: &BTreeMap<DeploymentId, Vec<LoadRow>>,
     readings: &BTreeMap<String, MachineReading>,
-    phases: &BTreeMap<DeploymentId, Phase>,
 ) -> (
     BTreeMap<DeploymentId, BTreeMap<String, u64>>,
     BTreeMap<String, u64>,
@@ -69,8 +68,18 @@ pub(crate) fn memory_of<'i>(
     let needs = ids
         .into_iter()
         .filter_map(|id| {
-            let need = need_of(inventory, id, history, readings, phases.get(id)).ok()?;
-            Some((id.clone(), need.per_machine))
+            // WHY: a healthy engine returns to its peak under load, so its settled footprint
+            // understates what a neighbour must leave it.
+            let mut need = need_of(inventory, id, history, readings, None)
+                .ok()?
+                .per_machine;
+            for (machine, bytes) in &mut need {
+                let peak = readings
+                    .get(machine)
+                    .and_then(|reading| reading.engine_peak(id));
+                *bytes = (*bytes).max(peak.unwrap_or(0));
+            }
+            Some((id.clone(), need))
         })
         .collect();
     let capacity = readings
@@ -99,6 +108,9 @@ pub(crate) fn machine_residents(
     let mut by_machine: HashMap<String, Vec<MachineModelResident>> = HashMap::new();
     for resident in state.residents.values() {
         let id = &resident.deployment;
+        if plan.withheld.contains_key(id) {
+            continue;
+        }
         let hold = holds.get(id);
         for machine in &resident.machines {
             by_machine
@@ -149,6 +161,7 @@ pub(crate) async fn drive(
     readings: &BTreeMap<String, MachineReading>,
     now: Ms,
     workspace_fence: &BTreeSet<String>,
+    withheld: &BTreeMap<DeploymentId, String>,
 ) {
     let heads = host.heads();
     let mut held_back: BTreeMap<String, u64> = BTreeMap::new();
@@ -191,9 +204,24 @@ pub(crate) async fn drive(
     reserving.sort_by_key(|r| (r.chosen_at, r.deployment.clone()));
     for resident in reserving {
         let id = &resident.deployment;
-        let Some(Phase::Reserving { since_ms, .. }) = phases.get(id) else {
+        let Some(Phase::Reserving {
+            since_ms,
+            withheld: was_withheld,
+            ..
+        }) = phases.get(id)
+        else {
             continue;
         };
+        let fitting_since = if *was_withheld { now } else { *since_ms };
+        if let Some(verification) = withheld.get(id) {
+            let on = format!(
+                "verification {verification} is measuring a model on its machines; this start goes on once that ends"
+            );
+            if let Err(error) = host.inference().note_withheld(db, id, on, now).await {
+                log::warn!("models: could not withhold {id}'s start: {error}");
+            }
+            continue;
+        }
         let Some(deployment) = inventory.deployments.get(id) else {
             continue;
         };
@@ -226,6 +254,7 @@ pub(crate) async fn drive(
                                         held_back.get(machine).copied().unwrap_or(0),
                                     )
                                 }),
+                                owed_bytes: reading.map_or(0, |r| r.owed_bytes),
                                 need_bytes: need.per_machine.get(machine).copied(),
                             },
                             shared_with_batches: reading.is_some_and(|r| r.free_is_host_memory),
@@ -235,7 +264,7 @@ pub(crate) async fn drive(
                     )
                 })
                 .collect();
-            match drain(&gang, need.predicted(), *since_ms, now) {
+            match drain(&gang, need.predicted(), fitting_since, now) {
                 Drain::Start => None,
                 Drain::Wait(on) => Some(on),
                 Drain::Preempt { batches, waiting } => {
@@ -352,7 +381,7 @@ pub(crate) async fn pass_locked(
         .iter()
         .map(|(id, stored)| (id.clone(), stored.pin.clone()))
         .collect();
-    let (weighed, capacity) = memory_of(&inventory, catalog.keys(), &history, &readings, &phases);
+    let (weighed, capacity) = memory_of(&inventory, catalog.keys(), &history, &readings);
     let held: BTreeSet<String> = book.held.keys().cloned().collect();
     let plan = rules::plan_with_workspace_fence(
         &book.state,
@@ -431,6 +460,7 @@ pub(crate) async fn pass_locked(
         &readings,
         now,
         &book.workspace_fence,
+        &plan.withheld,
     )
     .await;
     let phases = deployment_phases(db).await?;

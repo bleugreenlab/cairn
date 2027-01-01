@@ -548,6 +548,331 @@ mod host {
         );
     }
 
+    const DEEPSEEK_SETTLED: u64 = 218_211_280_232;
+    const DEEPSEEK_PEAK: u64 = 225_343_778_216;
+    const EMBED: &str = "nemotron-embed";
+
+    async fn mac_load(db: &LocalDb, deployment: &str, settled: u64, peak: Option<u64>) {
+        let on = |bytes: u64| format!("{{\"{SP1}\":{bytes}}}");
+        db.execute(
+            "INSERT INTO inference_deployment_loads
+               (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms,
+                footprint_json, footprint_source, peak_json)
+             VALUES (?1, ?1, 0, 1, 'healthy', 54000, ?2, 'engine_tree', ?3)",
+            params![deployment, on(settled), peak.map(on)],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn become_healthy(db: &LocalDb, deployment: &str) {
+        let healthy = Phase::Healthy {
+            since_ms: 1_500,
+            load_ms: None,
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO inference_deployment_state
+               (deployment_id, phase_json, command_id, updated_at)
+             VALUES (?1, ?2, NULL, 1500)",
+            params![deployment, serde_json::to_string(&healthy).unwrap()],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn busy_mac(name: &str, recorded_peak: Option<u64>) -> (LocalDb, FakeHost) {
+        use cairn_fleet::models::records::testing::deployment;
+        use cairn_inference::fit::{Arch, HwMemory, MachineHw};
+        use cairn_inference::AcceleratorFamily;
+
+        let db = sparks_db(name).await;
+        let bodies = [
+            (
+                "inference_models",
+                serde_json::to_string(&cairn_inference::Model::named(EMBED)).unwrap(),
+            ),
+            (
+                "inference_profiles",
+                serde_json::to_string(&profile(EMBED, 1)).unwrap(),
+            ),
+            (
+                "inference_deployments",
+                serde_json::to_string(&cairn_inference::Deployment {
+                    api_port: 8_002,
+                    ..deployment(EMBED, &[SP1])
+                })
+                .unwrap(),
+            ),
+            (
+                "inference_deployments",
+                serde_json::to_string(&cairn_inference::Deployment {
+                    api_port: 8_003,
+                    profile: QWEN.into(),
+                    ..deployment("deepseek-v41", &[SP1])
+                })
+                .unwrap(),
+            ),
+        ];
+        for ((table, body), id) in bodies.iter().zip([EMBED, EMBED, EMBED, "deepseek-v41"]) {
+            db.execute(
+                format!(
+                    "INSERT INTO {table} (id, source, body_json, created_at, updated_at)
+                     VALUES (?1, 'cairn', ?2, 0, 0)"
+                ),
+                params![id, body.clone()],
+            )
+            .await
+            .unwrap();
+        }
+        mac_load(&db, "deepseek-v41", DEEPSEEK_SETTLED, recorded_peak).await;
+        mac_load(&db, EMBED, 2_911_734_808, Some(3_233_991_704)).await;
+        mac_load(&db, QWEN, 27 * GIB, None).await;
+        let host = sparks();
+        host.heads.attach(SP1, 240, 0);
+        host.heads.attach(SP2, 110, 0);
+        let mac = MachineHw {
+            name: SP1.into(),
+            family: AcceleratorFamily::Apple,
+            gpu: "Apple M5 Ultra".into(),
+            memory: HwMemory::Unified { total: 256 * GIB },
+            arch: Arch::Aarch64,
+            wired_limit: Some(240 * GIB),
+        };
+        host.heads
+            .readings
+            .lock()
+            .unwrap()
+            .get_mut(SP1)
+            .unwrap()
+            .usable_bytes = Some(mac.usable_bytes().unwrap());
+        for id in ["deepseek-v41", EMBED] {
+            by_hand(&db, &host, id, "operator", true, 1_000)
+                .await
+                .unwrap();
+            become_healthy(&db, id).await;
+        }
+        pass(&db, &host, 2_000).await.unwrap();
+        assert_eq!(host.models.book.lock().await.state.residents.len(), 2);
+        (db, host)
+    }
+
+    #[tokio::test]
+    async fn a_mac_keeps_a_large_model_and_an_embedder_and_refuses_a_third_beside_them() {
+        let (db, host) = busy_mac("models-host-mac", Some(DEEPSEEK_PEAK)).await;
+        let published = host.published.lock().unwrap()[SP1].clone();
+        let held = |id: &str| {
+            published
+                .iter()
+                .find(|r| r.deployment == id)
+                .unwrap()
+                .held_bytes
+        };
+        assert_eq!(
+            held("deepseek-v41"),
+            Some(DEEPSEEK_SETTLED),
+            "batches see what a healthy model holds, not its peak"
+        );
+        let refused = by_hand(&db, &host, QWEN, "operator", true, 3_000)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains(
+                "needs 27.0 GiB beside deepseek-v41, nemotron-embed holding 212.9 GiB, more than the 217.6 GiB models may take there"
+            ),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peak_its_engine_reaches_after_the_load_was_recorded_still_counts() {
+        use cairn_common::executor_protocol::EngineMemoryState;
+        use cairn_fleet::models::records::testing::engine;
+
+        let (db, host) = busy_mac("models-host-live-peak", None).await;
+        let mut live = engine(
+            "deepseek-v41",
+            EngineMemoryState::Complete,
+            Some(DEEPSEEK_SETTLED),
+        );
+        live.peak_bytes = Some(DEEPSEEK_PEAK);
+        host.heads.apple(SP1, vec![live]);
+        let refused = by_hand(&db, &host, QWEN, "operator", true, 3_000)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("holding 212.9 GiB"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_for_memory_running_builds_are_still_owed() {
+        let db = sparks_db("models-host-owed").await;
+        settled_footprint(&db, QWEN, &[SP1], 90).await;
+        let host = sparks();
+        host.heads.attach(SP1, 100, 0);
+        host.heads.attach(SP2, 110, 0);
+        host.heads.run(SP1, "compile", true, 15);
+        host.heads.owe(SP1, 40);
+        by_hand(&db, &host, QWEN, "operator", true, 1_000)
+            .await
+            .unwrap();
+        let past = 1_000 + (cairn_fleet::models::room::DRAIN_BOUND_SECS as i64) * 1_000;
+        pass(&db, &host, past).await.unwrap();
+        assert!(host.heads.starts().is_empty());
+        assert!(host.heads.preempted.lock().unwrap().is_empty());
+        host.heads.owe(SP1, 0);
+        pass(&db, &host, past + 5_000).await.unwrap();
+        assert_eq!(host.heads.starts(), [QWEN]);
+    }
+
+    #[tokio::test]
+    async fn a_start_or_pin_beside_a_verification_is_refused_naming_it() {
+        let db = sparks_db("models-host-verifying").await;
+        settled_footprint(&db, DSV4F, &[SP1, SP2], 40).await;
+        settled_footprint(&db, QWEN, &[SP1], 20).await;
+        let host = sparks();
+        for machine in [SP1, SP2] {
+            host.heads.attach(machine, 110, 0);
+            host.heads.usable(machine, 100);
+        }
+        pin_with(
+            &db,
+            &host,
+            PinTarget::Deployment(DSV4F.into()),
+            "verify:v1",
+            1_000,
+        )
+        .await
+        .unwrap();
+        let started = by_hand(&db, &host, QWEN, "operator", true, 2_000)
+            .await
+            .unwrap_err();
+        let qwen = || PinTarget::Deployment(QWEN.into());
+        let pinned = pin_with(&db, &host, qwen(), "agent", 2_000)
+            .await
+            .unwrap_err();
+        for refused in [started, pinned] {
+            assert!(refused.contains("held by verification v1"), "{refused}");
+        }
+        pin_inner(&db, &host, qwen(), "operator", true, 3_000)
+            .await
+            .unwrap();
+        let pins = store::load_pins(&db).await.unwrap();
+        assert_eq!(
+            pins[&DeploymentId::from(DSV4F)].pin.holder,
+            "verify:v1",
+            "an outranking pin that fits leaves the verification running"
+        );
+        let residents = |host: &FakeHost| {
+            host.models
+                .book
+                .try_lock()
+                .unwrap()
+                .state
+                .residents
+                .contains_key(&DeploymentId::from(QWEN))
+        };
+        assert!(!residents(&host));
+        release_with(
+            &db,
+            &host,
+            PinTarget::Deployment(DSV4F.into()),
+            "verify:v1",
+            false,
+            4_000,
+        )
+        .await
+        .unwrap();
+        assert!(residents(&host), "placed once the verification ends");
+    }
+
+    #[tokio::test]
+    async fn a_requested_start_waits_out_a_verification_and_then_goes() {
+        waits_out_a_verification("models-host-withheld-request", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_by_hand_waits_out_a_verification_and_then_goes() {
+        waits_out_a_verification("models-host-withheld-by-hand", true).await;
+    }
+
+    async fn waits_out_a_verification(name: &str, started_by_hand: bool) {
+        let db = sparks_db(name).await;
+        settled_footprint(&db, DSV4F, &[SP1, SP2], 40).await;
+        settled_footprint(&db, QWEN, &[SP1], 20).await;
+        let host = sparks();
+        for (machine, free) in [(SP1, 10), (SP2, 110)] {
+            host.heads.attach(machine, free, 0);
+            host.heads.usable(machine, 100);
+        }
+        if started_by_hand {
+            by_hand(&db, &host, QWEN, "operator", true, 1_000)
+                .await
+                .unwrap();
+        } else {
+            request_with(&db, &host, QWEN, None, "agent-1", None, 1_000)
+                .await
+                .unwrap();
+        }
+        let publishes_qwen = || {
+            host.published.lock().unwrap()[SP1]
+                .iter()
+                .any(|r| r.deployment == QWEN)
+        };
+        assert_eq!(phase(&db, QWEN).await.label(), "reserving");
+        assert!(publishes_qwen());
+        pin_with(
+            &db,
+            &host,
+            PinTarget::Deployment(DSV4F.into()),
+            "verify:v1",
+            2_000,
+        )
+        .await
+        .unwrap();
+
+        host.heads.attach(SP1, 110, 0);
+        host.heads.usable(SP1, 100);
+        pass(&db, &host, 3_000).await.unwrap();
+        become_healthy(&db, DSV4F).await;
+        let later = 3_000 + 20 * 60_000;
+        cairn_inference_host::inference_control::tick(
+            &db,
+            &host.heads,
+            &mut Default::default(),
+            later,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            phase(&db, QWEN).await.label(),
+            "reserving",
+            "its time limit does not run, even with no placement pass since"
+        );
+        pass(&db, &host, later).await.unwrap();
+        assert_eq!(host.heads.starts(), [DSV4F]);
+        let Phase::Reserving {
+            waiting_on,
+            withheld: true,
+            ..
+        } = phase(&db, QWEN).await
+        else {
+            panic!("the start is kept, not dropped");
+        };
+        assert!(waiting_on.unwrap().contains("verification v1"));
+        assert!(!publishes_qwen(), "it holds no room back from batches");
+
+        release_with(
+            &db,
+            &host,
+            PinTarget::Deployment(DSV4F.into()),
+            "verify:v1",
+            false,
+            3_000 + 21 * 60_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(host.heads.starts(), [DSV4F, QWEN]);
+    }
+
     #[tokio::test]
     async fn the_operator_outranks_another_pin_and_unload_takes_a_model_down() {
         let db = sparks_db("models-host-operator").await;

@@ -175,15 +175,14 @@ fn load_peak(
     deployment: &Deployment,
     readings: &BTreeMap<String, MachineReading>,
 ) -> Option<BTreeMap<String, u64>> {
-    let name = cairn_inference::render::container_name(deployment.id.as_str(), 0);
     deployment
         .machines
         .iter()
         .map(|machine| {
-            let engines = readings.get(machine.as_str())?.engines.value()?;
-            let engine = engines.iter().find(|engine| engine.name == name)?;
-            engine.complete_bytes()?;
-            Some((machine.as_str().to_string(), engine.peak_bytes?))
+            let peak = readings
+                .get(machine.as_str())?
+                .engine_peak(&deployment.id)?;
+            Some((machine.as_str().to_string(), peak))
         })
         .collect()
 }

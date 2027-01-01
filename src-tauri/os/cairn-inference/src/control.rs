@@ -25,6 +25,8 @@ pub enum Phase {
         since_ms: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiting_on: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        withheld: bool,
     },
     Starting {
         since_ms: i64,
@@ -149,6 +151,7 @@ pub fn request(current: Option<&Phase>, request: Request, now_ms: i64) -> Result
             Ok(Phase::Reserving {
                 since_ms: now_ms,
                 waiting_on: None,
+                withheld: false,
             })
         }
         (Request::Start, Some(Phase::Reserving { .. } | Phase::Starting { .. })) => {
@@ -187,6 +190,7 @@ pub enum Observation {
     Probed { healthy: bool },
     Lost { reason: String },
     Waiting { on: String },
+    Withheld { on: String },
     Overdue { reason: String },
 }
 
@@ -202,13 +206,30 @@ pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option
             Phase::Reserving {
                 since_ms,
                 waiting_on,
+                withheld,
             },
             O::Waiting { on },
         ) => {
-            let changed = waiting_on.as_deref() != Some(on.as_str());
+            let changed = *withheld || waiting_on.as_deref() != Some(on.as_str());
+            changed.then_some(Phase::Reserving {
+                since_ms: if *withheld { now_ms } else { *since_ms },
+                waiting_on: Some(on),
+                withheld: false,
+            })
+        }
+        (
+            Phase::Reserving {
+                since_ms,
+                waiting_on,
+                withheld,
+            },
+            O::Withheld { on },
+        ) => {
+            let changed = !*withheld || waiting_on.as_deref() != Some(on.as_str());
             changed.then_some(Phase::Reserving {
                 since_ms: *since_ms,
                 waiting_on: Some(on),
+                withheld: true,
             })
         }
         (
@@ -389,6 +410,7 @@ pub fn overdue(phase: &Phase, now_ms: i64) -> Option<String> {
         Phase::Reserving {
             since_ms,
             waiting_on,
+            withheld: false,
         } if elapsed_s(*since_ms) > FIT_WAIT_SECS => Some(format!(
             "the start was not sent within {} minutes{}",
             FIT_WAIT_SECS / 60,
@@ -465,6 +487,7 @@ mod tests {
         Phase::Reserving {
             since_ms: T0,
             waiting_on: None,
+            withheld: false,
         }
     }
 
@@ -918,6 +941,41 @@ mod tests {
     }
 
     #[test]
+    fn a_withheld_start_is_not_timed_until_it_may_go() {
+        let withheld = |from: &Phase, now| {
+            observe(
+                from,
+                Observation::Withheld {
+                    on: "verification v1".into(),
+                },
+                now,
+            )
+        };
+        let held = withheld(&reserving(), T0 + 1_000).unwrap();
+        assert_eq!(withheld(&held, T0 + 6_000), None, "written once");
+        let bound = (FIT_WAIT_SECS as i64 + 1) * 1_000;
+        let late = T0 + 100 * bound;
+        let stored: Phase = serde_json::from_str(&serde_json::to_string(&held).unwrap()).unwrap();
+        assert_eq!(
+            overdue(&stored, late),
+            None,
+            "however long nothing touches it"
+        );
+        let resumed = observe(
+            &stored,
+            Observation::Waiting {
+                on: "memory".into(),
+            },
+            late,
+        )
+        .unwrap();
+        assert_eq!(resumed.since_ms(), late, "its limit starts here");
+        assert_eq!(overdue(&resumed, late + 1_000), None);
+        assert!(overdue(&resumed, late + bound).is_some());
+        assert_eq!(withheld(&starting(), late), None);
+    }
+
+    #[test]
     fn every_command_in_flight_is_bounded() {
         let s = 1_000;
         assert_eq!(overdue(&reserving(), T0 + (FIT_WAIT_SECS as i64) * s), None);
@@ -925,6 +983,7 @@ mod tests {
             &Phase::Reserving {
                 since_ms: T0,
                 waiting_on: Some("sp2 has 1.0 GiB free and needs 9.0 GiB".into()),
+                withheld: false,
             },
             T0 + (FIT_WAIT_SECS as i64 + 1) * s,
         )

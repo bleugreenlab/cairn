@@ -15,10 +15,11 @@ pub const DRAIN_BOUND_SECS: u64 = 300;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Room {
     pub free_bytes: Option<u64>,
+    pub owed_bytes: u64,
     pub need_bytes: Option<u64>,
 }
 
-pub type Shortfall = (String, Option<u64>, Option<u64>);
+pub type Shortfall = (String, Room);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fit {
@@ -32,13 +33,19 @@ impl Fit {
             Self::Fits => "every machine has the memory it needs".into(),
             Self::Short(short) => short
                 .iter()
-                .map(|(machine, free, need)| match (free, need) {
+                .map(|(machine, room)| match (room.free_bytes, room.need_bytes) {
+                    (Some(free), Some(need)) if room.owed_bytes > 0 => format!(
+                        "{machine} has {} free, {} of it owed to work still growing there, and needs {}",
+                        gib(free),
+                        gib(room.owed_bytes),
+                        gib(need)
+                    ),
                     (Some(free), Some(need)) => {
-                        format!("{machine} has {} free and needs {}", gib(*free), gib(*need))
+                        format!("{machine} has {} free and needs {}", gib(free), gib(need))
                     }
                     (None, Some(need)) => format!(
                         "{machine}'s free memory is unmeasured; it needs {}",
-                        gib(*need)
+                        gib(need)
                     ),
                     (_, None) => format!(
                         "{machine} has not reported its memory, so its share of it is unknown"
@@ -54,8 +61,8 @@ pub fn fit(rooms: &BTreeMap<String, Room>) -> Fit {
     let short: Vec<_> = rooms
         .iter()
         .filter_map(|(machine, room)| match (room.free_bytes, room.need_bytes) {
-            (Some(free), Some(need)) if free >= need => None,
-            (free, need) => Some((machine.clone(), free, need)),
+            (Some(free), Some(need)) if free.saturating_sub(room.owed_bytes) >= need => None,
+            _ => Some((machine.clone(), *room)),
         })
         .collect();
     if short.is_empty() {
@@ -114,7 +121,7 @@ pub fn drain(
         ),
         None => format!("memory: {}", Fit::Short(short.clone()).describe()),
     };
-    if short.iter().any(|(machine, _, _)| {
+    if short.iter().any(|(machine, _)| {
         gang.get(machine)
             .is_some_and(|state| state.capacity_limited)
     }) {
@@ -135,15 +142,15 @@ pub fn drain(
     let mut chosen = Vec::new();
     let mut blocked = Vec::new();
     let mut returning = 0usize;
-    for (machine, free, need) in &short {
+    for (machine, room) in &short {
         let Some(state) = gang.get(machine) else {
             continue;
         };
-        let Some(need) = *need else {
+        let Some(need) = room.need_bytes else {
             blocked.push(format!("{machine} has not reported its memory"));
             continue;
         };
-        let Some(free) = *free else {
+        let Some(free) = room.free_bytes else {
             blocked.push(format!("{machine}'s free memory is unmeasured"));
             continue;
         };
@@ -153,7 +160,13 @@ pub fn drain(
             ));
             continue;
         }
-        let shortfall = need.saturating_sub(free);
+        if free >= need {
+            blocked.push(format!(
+                "{machine}'s measured free memory covers the need, and only what its running work is owed is in the way"
+            ));
+            continue;
+        }
+        let shortfall = need.saturating_add(room.owed_bytes).saturating_sub(free);
         let stopped: Vec<&RunningBatch> = state
             .batches
             .iter()
@@ -161,7 +174,7 @@ pub fn drain(
             .collect();
         let coming_back: u64 = stopped
             .iter()
-            .filter_map(|batch| batch.resident_bytes)
+            .map(|batch| batch.resident_bytes.unwrap_or(0) + batch.owed_bytes)
             .sum();
         if coming_back >= shortfall {
             returning += stopped.len();
@@ -175,8 +188,8 @@ pub fn drain(
             .filter_map(|batch| Some((batch, batch.resident_bytes.filter(|bytes| *bytes > 0)?)))
             .collect();
         candidates.sort_by(|(a, a_bytes), (b, b_bytes)| {
-            b_bytes
-                .cmp(a_bytes)
+            (b_bytes + b.owed_bytes)
+                .cmp(&(a_bytes + a.owed_bytes))
                 .then_with(|| a.request_id.cmp(&b.request_id))
         });
         let mut covered = 0u64;
@@ -185,7 +198,7 @@ pub fn drain(
             if covered >= remaining {
                 break;
             }
-            covered += bytes;
+            covered += bytes + batch.owed_bytes;
             here.push(PreemptionChoice {
                 machine: machine.clone(),
                 request_id: batch.request_id.clone(),
@@ -207,7 +220,7 @@ pub fn drain(
                 .filter(|batch| batch.restartable && batch.resident_bytes.is_none())
                 .count();
             blocked.push(format!(
-                "{machine} is {} short and the checks measured there hold {}; the rest is held by work that is never preempted ({} and {} unmeasured) or by memory outside batch work",
+                "{machine} is {} short and the checks measured there hold or are owed {}; the rest is held by work that is never preempted ({} and {} unmeasured) or by memory outside batch work",
                 gib(remaining),
                 gib(covered),
                 plural(turns, "agent turn"),
@@ -628,6 +641,7 @@ mod tests {
             attempt_id: format!("{id}-a"),
             restartable,
             resident_bytes: resident_gib.map(|gib| gib * GIB),
+            owed_bytes: 0,
             preempted: false,
         }
     }
@@ -636,6 +650,7 @@ mod tests {
         GangMachine {
             room: Room {
                 free_bytes: Some(free_gib * GIB),
+                owed_bytes: 0,
                 need_bytes: need_gib.map(|gib| gib * GIB),
             },
             shared_with_batches: true,
@@ -657,6 +672,7 @@ mod tests {
     fn fit_compares_each_machine_and_never_reads_unmeasured_as_room() {
         let room = |free: Option<u64>, need: Option<u64>| Room {
             free_bytes: free,
+            owed_bytes: 0,
             need_bytes: need,
         };
         let mut rooms = BTreeMap::new();
@@ -831,7 +847,7 @@ mod tests {
             panic!("preempting on sp1 alone would not let the start go");
         };
         assert!(
-            why.contains("sp2 is 40.0 GiB short and the checks measured there hold 5.0 GiB; the rest is held by work that is never preempted (1 agent turn and 0 batches unmeasured)"),
+            why.contains("sp2 is 40.0 GiB short and the checks measured there hold or are owed 5.0 GiB; the rest is held by work that is never preempted (1 agent turn and 0 batches unmeasured)"),
             "{why}"
         );
     }
@@ -854,6 +870,81 @@ mod tests {
             panic!("an unmeasured free reading preempts nothing");
         };
         assert!(why.contains("sp1's free memory is unmeasured"), "{why}");
+    }
+
+    #[test]
+    fn memory_owed_to_running_work_holds_a_start_and_alone_preempts_nothing() {
+        let mut growing = machine(217, Some(214), vec![batch("compile", true, Some(39))]);
+        growing.room.owed_bytes = 134 * GIB;
+        growing.batches[0].owed_bytes = 134 * GIB;
+        let mut studio = gang(vec![("studio", growing)]);
+        let Drain::Wait(why) = drain(&studio, None, T0, T0) else {
+            panic!("the compile still takes 134 GiB of what is free");
+        };
+        assert!(
+            why.starts_with("memory: studio has 217.0 GiB free, 134.0 GiB of it owed to work still growing there, and needs 214.0 GiB"),
+            "{why}"
+        );
+        let Drain::Wait(why) = drain(&studio, None, T0, PAST_BOUND) else {
+            panic!("no measured conflict, so nothing is preempted");
+        };
+        assert!(
+            why.contains("studio's measured free memory covers the need"),
+            "{why}"
+        );
+        studio.get_mut("studio").unwrap().room.owed_bytes = 3 * GIB;
+        assert_eq!(drain(&studio, None, T0, T0), Drain::Start);
+    }
+
+    #[test]
+    fn a_measured_shortfall_counts_what_each_check_holds_and_is_owed() {
+        let mut short = machine(
+            90,
+            Some(100),
+            vec![
+                batch("settled", true, Some(20)),
+                batch("growing", true, Some(15)),
+            ],
+        );
+        short.room.owed_bytes = 30 * GIB;
+        short.batches[1].owed_bytes = 30 * GIB;
+        let mut studio = gang(vec![("studio", short)]);
+        let Drain::Preempt { batches, .. } = drain(&studio, None, T0, PAST_BOUND) else {
+            panic!("measured free memory is short");
+        };
+        assert_eq!(
+            batches
+                .iter()
+                .map(|b| (b.request_id.as_str(), b.resident_bytes))
+                .collect::<Vec<_>>(),
+            [("growing", 15 * GIB)],
+            "stopping it returns 15 GiB and the 30 GiB it would have taken"
+        );
+        studio.get_mut("studio").unwrap().batches[1].preempted = true;
+        assert!(matches!(
+            drain(&studio, None, T0, PAST_BOUND),
+            Drain::Wait(why) if why.contains("the 1 batch already preempted")
+        ));
+    }
+
+    #[test]
+    fn owed_memory_beyond_what_is_free_still_has_to_be_covered() {
+        let mut short = machine(40, Some(50), vec![batch("check", true, Some(30))]);
+        short.room.owed_bytes = 90 * GIB;
+        short.batches[0].owed_bytes = 20 * GIB;
+        let mut studio = gang(vec![("studio", short)]);
+        let Drain::Wait(why) = drain(&studio, None, T0, PAST_BOUND) else {
+            panic!("70 GiB free with 70 GiB still owed is no room for 50");
+        };
+        assert!(why.contains("studio is 100.0 GiB short"), "{why}");
+
+        let mut other = batch("other", true, Some(10));
+        other.owed_bytes = 40 * GIB;
+        studio.get_mut("studio").unwrap().batches.push(other);
+        let Drain::Preempt { batches, .. } = drain(&studio, None, T0, PAST_BOUND) else {
+            panic!("both checks together return the 100 GiB");
+        };
+        assert_eq!(batches.len(), 2);
     }
 
     #[test]

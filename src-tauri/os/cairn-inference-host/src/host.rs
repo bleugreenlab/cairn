@@ -117,6 +117,16 @@ impl DeploymentControl for InferenceHost {
         Box::pin(inference_control::note_waiting(db, id, on, now_ms))
     }
 
+    fn note_withheld<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        id: &'a DeploymentId,
+        on: String,
+        now_ms: i64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(inference_control::note_withheld(db, id, on, now_ms))
+    }
+
     fn refuse<'a>(
         &'a self,
         db: &'a LocalDb,
