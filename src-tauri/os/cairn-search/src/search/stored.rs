@@ -1806,6 +1806,10 @@ mod tests {
                 key: "kind".into(),
                 value: "post,issue".into(),
             },
+            QueryParam {
+                key: "order".into(),
+                value: "oldest".into(),
+            },
         ];
         let kept = super::super::resource::canonical_filters(&original, true);
         let reread = params(&kept);
@@ -1817,7 +1821,19 @@ mod tests {
         };
         assert_eq!(value("thread").as_deref(), Some("50% & more"), "{kept}");
         assert_eq!(value("kind").as_deref(), Some("post,issue"), "{kept}");
+        assert_eq!(value("order").as_deref(), Some("oldest"), "{kept}");
         assert!(reread.iter().any(|p| p.key == "semantic"), "{kept}");
+        let mut asked = vec![QueryParam {
+            key: "q".into(),
+            value: "\"a b\"".into(),
+        }];
+        asked.extend(reread);
+        let afresh =
+            super::super::address::item_for(&cairn_uri::CairnResource::WorkspaceSearch, &asked)
+                .unwrap()
+                .to_json();
+        assert_eq!(afresh["order"], "oldest");
+        assert_eq!(afresh["query"], "\"a b\"");
     }
 
     #[test]

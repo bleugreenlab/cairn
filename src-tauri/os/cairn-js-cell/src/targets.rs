@@ -62,7 +62,8 @@ fn search_target(query: &str, options: Option<&Data>) -> Result<String, String> 
             }
             let value = match (key.as_str(), value) {
                 (
-                    "kind" | "since" | "until" | "issue" | "thread" | "role" | "in" | "authored",
+                    "kind" | "since" | "until" | "issue" | "thread" | "role" | "in" | "authored"
+                    | "order",
                     Data::String(s),
                 ) => s.clone(),
                 ("offset" | "limit", Data::Number(n))

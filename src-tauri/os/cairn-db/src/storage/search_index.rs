@@ -6,7 +6,7 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 
-use crate::models::{Excerpt, SearchContentType, SearchFilters};
+use crate::models::{Excerpt, SearchContentType, SearchFilters, SearchOrder};
 use crate::operator_deliveries::{self, OperatorDelivery, VISIBLE_ATTENTION_CARRIER};
 use serde_json::Value as JsonValue;
 use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
@@ -19,7 +19,7 @@ use tantivy::schema::{
     TEXT,
 };
 use tantivy::snippet::SnippetGenerator;
-use tantivy::tokenizer::{Language, RawTokenizer, Stemmer, TextAnalyzer, TokenStream};
+use tantivy::tokenizer::TokenStream;
 use tantivy::{
     DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
     SegmentReader, Term, TERMINATED,
@@ -30,13 +30,21 @@ use super::{DbError, DbResult, LocalDb, MigrationRunner, RowExt};
 pub mod backfill;
 #[cfg(test)]
 mod coverage_tests;
+mod dated;
 mod documents;
+#[cfg(test)]
+mod phrase_tests;
+mod query_text;
 mod renumber;
 
 pub use documents::{
     DocumentAddress, SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION,
 };
 use documents::{Locator, MetaChange};
+#[cfg(test)]
+use query_text::underived;
+use query_text::{commit_id, identifier, split_quoted, unit_forms, Stems};
+pub use query_text::{quotes_phrase, without_quotes};
 
 const DRAIN_BATCH: usize = 2000;
 
@@ -54,18 +62,11 @@ const DISTINCTIVE_FLOOR: f64 = 15.0;
 
 const EXACT_SHARE: f64 = 0.01;
 
-const IDENTIFIER_JOINERS: &[char] = &['_', ':', '.', '/', '#', '$', '-'];
-
 const MAX_FORMS: usize = 32;
 
 const FORM_SCAN_LIMIT: usize = 4096;
 
 const FORM_WEIGHT: Score = 0.5;
-
-const UNITS: &[&str] = &[
-    "b", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib", "ms", "s", "ghz", "mhz", "hz", "k",
-    "m", "x", "px", "w",
-];
 
 const SNIPPET_SCAN_BYTES: usize = 32 * 1024;
 
@@ -74,6 +75,10 @@ const SNIPPET_CHARS: usize = 150;
 const SNIPPET_WINDOW_BYTES: usize = 4 * 1024;
 
 const SNIPPET_SEARCH_BYTES: usize = 256 * 1024;
+
+const QUOTE_LEAD_BYTES: usize = 48;
+
+const QUOTE_WINDOW_BYTES: usize = 400;
 
 const TOKENS_PER_REQUIRED_MATCH: usize = 3;
 
@@ -154,10 +159,18 @@ pub struct QueryPhrase {
     pub counted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotedPhrase {
+    pub text: String,
+    pub tokens: Vec<(usize, String)>,
+    pub in_corpus: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryTerms {
     pub terms: Vec<QueryTerm>,
     pub phrases: Vec<QueryPhrase>,
+    pub quoted: Vec<QuotedPhrase>,
     pub num_docs: u64,
 }
 
@@ -185,19 +198,35 @@ impl QueryTerms {
             .collect()
     }
 
-    fn live_words(&self) -> Vec<String> {
-        self.terms
-            .iter()
-            .filter(|term| term.in_corpus)
-            .flat_map(|term| {
-                std::iter::once(term.text.clone()).chain(
-                    term.forms
-                        .iter()
-                        .filter(|form| !form.contains(' '))
-                        .cloned(),
-                )
-            })
-            .collect()
+    fn sought(&self) -> Sought {
+        let quoted = |phrase: &QuotedPhrase| {
+            phrase
+                .tokens
+                .iter()
+                .map(|(_, token)| token.clone())
+                .collect::<Vec<_>>()
+        };
+        Sought {
+            quoted: self
+                .quoted
+                .iter()
+                .map(|phrase| quoted(phrase).join(" "))
+                .collect(),
+            words: self
+                .terms
+                .iter()
+                .filter(|term| term.in_corpus)
+                .flat_map(|term| {
+                    std::iter::once(term.text.clone()).chain(
+                        term.forms
+                            .iter()
+                            .filter(|form| !form.contains(' '))
+                            .cloned(),
+                    )
+                })
+                .chain(self.quoted.iter().flat_map(quoted))
+                .collect(),
+        }
     }
 
     pub fn dead(&self) -> Vec<&str> {
@@ -205,6 +234,12 @@ impl QueryTerms {
             .iter()
             .filter(|term| !term.in_corpus)
             .map(|term| term.text.as_str())
+            .chain(
+                self.quoted
+                    .iter()
+                    .filter(|phrase| !phrase.in_corpus)
+                    .map(|phrase| phrase.text.as_str()),
+            )
             .collect()
     }
 }
@@ -480,6 +515,12 @@ struct PreparedQuery {
     coverage: Coverage,
     held: Coverage,
     exact: u64,
+    sought: Sought,
+}
+
+#[derive(Default)]
+struct Sought {
+    quoted: Vec<String>,
     words: Vec<String>,
 }
 
@@ -1820,8 +1861,10 @@ impl SearchIndex {
         }
         let fields = self.filtered_query_fields(filters.title_only, filters.authored)?;
         let statistics = GroupStatistics::new(self, searcher, Group::of(filters))?;
-        let terms = self.terms_in(searcher, &statistics, query, &fields)?;
-        let Some((text_query, coverage, held)) = self.build_text_query(&terms, &fields) else {
+        let terms = self.terms_in(searcher, &statistics, query, &fields, filters.order)?;
+        let Some((text_query, coverage, held)) =
+            self.build_text_query(&terms, &fields, filters.order)
+        else {
             return Ok(None);
         };
         let snippet = text_query.box_clone();
@@ -1832,7 +1875,7 @@ impl SearchIndex {
             coverage,
             held,
             exact: terms.exact_mask(),
-            words: terms.live_words(),
+            sought: terms.sought(),
         }))
     }
 
@@ -1884,6 +1927,7 @@ impl SearchIndex {
             &statistics,
             query,
             &self.filtered_query_fields(filters.title_only, filters.authored)?,
+            filters.order,
         )
     }
 
@@ -1899,6 +1943,7 @@ impl SearchIndex {
             &statistics,
             query,
             &self.query_fields(title_only),
+            SearchOrder::Relevance,
         )
     }
 
@@ -1908,9 +1953,29 @@ impl SearchIndex {
         statistics: &GroupStatistics<'_>,
         query: &str,
         fields: &[Field],
+        order: SearchOrder,
     ) -> DbResult<QueryTerms> {
         let num_docs = statistics.total_num_docs()?;
         let floor = |share: f64| (share * num_docs as f64).max(DISTINCTIVE_FLOOR);
+
+        let (spans, loose) = split_quoted(query);
+        let query = loose.as_str();
+        let mut quoted: Vec<QuotedPhrase> = Vec::new();
+        for span in spans {
+            let tokens = self.positioned_tokens(span)?;
+            if tokens.is_empty() || quoted.iter().any(|phrase| phrase.tokens == tokens) {
+                continue;
+            }
+            let mut in_corpus = true;
+            for (_, token) in &tokens {
+                in_corpus &= statistics.doc_freq_in(token, fields)? > 0;
+            }
+            quoted.push(QuotedPhrase {
+                text: format!("\"{}\"", span.trim()),
+                tokens,
+                in_corpus,
+            });
+        }
 
         let mut phrases: Vec<QueryPhrase> = Vec::new();
         let mut identifier_words: HashSet<String> = HashSet::new();
@@ -1940,7 +2005,7 @@ impl SearchIndex {
         let last = tokens.len().saturating_sub(1);
         let mut terms: Vec<QueryTerm> = Vec::new();
         for (index, token) in tokens.iter().enumerate() {
-            let prefix = index == last || commit_id(token);
+            let prefix = (index == last && !order.is_dated()) || commit_id(token);
             if let Some(term) = terms.iter_mut().find(|term| term.text == *token) {
                 term.prefix |= prefix;
             } else if terms.len() + phrases.len() < MAX_QUERY_TERMS {
@@ -2005,6 +2070,7 @@ impl SearchIndex {
         Ok(QueryTerms {
             terms,
             phrases,
+            quoted,
             num_docs,
         })
     }
@@ -2121,13 +2187,25 @@ impl SearchIndex {
         if collect == 0 {
             return Ok(Vec::new());
         }
-        let coverage = prepared.coverage.weights(&searcher)?;
-        let statistics = GroupStatistics::new(self, &searcher, Group::of(&filters))?;
-        let top_docs = searcher.search_with_statistics_provider(
-            prepared.search.as_ref(),
-            &ranked(collect, coverage, prepared.exact),
-            &statistics,
-        )?;
+        let top_docs: Vec<(RankKey, DocAddress)> = if filters.order.is_dated() {
+            let first = dated::FirstByDate {
+                limit: collect,
+                order: filters.order,
+            };
+            searcher
+                .search(prepared.search.as_ref(), &first)?
+                .into_iter()
+                .map(|address| (RankKey::default(), address))
+                .collect()
+        } else {
+            let coverage = prepared.coverage.weights(&searcher)?;
+            let statistics = GroupStatistics::new(self, &searcher, Group::of(&filters))?;
+            searcher.search_with_statistics_provider(
+                prepared.search.as_ref(),
+                &ranked(collect, coverage, prepared.exact, filters.order),
+                &statistics,
+            )?
+        };
         let addresses: Vec<DocAddress> = top_docs.iter().map(|(_, address)| *address).collect();
         let held = prepared.held.held_by(&searcher, &addresses)?;
 
@@ -2140,7 +2218,7 @@ impl SearchIndex {
                 key,
                 &snippet_generator,
                 snippet_field,
-                &prepared.words,
+                &prepared.sought,
             )?;
             if hit_matches_filters(&hit, &filters) {
                 hits.push(hit);
@@ -2174,7 +2252,7 @@ impl SearchIndex {
         let (top_docs, matched) = match cap {
             Some(cap) => searcher.search_with_statistics_provider(
                 search_query.as_ref(),
-                &(ranked(cap, coverage, exact), Count),
+                &(ranked(cap, coverage, exact, filters.order), Count),
                 &statistics,
             )?,
             None => {
@@ -2184,7 +2262,7 @@ impl SearchIndex {
                 }
                 let top_docs = searcher.search_with_statistics_provider(
                     search_query.as_ref(),
-                    &ranked(matched, coverage, exact),
+                    &ranked(matched, coverage, exact, filters.order),
                     &statistics,
                 )?;
                 (top_docs, matched)
@@ -2253,16 +2331,19 @@ impl SearchIndex {
         };
         let statistics = GroupStatistics::new(self, &searcher, group)?;
         let terms = match query.map(str::trim).filter(|query| !query.is_empty()) {
-            Some(query) => Some(self.terms_in(&searcher, &statistics, query, &fields)?),
+            Some(query) => Some(self.terms_in(
+                &searcher,
+                &statistics,
+                query,
+                &fields,
+                SearchOrder::Relevance,
+            )?),
             None => None,
         };
-        let words = terms
-            .as_ref()
-            .map(QueryTerms::live_words)
-            .unwrap_or_default();
+        let sought = terms.as_ref().map(QueryTerms::sought).unwrap_or_default();
         let snippet_generator = match &terms {
             Some(terms) => self
-                .build_text_query(terms, &fields)
+                .build_text_query(terms, &fields, SearchOrder::Relevance)
                 .map(|(text_query, _, _)| {
                     SnippetGenerator::create(&searcher, text_query.as_ref(), snippet_field).map(
                         |mut generator| {
@@ -2298,13 +2379,21 @@ impl SearchIndex {
             let snippet = snippet_generator
                 .as_ref()
                 .zip(snippet_body)
-                .map(|(generator, text)| snippet_text(generator, &doc, text, &words));
+                .map(|(generator, text)| snippet_text(generator, &doc, text, &sought));
             stored.insert(key.clone(), StoredBody { body, snippet });
         }
         Ok(stored)
     }
 
     fn tokenize(&self, query: &str) -> DbResult<Vec<String>> {
+        Ok(self
+            .positioned_tokens(query)?
+            .into_iter()
+            .map(|(_, token)| token)
+            .collect())
+    }
+
+    fn positioned_tokens(&self, query: &str) -> DbResult<Vec<(usize, String)>> {
         let mut analyzer = self.index.tokenizers().get("default").ok_or_else(|| {
             DbError::Search("default search tokenizer not registered".to_string())
         })?;
@@ -2313,7 +2402,7 @@ impl SearchIndex {
         while stream.advance() {
             let token = stream.token();
             if !token.text.is_empty() {
-                tokens.push(token.text.clone());
+                tokens.push((token.position, token.text.clone()));
             }
         }
         Ok(tokens)
@@ -2323,7 +2412,13 @@ impl SearchIndex {
         &self,
         terms: &QueryTerms,
         fields: &[Field],
+        order: SearchOrder,
     ) -> Option<(Box<dyn Query>, Coverage, Coverage)> {
+        if terms.quoted.iter().any(|phrase| !phrase.in_corpus)
+            || (order.is_dated() && terms.phrases.iter().any(|phrase| !phrase.in_corpus))
+        {
+            return None;
+        }
         let live: Vec<(u32, Box<dyn Query>)> = terms
             .terms
             .iter()
@@ -2346,24 +2441,40 @@ impl SearchIndex {
                     .collect();
                 Some(Box::new(BooleanQuery::with_minimum_required_clauses(
                     clauses,
-                    required_matches(count),
+                    if order.is_dated() {
+                        count
+                    } else if terms.quoted.is_empty() {
+                        required_matches(count)
+                    } else {
+                        1
+                    },
                 )))
             }
         };
-        let text_query: Box<dyn Query> = match (words, phrases.is_empty()) {
-            (None, true) => return None,
-            (Some(words), true) => words,
-            (words, false) => Box::new(BooleanQuery::new(
-                words
-                    .into_iter()
-                    .chain(
-                        phrases
-                            .iter()
-                            .map(|phrase| self.phrase_clause(&phrase.tokens, fields, true)),
-                    )
-                    .map(|clause| (Occur::Should, clause))
-                    .collect(),
-            )),
+        let beside = if order.is_dated() {
+            Occur::Must
+        } else {
+            Occur::Should
+        };
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = words
+            .into_iter()
+            .chain(
+                phrases
+                    .iter()
+                    .map(|phrase| self.phrase_clause(&phrase.tokens, fields, true)),
+            )
+            .map(|clause| (beside, clause))
+            .collect();
+        clauses.extend(
+            terms
+                .quoted
+                .iter()
+                .map(|phrase| (Occur::Must, self.quoted_clause(phrase, fields))),
+        );
+        let text_query: Box<dyn Query> = match clauses.len() {
+            0 => return None,
+            1 => clauses.remove(0).1,
+            _ => Box::new(BooleanQuery::new(clauses)),
         };
         let clauses = |keep_word: fn(&QueryTerm) -> bool, keep_phrase: fn(&QueryPhrase) -> bool| {
             Coverage(
@@ -2414,6 +2525,30 @@ impl SearchIndex {
             ));
         }
         Box::new(BooleanQuery::new(clauses))
+    }
+
+    fn quoted_clause(&self, phrase: &QuotedPhrase, fields: &[Field]) -> Box<dyn Query> {
+        // WHY: tantivy's PhraseQuery panics on fewer than two terms.
+        if let [(_, token)] = phrase.tokens.as_slice() {
+            return self.token_clause(token, false, fields);
+        }
+        let inner: Vec<(Occur, Box<dyn Query>)> = fields
+            .iter()
+            .map(|&field| {
+                let adjacent: Box<dyn Query> = Box::new(PhraseQuery::new_with_offset(
+                    phrase
+                        .tokens
+                        .iter()
+                        .map(|(position, token)| (*position, Term::from_field_text(field, token)))
+                        .collect(),
+                ));
+                (
+                    Occur::Should,
+                    boost_if(adjacent, field == self.fields.title),
+                )
+            })
+            .collect();
+        Box::new(BooleanQuery::new(inner))
     }
 
     fn phrase_clause<S: AsRef<str>>(
@@ -2528,7 +2663,9 @@ impl SearchIndex {
             clauses.push((Occur::Must, self.exact_filter_query(self.fields.role, role)));
         }
 
-        if let Some(since) = filters.since {
+        // WHY: external documents have no date and are indexed at 0.
+        let since = filters.since.max(filters.order.is_dated().then_some(1));
+        if let Some(since) = since {
             let since_query = RangeQuery::new(
                 Bound::Included(Term::from_field_i64(self.fields.created_at, since)),
                 Bound::Unbounded,
@@ -2813,7 +2950,7 @@ impl SearchIndex {
         key: RankKey,
         snippet_generator: &SnippetGenerator,
         snippet_field: Field,
-        words: &[String],
+        sought: &Sought,
     ) -> DbResult<SearchIndexHit> {
         let content_type: SearchContentType = doc_text(doc, self.fields.content_type)?
             .parse::<SearchContentType>()
@@ -2836,7 +2973,7 @@ impl SearchIndex {
                 .collect(),
             role: doc_text(doc, self.fields.role)?,
             title: doc_text(doc, self.fields.title)?,
-            snippet: snippet_text(snippet_generator, doc, &body, words),
+            snippet: snippet_text(snippet_generator, doc, &body, sought),
             rank: f64::from(key.score),
             matched: key.matched,
             created_at: doc_i64(doc, self.fields.created_at)?,
@@ -4038,6 +4175,7 @@ fn ranked(
     limit: usize,
     coverage: WordWeights,
     exact: u64,
+    order: SearchOrder,
 ) -> impl Collector<Fruit = Vec<(RankKey, DocAddress)>> {
     let now_secs = chrono::Utc::now().timestamp();
     TopDocs::with_limit(limit).tweak_score(move |segment_reader: &SegmentReader| {
@@ -4050,6 +4188,7 @@ fn ranked(
                 .unwrap_or(0);
             let matched = words.matched(doc);
             RankKey {
+                dated: order.precedence(created_at),
                 exact: (matched & exact).count_ones(),
                 covered: (matched & !exact).count_ones(),
                 score: original_score + recency_bonus(now_secs, created_at),
@@ -4059,142 +4198,13 @@ fn ranked(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
 struct RankKey {
+    dated: i64,
     exact: u32,
     covered: u32,
     score: Score,
     matched: u64,
-}
-
-fn identifier(chunk: &str) -> Option<&str> {
-    let outside = |c: char| !c.is_alphanumeric();
-    let chunk = chunk.trim_matches(outside);
-    let chunk = chunk
-        .strip_suffix("'s")
-        .or_else(|| chunk.strip_suffix("\u{2019}s"))
-        .unwrap_or(chunk)
-        .trim_matches(outside);
-    if !chunk
-        .chars()
-        .all(|c| c.is_alphanumeric() || IDENTIFIER_JOINERS.contains(&c))
-    {
-        return None;
-    }
-    let words: Vec<&str> = chunk
-        .split(outside)
-        .filter(|word| !word.is_empty())
-        .collect();
-    (words.len() >= 2 && words.iter().any(|word| word.chars().count() >= 3)).then_some(chunk)
-}
-
-fn commit_id(token: &str) -> bool {
-    (7..=40).contains(&token.len())
-        && token.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && token.bytes().any(|byte| byte.is_ascii_digit())
-}
-
-fn is_unit(word: &str) -> bool {
-    UNITS.contains(&word)
-}
-
-fn number_parts(number: &str) -> Option<Vec<&str>> {
-    let parts: Vec<&str> = number.split('.').collect();
-    (parts.len() <= 2
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
-    .then_some(parts)
-}
-
-fn unit_forms(query: &str) -> Vec<(Vec<String>, String)> {
-    let chunks: Vec<String> = query
-        .split_whitespace()
-        .map(|chunk| {
-            chunk
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .collect();
-    let mut out = Vec::new();
-    for (index, chunk) in chunks.iter().enumerate() {
-        match chunk.find(|c: char| !c.is_ascii_digit() && c != '.') {
-            Some(split) => {
-                let (number, unit) = chunk.split_at(split);
-                let Some(parts) = number_parts(number) else {
-                    continue;
-                };
-                if is_unit(unit) {
-                    let last = parts[parts.len() - 1];
-                    out.push((
-                        vec![format!("{last}{unit}")],
-                        format!("{} {unit}", parts.join(" ")),
-                    ));
-                }
-            }
-            None => {
-                let Some(parts) = number_parts(chunk) else {
-                    continue;
-                };
-                let Some(unit) = chunks.get(index + 1).filter(|unit| is_unit(unit)) else {
-                    continue;
-                };
-                let last = parts[parts.len() - 1];
-                let mut joined: Vec<String> = parts[..parts.len() - 1]
-                    .iter()
-                    .map(|part| part.to_string())
-                    .collect();
-                joined.push(format!("{last}{unit}"));
-                out.push((vec![last.to_string(), unit.clone()], joined.join(" ")));
-            }
-        }
-    }
-    out
-}
-
-struct Stems(TextAnalyzer);
-
-impl Stems {
-    fn new() -> Self {
-        Self(
-            TextAnalyzer::builder(RawTokenizer::default())
-                .filter(Stemmer::new(Language::English))
-                .build(),
-        )
-    }
-
-    fn of(&mut self, word: &str) -> String {
-        let mut stream = self.0.token_stream(word);
-        let stem = if stream.advance() {
-            stream.token().text.clone()
-        } else {
-            word.to_string()
-        };
-        underived(stem)
-    }
-}
-
-fn underived(stem: String) -> String {
-    for ending in ["abl", "ibl"] {
-        let Some(rest) = stem.strip_suffix(ending) else {
-            continue;
-        };
-        if rest.chars().count() < 3 {
-            break;
-        }
-        let bytes = rest.as_bytes();
-        let last = bytes[bytes.len() - 1];
-        let doubled = bytes.len() >= 2
-            && last == bytes[bytes.len() - 2]
-            && last.is_ascii_alphabetic()
-            && !b"aeiou".contains(&last);
-        return if doubled {
-            rest[..rest.len() - 1].to_string()
-        } else {
-            rest.to_string()
-        };
-    }
-    stem
 }
 
 struct WordMatchers(Vec<(u32, HashSet<DocId>)>);
@@ -4229,12 +4239,19 @@ fn snippet_text(
     generator: &SnippetGenerator,
     doc: &TantivyDocument,
     body: &str,
-    words: &[String],
+    sought: &Sought,
 ) -> Excerpt {
-    let snippet = if body.len() <= SNIPPET_SCAN_BYTES {
-        generator.snippet_from_doc(doc)
-    } else {
-        generator.snippet(match_window(body, words))
+    let quoted = first_found(body, &sought.quoted).map(|at| {
+        window(
+            body,
+            at.saturating_sub(QUOTE_LEAD_BYTES),
+            QUOTE_WINDOW_BYTES,
+        )
+    });
+    let snippet = match quoted {
+        Some(around) => generator.snippet(around),
+        None if body.len() <= SNIPPET_SCAN_BYTES => generator.snippet_from_doc(doc),
+        None => generator.snippet(match_window(body, &sought.words)),
     };
     if snippet.fragment().is_empty() {
         Excerpt::head(body, SNIPPET_CHARS)
@@ -4244,21 +4261,34 @@ fn snippet_text(
 }
 
 fn match_window<'a>(body: &'a str, words: &[String]) -> &'a str {
+    let at = first_found(body, words).unwrap_or(0);
+    window(
+        body,
+        at.saturating_sub(SNIPPET_WINDOW_BYTES / 2),
+        SNIPPET_WINDOW_BYTES,
+    )
+}
+
+fn first_found(body: &str, sought: &[String]) -> Option<usize> {
+    if sought.is_empty() {
+        return None;
+    }
     let mut searched = body.len().min(SNIPPET_SEARCH_BYTES);
     while !body.is_char_boundary(searched) {
         searched -= 1;
     }
     let folded = body[..searched].to_ascii_lowercase();
-    let at = words
+    sought
         .iter()
-        .filter_map(|word| folded.find(word.as_str()))
+        .filter_map(|text| folded.find(text.as_str()))
         .min()
-        .unwrap_or(0);
-    let mut start = at.saturating_sub(SNIPPET_WINDOW_BYTES / 2);
+}
+
+fn window(body: &str, mut start: usize, bytes: usize) -> &str {
     while !body.is_char_boundary(start) {
         start -= 1;
     }
-    let mut end = (start + SNIPPET_WINDOW_BYTES).min(body.len());
+    let mut end = (start + bytes).min(body.len());
     while !body.is_char_boundary(end) {
         end += 1;
     }
@@ -5429,13 +5459,23 @@ mod tests {
         assert_eq!(left, ["agent"]);
     }
 
-    async fn ranking_fixture(docs: &[(&str, &str)]) -> (tempfile::TempDir, SearchIndex) {
+    pub(super) async fn ranking_fixture(docs: &[(&str, &str)]) -> (tempfile::TempDir, SearchIndex) {
+        let dated: Vec<(&str, &str, i64)> = docs
+            .iter()
+            .map(|(key, body)| (*key, *body, 1_790_000_000))
+            .collect();
+        dated_fixture(&dated).await
+    }
+
+    pub(super) async fn dated_fixture(
+        docs: &[(&str, &str, i64)],
+    ) -> (tempfile::TempDir, SearchIndex) {
         let dir = tempfile::tempdir().unwrap();
         let index = SearchIndex::open_or_create(dir.path().join("index")).unwrap();
         let fixture = docs
             .iter()
             .enumerate()
-            .map(|(number, (key, body))| {
+            .map(|(number, (key, body, created_at))| {
                 (
                     SearchDocumentMeta {
                         key: format!("issue:{key}"),
@@ -5451,7 +5491,7 @@ mod tests {
                         uri_base: "project".to_string(),
                         uri_tail: format!("/{}", number + 1),
                         authored_uri_tail: None,
-                        created_at: 1_790_000_000,
+                        created_at: *created_at,
                         parties: Vec::new(),
                     },
                     body.to_string(),
@@ -5465,12 +5505,22 @@ mod tests {
         (dir, index)
     }
 
-    fn ranked_ids(index: &SearchIndex, query: &str) -> Vec<String> {
+    pub(super) fn ranked_ids(index: &SearchIndex, query: &str) -> Vec<String> {
+        ordered_ids(index, query, SearchOrder::Relevance, 20)
+    }
+
+    pub(super) fn ordered_ids(
+        index: &SearchIndex,
+        query: &str,
+        order: SearchOrder,
+        limit: usize,
+    ) -> Vec<String> {
         index
             .search_in_projects(
                 query,
                 Some(SearchFilters {
-                    limit: Some(20),
+                    order,
+                    limit: Some(limit),
                     ..Default::default()
                 }),
                 &["p".to_string()],

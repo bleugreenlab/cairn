@@ -77,9 +77,12 @@ pub(crate) const WORKSPACE_SEARCH_CONTRACT: ResourceContract = ResourceContract 
          thread_rows(key, uri, thread, table_name, row_key, row, created_at): one per row of a \
          thread table with a single-column primary key.\n\
          hits('query'[, 'filters'])(key, rank, snippet): ranked index matches, a table to join \
-         on key. filters are kind, since, until, issue, thread, role, in=title and \
-         authored=operator, joined with & (kind=chat_turn&since=2026-11-01&thread=harness). It \
-         contributes at most 1,000 ranked keys, and the reply says when more matched.\n\
+         on key. Words in double quotes inside the query, hits('\"two words\"'), match only together \
+         and in order. filters are kind, since, until, issue, thread, role, in=title, \
+         authored=operator and order=oldest or order=newest, joined with & \
+         (kind=chat_turn&since=2026-11-01&thread=harness). It contributes at most 1,000 keys, and \
+         the reply says when more matched: the best ranked, or with order the oldest or newest \
+         documents holding every word. Rows still need their own ORDER BY created_at.\n\
          authored=operator matches and snippets only verified operator words in chat, including \
          attested annotation comments, and does not combine with in=title. documents.body is \
          still the ordinary indexed text, and chat events with only verified authored text join \

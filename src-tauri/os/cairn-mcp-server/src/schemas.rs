@@ -171,7 +171,7 @@ struct SearchInput {
 #[derive(schemars::JsonSchema)]
 #[allow(dead_code)]
 struct SearchItemInput {
-    /// Words, ranked: the best matches.
+    /// Words, ranked: the best matches. `"two words"` in double quotes must appear exactly so.
     query: Option<String>,
     /// A regex over file contents: every match.
     pattern: Option<String>,
@@ -215,6 +215,8 @@ struct SearchItemInput {
     authored: Option<String>,
     /// With `query`: match titles only.
     title_only: Option<bool>,
+    /// With `query`: `relevance` (default), or `oldest` or `newest` for the first or latest mention.
+    order: Option<String>,
     /// With `query`: also match by meaning.
     semantic: Option<bool>,
     /// With `query`: never offer web results.

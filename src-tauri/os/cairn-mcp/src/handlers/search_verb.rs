@@ -233,6 +233,7 @@ fn ranked_params(
     named("role", filters.role);
     named("authored", filters.authored);
     named("in", filters.title_only.then(|| "title".to_string()));
+    named("order", filters.order);
     named("semantic", filters.semantic.map(|on| on.to_string()));
     named("local", filters.local.then(String::new));
     named("limit", limit.map(|limit| limit.to_string()));
@@ -761,5 +762,13 @@ mod tests {
     fn words_reach_the_engine_as_typed() {
         let params = ranked_params("a&limit=3 c++", RankedFilters::default(), None, 0);
         assert_eq!(params, [param("q", "a&limit=3 c++")]);
+        let oldest = RankedFilters {
+            order: Some("oldest".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ranked_params("\"a b\"", oldest, None, 0),
+            [param("q", "\"a b\""), param("order", "oldest")]
+        );
     }
 }

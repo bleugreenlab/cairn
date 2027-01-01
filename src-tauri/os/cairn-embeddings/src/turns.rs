@@ -1274,6 +1274,7 @@ pub enum Decline {
     NoVectors,
     NoMatch,
     Filtered,
+    Exact,
     Failed,
 }
 
@@ -1288,6 +1289,7 @@ impl Decline {
             Self::NoVectors => "no_vectors",
             Self::NoMatch => "no_match",
             Self::Filtered => "filtered",
+            Self::Exact => "exact",
             Self::Failed => "failed",
         }
     }
@@ -1312,6 +1314,10 @@ impl Decline {
             Self::NoVectors => "nothing in this scope has been embedded yet".to_string(),
             Self::NoMatch => "no embedded turn is similar to the query".to_string(),
             Self::Filtered => "role= and in=title cannot be matched by meaning".to_string(),
+            Self::Exact => {
+                "a quoted phrase and an order by date match the words themselves, never meaning"
+                    .to_string()
+            }
             Self::Failed => "embedding the query failed".to_string(),
         };
         format!("Lexical only: {why}.")

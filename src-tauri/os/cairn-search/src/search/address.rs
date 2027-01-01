@@ -25,8 +25,8 @@ pub fn item_for(resource: &CairnResource, params: &[QueryParam]) -> Option<Searc
         let value = value.trim();
         let (field, value) = match key.as_str() {
             "q" => ("query", Value::from(value)),
-            "kind" | "since" | "until" | "issue" | "thread" | "role" | "authored" | "limit"
-            | "offset" => (key.as_str(), value.into()),
+            "kind" | "since" | "until" | "issue" | "thread" | "role" | "authored" | "order"
+            | "limit" | "offset" => (key.as_str(), value.into()),
             "in" if value == "title" => ("title_only", Value::Bool(true)),
             "semantic" | "local" => (
                 key.as_str(),

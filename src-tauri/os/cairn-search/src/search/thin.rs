@@ -54,6 +54,7 @@ mod tests {
                 )
                 .collect(),
             phrases: Vec::new(),
+            quoted: Vec::new(),
         };
         let topic = terms(&[("antigravity", true, true), ("yardstick", true, true)]);
         assert_eq!(thin(&topic, [].into_iter()), Some(ThinReason::Empty));

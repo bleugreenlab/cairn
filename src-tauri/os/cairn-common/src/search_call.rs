@@ -29,6 +29,7 @@ pub const SEARCH_ITEM_KEYS: &[&str] = &[
     "role",
     "authored",
     "title_only",
+    "order",
     "semantic",
     "local",
 ];
@@ -57,6 +58,7 @@ const RANKED_ONLY: &[&str] = &[
     "role",
     "authored",
     "title_only",
+    "order",
     "semantic",
     "local",
 ];
@@ -123,6 +125,7 @@ pub struct RankedFilters {
     pub role: Option<String>,
     pub authored: Option<String>,
     pub title_only: bool,
+    pub order: Option<String>,
     pub semantic: Option<bool>,
     pub local: bool,
 }
@@ -210,6 +213,7 @@ impl SearchItem {
                 put("role", text(&filters.role));
                 put("authored", text(&filters.authored));
                 put("title_only", on(filters.title_only));
+                put("order", text(&filters.order));
                 put("semantic", filters.semantic.map(Value::Bool));
                 put("local", on(filters.local));
             }
@@ -365,6 +369,7 @@ pub fn parse_search_item(raw: &Value) -> Result<SearchItem, String> {
             role: text(&fields, "role")?,
             authored: text(&fields, "authored")?,
             title_only: flag(&fields, "title_only")?.unwrap_or(false),
+            order: text(&fields, "order")?.filter(|order| order != "relevance"),
             semantic: flag(&fields, "semantic")?,
             local: flag(&fields, "local")?.unwrap_or(false),
         };
@@ -640,6 +645,8 @@ mod tests {
             json!({"query": "a", "scope": "files"}),
             json!({"query": "a", "path": "docs", "title_only": true}),
             json!({"query": "a", "authored": "operator"}),
+            json!({"query": "\"a b\" c", "order": "oldest", "scope": "here"}),
+            json!({"query": "a", "order": "relevance"}),
             json!({"pattern": "a", "path": "src", "context": 2, "limit": 4, "offset": 8}),
             json!({"ast": "f($$$)", "revision": "main"}),
             json!({"glob": "*.rs", "output_mode": "count"}),
@@ -673,6 +680,7 @@ mod tests {
             (json!({"query": "a", "scope": "web", "path": "src"}), "drop"),
             (json!({"pattern": "a", "scope": "web"}), "use `query`"),
             (json!({"pattern": "a", "kind": "issue"}), "ranked `query`"),
+            (json!({"glob": "a", "order": "newest"}), "ranked `query`"),
             (json!({"path": "src"}), "read `file:src`"),
             (json!({"query": "a", "q": "b"}), "given twice"),
             (json!({"pattern": "a", "limit": 0}), "at least 1"),

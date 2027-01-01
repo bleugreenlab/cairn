@@ -136,6 +136,7 @@ mod tests {
             terms: QueryTerms {
                 terms,
                 phrases: Vec::new(),
+                quoted: Vec::new(),
                 num_docs: 1000,
             },
         }

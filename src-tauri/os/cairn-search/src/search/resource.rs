@@ -20,7 +20,7 @@ use super::{
 use cairn_core::internal::authorization::protected::ProjectReads;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::models::{Excerpt, SearchContentType, SearchFilters};
+use cairn_core::models::{Excerpt, SearchContentType, SearchFilters, SearchOrder};
 use cairn_core_base::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
@@ -29,13 +29,13 @@ const DEFAULT_HITS: usize = 20;
 const MAX_HITS: usize = 100;
 
 pub(super) const FILTER_KEYS: &[&str] = &[
-    "kind", "since", "until", "issue", "thread", "role", "in", "authored",
+    "kind", "since", "until", "issue", "thread", "role", "in", "authored", "order",
 ];
 
 const MAX_RANKED_OFFSET: usize = 900;
 
 const RANKED_KEYS: &[&str] = &[
-    "q", "kind", "since", "until", "issue", "thread", "role", "in", "authored", "project",
+    "q", "kind", "since", "until", "issue", "thread", "role", "in", "authored", "order", "project",
     "offset", "limit", "semantic", "local",
 ];
 const SQL_KEYS: &[&str] = &["sql", "offset", "limit", "project"];
@@ -470,6 +470,7 @@ pub(super) struct FilterArgs {
     role: Option<String>,
     title_only: bool,
     authored: Option<AuthoredSearch>,
+    order: SearchOrder,
 }
 
 impl FilterArgs {
@@ -527,6 +528,11 @@ impl FilterArgs {
                         ))
                     }
                 },
+                "order" => {
+                    args.order = value
+                        .parse()
+                        .map_err(|error| format!("{error} in {context}"))?
+                }
                 "in" => match value {
                     "title" => args.title_only = true,
                     other => {
@@ -546,6 +552,18 @@ impl FilterArgs {
         if args.authored.is_some() && args.title_only {
             return Err(format!(
                 "authored=operator cannot be combined with in=title in {context}"
+            ));
+        }
+        let undated = outside_kind_names();
+        if args.order.is_dated()
+            && args.kinds.as_ref().is_some_and(|kinds| {
+                !kinds.is_empty() && kinds.iter().all(|kind| undated.contains(&kind.as_str()))
+            })
+        {
+            return Err(format!(
+                "order by date needs dated documents, and {} have no date; drop `order`, or name \
+                 another kind",
+                undated.join(", ")
             ));
         }
         Ok(args)
@@ -608,6 +626,7 @@ pub(super) async fn index_filters(
         tables_beside_scope: (scope.issue.is_some() || scope.thread_id.is_some())
             && args.issue.is_none()
             && args.thread.is_none(),
+        order: args.order,
         limit: None,
     })
 }
@@ -669,9 +688,11 @@ pub(super) struct Place {
     changed_on_branch: bool,
     issue_id: Option<String>,
     keys: Vec<String>,
+    position: usize,
 }
 
 struct Member<'a> {
+    position: usize,
     hit: SearchIndexHit,
     row: &'a SearchDocumentMeta,
     uri: String,
@@ -697,16 +718,26 @@ impl Place {
             issue_id: (member.hit.content_type == SearchContentType::Issue)
                 .then(|| member.hit.id.clone()),
             keys: vec![member.hit.key.clone()],
+            position: member.position,
         }
     }
 
-    fn versions(members: &[&Member<'_>], newest: Option<i64>, tiers: Tiers) -> Option<Self> {
-        let best = members.iter().max_by(|a, b| {
-            tiers
-                .held(a.hit.matched)
-                .cmp(&tiers.held(b.hit.matched))
-                .then(a.hit.rank.total_cmp(&b.hit.rank))
-        })?;
+    fn versions(
+        members: &[&Member<'_>],
+        newest: Option<i64>,
+        tiers: Tiers,
+        order: SearchOrder,
+    ) -> Option<Self> {
+        let best = if order.is_dated() {
+            members.iter().min_by_key(|member| member.position)
+        } else {
+            members.iter().max_by(|a, b| {
+                tiers
+                    .held(a.hit.matched)
+                    .cmp(&tiers.held(b.hit.matched))
+                    .then(a.hit.rank.total_cmp(&b.hit.rank))
+            })
+        }?;
         let mut place = Self::of(best);
         place.matches = members.len();
         let newest = newest
@@ -717,7 +748,7 @@ impl Place {
         Some(place)
     }
 
-    fn span(members: &[&Member<'_>]) -> Option<Self> {
+    fn span(members: &[&Member<'_>], order: SearchOrder) -> Option<Self> {
         let peak = members
             .iter()
             .max_by(|a, b| a.hit.rank.total_cmp(&b.hit.rank))?;
@@ -727,7 +758,12 @@ impl Place {
             .iter()
             .filter_map(|member| member.row.turn)
             .collect();
-        let mut place = Self::of(peak);
+        let lead = if order.is_dated() {
+            members.iter().min_by_key(|member| member.position)?
+        } else {
+            peak
+        };
+        let mut place = Self::of(lead);
         place.matches = members.len();
         place.keys = members
             .iter()
@@ -822,7 +858,7 @@ impl Lexical {
     }
 
     pub(super) fn rule(&self) -> Option<String> {
-        matching_rule(&self.terms, &self.places)
+        matching_rule(&self.terms, &self.places, SearchOrder::Relevance)
     }
 }
 
@@ -1110,6 +1146,7 @@ struct Matched {
     hits: Vec<SearchIndexHit>,
     terms: QueryTerms,
     complete: bool,
+    order: SearchOrder,
 }
 
 impl Matched {
@@ -1119,7 +1156,8 @@ impl Matched {
         names: &Names,
         authored: Option<AuthoredSearch>,
     ) -> Result<Lexical, String> {
-        let places = lexical_places(index, names, self.hits, &self.terms, authored).await?;
+        let places =
+            lexical_places(index, names, self.hits, &self.terms, authored, self.order).await?;
         Ok(Lexical {
             places,
             terms: self.terms,
@@ -1149,6 +1187,7 @@ fn match_lexical(
         }
         None => true,
     };
+    let order = filters.order;
     let hits = index
         .search_in_projects(query, Some(filters), project_ids)
         .map_err(|error| format!("Search failed: {error}"))?;
@@ -1156,6 +1195,7 @@ fn match_lexical(
         hits,
         terms,
         complete,
+        order,
     })
 }
 
@@ -1165,6 +1205,7 @@ async fn lexical_places(
     hits: Vec<SearchIndexHit>,
     terms: &QueryTerms,
     authored: Option<AuthoredSearch>,
+    order: SearchOrder,
 ) -> Result<Vec<Place>, String> {
     let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
     let rows = index
@@ -1187,6 +1228,7 @@ async fn lexical_places(
         Tiers::of(terms),
         &newest_versions,
         authored,
+        order,
     ))
 }
 
@@ -1212,10 +1254,15 @@ impl Tiers {
     }
 }
 
-fn matching_rule(terms: &QueryTerms, places: &[Place]) -> Option<String> {
+fn matching_rule(terms: &QueryTerms, places: &[Place], order: SearchOrder) -> Option<String> {
     let counted = terms.counted_mask();
     let mut parts = Vec::new();
-    if counted.count_ones() > 1 {
+    match order {
+        SearchOrder::Relevance => {}
+        SearchOrder::Oldest => parts.push("oldest first".to_string()),
+        SearchOrder::Newest => parts.push("newest first".to_string()),
+    }
+    if counted.count_ones() > 1 && !order.is_dated() {
         let words = terms.counted().join(", ");
         parts.push(
             if places
@@ -1247,8 +1294,15 @@ fn places(
     tiers: Tiers,
     newest_versions: &HashMap<DocumentAddress, i64>,
     authored: Option<AuthoredSearch>,
+    order: SearchOrder,
 ) -> Vec<Place> {
-    let mut out = gathered(hits, rows, names, newest_versions, authored, tiers);
+    let mut out = gathered(hits, rows, names, newest_versions, authored, tiers, order);
+    // WHY: dated hits arrive in the index's one total order. Any other tie-break here would move
+    // places between pages that read to different depths.
+    if order.is_dated() {
+        out.sort_by_key(|place| place.position);
+        return out;
+    }
     out.sort_by(|a, b| {
         coverage_first(
             (tiers.held(a.matched), a.rank, a.created_at),
@@ -1266,18 +1320,24 @@ fn gathered(
     newest_versions: &HashMap<DocumentAddress, i64>,
     authored: Option<AuthoredSearch>,
     tiers: Tiers,
+    order: SearchOrder,
 ) -> Vec<Place> {
     let mut out = Vec::new();
     let mut conversations: HashMap<String, Vec<Member<'_>>> = HashMap::new();
     let mut artifacts: HashMap<String, Vec<Member<'_>>> = HashMap::new();
-    for hit in hits {
+    for (position, hit) in hits.into_iter().enumerate() {
         let Some(row) = rows.get(&hit.key) else {
             continue;
         };
         let Some(uri) = names.uri(row, authored) else {
             continue;
         };
-        let member = Member { hit, row, uri };
+        let member = Member {
+            position,
+            hit,
+            row,
+            uri,
+        };
         if row.kind == "artifact" {
             artifacts
                 .entry(member.uri.clone())
@@ -1303,6 +1363,7 @@ fn gathered(
             &members.iter().collect::<Vec<_>>(),
             newest,
             tiers,
+            order,
         ));
     }
     for (conversation, mut members) in conversations {
@@ -1311,7 +1372,7 @@ fn gathered(
             out.extend(
                 stretches(&members)
                     .iter()
-                    .filter_map(|stretch| Place::span(stretch)),
+                    .filter_map(|stretch| Place::span(stretch, order)),
             );
             continue;
         }
@@ -1323,7 +1384,7 @@ fn gathered(
             .collect();
         for span in merge_adjacent_turns(&turns) {
             let span: Vec<&Member<'_>> = span.iter().map(|index| &members[*index]).collect();
-            out.extend(Place::span(&span));
+            out.extend(Place::span(&span, order));
         }
     }
     out
@@ -1425,7 +1486,15 @@ pub(super) async fn semantic_places(
     for hit in &mut hits {
         hit.matched = matched_in(index, terms, &hit.snippet.text);
     }
-    let mut out = gathered(hits, &rows, names, &HashMap::new(), None, Tiers::of(terms));
+    let mut out = gathered(
+        hits,
+        &rows,
+        names,
+        &HashMap::new(),
+        None,
+        Tiers::of(terms),
+        SearchOrder::Relevance,
+    );
     out.sort_by(|a, b| {
         b.rank
             .total_cmp(&a.rank)
@@ -1449,6 +1518,8 @@ pub fn issue_matches(
     exclude_keys: Vec<String>,
     depth: usize,
 ) -> Result<IssueMatches, String> {
+    // WHY: the query is an issue's own prose, where quotation marks are not a demand for the phrase.
+    let query = &cairn_db::storage::without_quotes(query);
     let terms = index
         .query_terms(query, false)
         .map_err(|error| format!("Search failed: {error}"))?;
@@ -1826,7 +1897,7 @@ async fn ranked(
         .exclude_keys
         .extend(super::asking_turn_keys(orch, request).await);
     let section_filters = match (offset, split_outside_kinds(&mut filters, grant)) {
-        (0, Some(types)) if args.authored.is_none() => {
+        (0, Some(types)) if args.authored.is_none() && !args.order.is_dated() => {
             Some(filters_for_section(&args, scope, grant, db, types).await?)
         }
         _ => None,
@@ -1843,7 +1914,10 @@ async fn ranked(
         Some(_) => Some(SELECTED_FILE_DEPTH),
         None => candidate_limit(&filters, wanted, limits),
     };
-    let pending = match (semantic, semantic_applies(&filters)) {
+    let quoted = cairn_db::storage::quotes_phrase(query);
+    let order = args.order;
+    let exact = quoted || order.is_dated();
+    let pending = match (semantic, semantic_applies(&filters) && !exact) {
         (true, true) => Some(
             SemanticLane {
                 db: orch.db.local.clone(),
@@ -1858,7 +1932,11 @@ async fn ranked(
             ),
         ),
         (true, false) => {
-            timing.decline = Some(Decline::Filtered);
+            timing.decline = Some(if exact {
+                Decline::Exact
+            } else {
+                Decline::Filtered
+            });
             None
         }
         (false, _) => None,
@@ -1887,7 +1965,7 @@ async fn ranked(
     let (section, section_ms) = section?;
     timing.lexical_ms = Some(lexical_ms);
     timing.section_ms = section_ms;
-    let rule = matching_rule(&lexical.terms, &lexical.places);
+    let rule = matching_rule(&lexical.terms, &lexical.places, order);
     let complete = lexical.complete;
     let thin = super::thin::thin(
         &lexical.terms,
@@ -1921,8 +1999,10 @@ async fn ranked(
             }
         },
     };
-    let owners = duplicate_owners(db, &places).await;
-    owners_first(&mut places, &owners);
+    if !order.is_dated() {
+        let owners = duplicate_owners(db, &places).await;
+        owners_first(&mut places, &owners);
+    }
     let lexical_only = timing.decline.filter(|_| semantic);
     let meaning_ranked = semantic && lexical_only.is_none();
     if let Some(selected) = &selected {
@@ -1956,6 +2036,14 @@ async fn ranked(
             "Only verified operator words match. For transcript context, remove \
              authored=operator and use kind=chat_turn; those hits do not establish authorship.",
         ),
+        (_, None) if quoted => Some(
+            "A quoted phrase matches only its exact words, together and in order. Drop the quotes \
+             to match the words apart.",
+        ),
+        (_, None) if order.is_dated() => Some(
+            "An order by date lists only documents holding every word. Drop `order` for the best \
+             partial matches.",
+        ),
         (false, None) => {
             Some("Matching is lexical. Set `semantic` to also match by meaning (about 1 s slower).")
         }
@@ -1969,7 +2057,7 @@ async fn ranked(
     if let Some(section) = section {
         body.push_str(&section.render());
     }
-    if let Some(reason) = thin.filter(|_| args.authored.is_none()) {
+    if let Some(reason) = thin.filter(|_| args.authored.is_none() && !order.is_dated()) {
         match super::outbound::check(orch, request, scope, params, query).await {
             Ok(()) => {
                 match super::web::run(orch, request, query, 0, 5, true, &mut timing.web).await {
@@ -2334,6 +2422,9 @@ impl Scrubber {
 }
 
 #[cfg(test)]
+mod order_tests;
+
+#[cfg(test)]
 mod local_time_tests {
     use super::*;
 
@@ -2390,7 +2481,15 @@ mod local_time_tests {
             },
             30,
         )]);
-        let places = places(hits, &rows, &names, Tiers::default(), &newest, None);
+        let places = places(
+            hits,
+            &rows,
+            &names,
+            Tiers::default(),
+            &newest,
+            None,
+            SearchOrder::Relevance,
+        );
         render_places(&places, 0, &[], None).0
     }
 
@@ -2828,6 +2927,14 @@ mod local_time_tests {
     }
 
     fn gathered_places(hits: &[(&str, &str, &str, f64, i64, u64)], tiers: Tiers) -> Vec<Place> {
+        ordered_places(hits, tiers, SearchOrder::Relevance)
+    }
+
+    pub(super) fn ordered_places(
+        hits: &[(&str, &str, &str, f64, i64, u64)],
+        tiers: Tiers,
+        order: SearchOrder,
+    ) -> Vec<Place> {
         let rows: HashMap<String, SearchDocumentMeta> = hits
             .iter()
             .map(|(key, kind, tail, _, created_at, _)| {
@@ -2876,10 +2983,10 @@ mod local_time_tests {
             projects: HashMap::from([("p".to_string(), "proj".to_string())]),
             threads: HashMap::from([("th".to_string(), cairn_uri::ThreadHome::top("general"))]),
         };
-        places(hits, &rows, &names, tiers, &HashMap::new(), None)
+        places(hits, &rows, &names, tiers, &HashMap::new(), None, order)
     }
 
-    const FOUR: Tiers = Tiers {
+    pub(super) const FOUR: Tiers = Tiers {
         exact: 0,
         counted: 0b1111,
     };
@@ -3062,6 +3169,7 @@ mod local_time_tests {
             changed_on_branch: false,
             issue_id: None,
             keys: Vec::new(),
+            position: 0,
         }
     }
 
@@ -3150,6 +3258,7 @@ mod local_time_tests {
             Decline::NoVectors,
             Decline::NoMatch,
             Decline::Filtered,
+            Decline::Exact,
             Decline::Failed,
         ] {
             let line = decline.line();

@@ -424,10 +424,23 @@ why a search for kind `file` found no files, and why a blended search answered f
 text alone. A page with no places says `No hits.`, then its notes. `semantic:true`
 fuses in the meaning lane, which costs about a second for the
 query embedding, so it is opt-in rather than the default an agent pays on every
-lookup. Filters (`kind`, `since`, `until`, `issue`, `thread`, `role`, `authored`, `title_only`)
+lookup. A quoted phrase or an `order` by date keeps to the text lane, and the reply
+says so when `semantic` was set. Filters (`kind`, `since`, `until`, `issue`, `thread`, `role`, `authored`, `title_only`)
 push down into the index as zero-score clauses, so filtering never perturbs
 ranking. Times take epoch seconds, a `YYYY-MM-DD` date (the whole day for
 `until`) or RFC 3339.
+
+`order` chooses what comes first: `relevance` (the default), `oldest` or `newest`.
+The first mention of a phrase is one call:
+
+```
+search({items:[{query:'"Sir Kernel"', scope:"here", order:"oldest", limit:5}]})
+```
+
+(see "Order by date"). To page one transcript in order with every match in its
+setting, read `cairn:~/chat?grep=Sir Kernel&head_limit=2`: `grep` covers every
+message, tool input and tool result of that chat, oldest first, or newest turn
+first with `latest=true`.
 
 A `read` with `sql=` answers *how much, where, and when*: counting, grouping and joining
 that a ranked list cannot. It runs one read-only `SELECT` or `WITH` over:
@@ -436,7 +449,7 @@ that a ranked list cannot. It runs one read-only `SELECT` or `WITH` over:
 - `thread_rows(key, uri, thread, table_name, row_key, row, created_at)`;
 - `hits('query'[, 'filters'])(key, rank, snippet)`, the ranked index as a table
   to join on `key`, whose filter string joins `kind`, `since`, `until`, `issue`,
-  `thread`, `role`, `in=title` and `authored=operator` with `&`.
+  `thread`, `role`, `in=title`, `authored=operator` and `order` with `&`.
 
 The statement runs against `cairn.search.db`, the metadata file beside the
 Tantivy index, never the application database, so a heavy statement cannot
@@ -472,7 +485,8 @@ re-runs the statement and skips `offset` rows before hydrating only the page.
 
 A model-facing read returns 50 SQL rows by default and 200 at most, or 20
 ranked hits by default and 100 at most. Each `hits()` call contributes at most
-1,000 ranked keys, with a note when more matched. A `limit` above its maximum
+1,000 keys, with a note when more matched: the best ranked, or the oldest or
+newest when its filters carry `order`. A `limit` above its maximum
 is refused naming the maximum rather than clamped.
 
 A read from code uses the same renderer without those default or maximum
@@ -872,6 +886,41 @@ reordering meaningfully different ones. An excerpt runs to about 150 characters
 before its cuts. A body over 32 KiB is excerpted from a 4 KiB window around the
 first query word found in its first 256 KiB, rather than from tokenizing the
 whole body, which cost up to a second on a multi-megabyte document.
+
+### Quoted phrases
+
+Words in double quotes (straight or curly) are one required clause: a document
+qualifies only when its title or its body holds them together and in order, in
+any case. Neither prefixes nor word forms apply, so `"Sir Kernel"` never finds
+`KernelBench`. One quoted word is that whole word. The words outside the quotes
+keep their ordinary matching and rank the documents that hold the phrase,
+without excluding any. Matching is by token, so punctuation between the words
+does not count: `sir-kernel` holds the phrase.
+
+A quote opens only where a word is not already under way, so `5" x 6"` is plain
+text, and a quote never closed or holding no word is ignored. The excerpt is
+taken at the phrase. The filing lookup
+(`issue_matches`) drops quotation marks from its query, because that query is an
+issue's own prose.
+
+### Order by date
+
+`oldest` and `newest` rank by the document's date inside the index's collector,
+which sees every matching document before the candidate depth applies, so the
+first and latest mentions are found however weakly they score. Equal dates fall to
+the document's source key, in the collector and in the list alike, so pages that
+read to different depths slice one order, and the collector holds only the depth
+asked for. Without relevance to sink a loose match, matching is stricter: every word must be present, in any
+of its forms, and every identifier must match whole. Only a commit id still
+matches as a prefix. A word no document holds takes no part and is named in the
+note, as in a ranked search.
+
+A stretch of conversation takes the address, time and excerpt of its first
+matching turn (`oldest`) or its last (`newest`), and an artifact those of its
+first or last matching version. Coverage and duplicate closures do not reorder the list, and the web is never asked.
+
+Files, help pages, the library and database tables have no date. They are left
+out, and a search naming only those kinds is refused.
 
 ### The asking turn is never a result
 

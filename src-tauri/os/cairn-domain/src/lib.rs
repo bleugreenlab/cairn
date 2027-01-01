@@ -156,7 +156,9 @@ pub use message::{ChannelType, ClientSender, DeliveryUrgency, Message, MessageRe
 
 pub use trigger_event::TriggerEvent;
 
-pub use search::{Excerpt, ExcerptSpan, SearchContentType, SearchFilters, SearchResult};
+pub use search::{
+    Excerpt, ExcerptSpan, SearchContentType, SearchFilters, SearchOrder, SearchResult,
+};
 
 pub use github::{EventDeliveryStatus, GitHubAppAuthorizationStatus, GitHubStatus};
 

@@ -334,6 +334,44 @@ fn splits_token(body: &str, at: usize) -> bool {
     matches!((before, after), (Some(before), Some(after)) if !before.is_whitespace() && !after.is_whitespace())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchOrder {
+    #[default]
+    Relevance,
+    Oldest,
+    Newest,
+}
+
+impl SearchOrder {
+    pub fn is_dated(self) -> bool {
+        self != Self::Relevance
+    }
+
+    pub fn precedence(self, position: i64) -> i64 {
+        match self {
+            Self::Relevance => 0,
+            Self::Oldest => position.saturating_neg(),
+            Self::Newest => position,
+        }
+    }
+}
+
+impl std::str::FromStr for SearchOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "relevance" => Ok(Self::Relevance),
+            "oldest" => Ok(Self::Oldest),
+            "newest" => Ok(Self::Newest),
+            other => Err(format!(
+                "order is relevance, oldest or newest, not '{other}'"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchFilters {
@@ -360,6 +398,8 @@ pub struct SearchFilters {
     pub library_project: Option<String>,
     #[serde(default)]
     pub tables_beside_scope: bool,
+    #[serde(default)]
+    pub order: SearchOrder,
     pub limit: Option<usize>,
 }
 

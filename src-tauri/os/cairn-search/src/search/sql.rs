@@ -12,6 +12,7 @@ use super::resource::{
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::models::SearchOrder;
 use cairn_core_base::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::resource_support::sql_rows::coerce_for_column;
 use cairn_core_base::resource_support::sql_rows::load_shape;
@@ -506,9 +507,13 @@ fn ranked_hits(
         .search_keys(query, filters, Some(project_ids), cap)
         .map_err(|error| format!("hits('{query}') failed: {error}"))?;
     let note = cap.filter(|cap| found.matched > *cap).map(|cap| {
+        let kept = match filters.order {
+            SearchOrder::Relevance => "ranked top",
+            SearchOrder::Oldest => "oldest",
+            SearchOrder::Newest => "newest",
+        };
         format!(
-            "hits('{query}') matched {}; ranked top {cap} used; push filters into its second \
-             argument",
+            "hits('{query}') matched {}; {kept} {cap} used; push filters into its second argument",
             found.matched
         )
     });
@@ -851,6 +856,15 @@ mod tests {
             note.unwrap().contains("matched 2;"),
             "the note counts eligible matches only"
         );
+
+        let newest = cairn_core::models::SearchFilters {
+            order: SearchOrder::Newest,
+            ..filters(&denied)
+        };
+        let phrase = "\"pelagine among many\"";
+        let (held, note) = ranked_hits(&index, phrase, &newest, &projects, Some(1)).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(note.unwrap().contains("matched 2; newest 1 used"));
     }
 
     #[test]
