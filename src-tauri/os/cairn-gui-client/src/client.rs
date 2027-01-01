@@ -41,6 +41,7 @@ const ASSET: &str = "/gui/asset/";
 const SERVER_NAME: &str = "cairn-gui-runner";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const INVOKE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_IDLE: usize = crate::bundle::PARALLEL_ASSETS;
 const MAX_SMALL_BODY: usize = 64 * 1024;
 const MAX_MANIFEST_BODY: usize = 1024 * 1024;
@@ -81,6 +82,7 @@ struct Spec {
     path: String,
     body: Bytes,
     headers: Vec<(&'static str, String)>,
+    patience: Duration,
 }
 
 impl Spec {
@@ -90,6 +92,7 @@ impl Spec {
             path: path.into(),
             body: Bytes::new(),
             headers: Vec::new(),
+            patience: REQUEST_TIMEOUT,
         }
     }
 
@@ -99,12 +102,28 @@ impl Spec {
             path: path.into(),
             body: body.into(),
             headers: vec![("content-type", "application/json".into())],
+            patience: REQUEST_TIMEOUT,
         }
+    }
+
+    fn patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
     }
 
     fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
         self
+    }
+}
+
+// WHY: these outlast the default in the page's transport too (LONG_INVOKE_TIMEOUT_MS in
+// packages/ui/src/transport/remote.ts); giving up first would report a landed act as offline.
+fn invoke_patience(command: &str) -> Duration {
+    match command {
+        "merge_pr" => Duration::from_secs(480),
+        "clone_github_repository" => Duration::from_secs(1260),
+        _ => INVOKE_TIMEOUT,
     }
 }
 
@@ -226,13 +245,14 @@ impl Link {
         &self,
         connection: &mut Connection,
         request: Request<Full<Bytes>>,
+        patience: Duration,
     ) -> Result<Response<Incoming>, Error> {
         connection
             .sender
             .ready()
             .await
             .map_err(|error| self.offline(error))?;
-        tokio::time::timeout(REQUEST_TIMEOUT, connection.sender.send_request(request))
+        tokio::time::timeout(patience, connection.sender.send_request(request))
             .await
             .map_err(|_| self.offline("the runner did not answer in time"))?
             .map_err(|error| self.offline(error))
@@ -269,7 +289,7 @@ impl Link {
             .header(hyper::header::HOST, &self.runner.address)
             .body(Full::new(Bytes::new()))
             .map_err(|error| Error::Protocol(error.to_string()))?;
-        let response = self.roundtrip(connection, request).await?;
+        let response = self.roundtrip(connection, request, REQUEST_TIMEOUT).await?;
         let (parts, body) = response.into_parts();
         let body = self.read_body(body, MAX_SMALL_BODY).await?;
         if parts.status != StatusCode::OK {
@@ -332,7 +352,7 @@ impl Link {
         let request = builder
             .body(Full::new(spec.body.clone()))
             .map_err(|error| Error::Protocol(error.to_string()))?;
-        self.roundtrip(connection, request).await
+        self.roundtrip(connection, request, spec.patience).await
     }
 
     async fn exchange(
@@ -640,7 +660,7 @@ impl GuiClient {
     ) -> Result<InvokeResponse, Error> {
         let body = serde_json::to_vec(&serde_json::json!({"command": command, "args": args}))
             .map_err(|error| Error::Protocol(error.to_string()))?;
-        let mut spec = Spec::post(INVOKE, body);
+        let mut spec = Spec::post(INVOKE, body).patience(invoke_patience(command));
         if compressed {
             spec = spec.header("accept-encoding", "gzip");
         }

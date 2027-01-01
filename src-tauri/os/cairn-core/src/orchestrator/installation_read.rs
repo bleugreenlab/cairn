@@ -21,6 +21,9 @@ async fn resolve_installation_read_access(
     services: &ServiceRuns,
     request: &CallbackRequest,
 ) -> Result<InstallationReadAccess, String> {
+    if request.reads_as_desktop() {
+        return Ok(InstallationReadAccess::DesktopOperator);
+    }
     let project_id = match &request.origin {
         Some(DispatchOrigin::DesktopOperator) => {
             return Ok(InstallationReadAccess::DesktopOperator)

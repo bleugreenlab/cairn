@@ -18,7 +18,9 @@ use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use cairn_common::operator_floor::{page_approvals, REMOTE_CLIENT_COMMANDS};
+use cairn_common::operator_floor::{
+    may_need_signature, page_approvals, remote_page_exceptions, REMOTE_CLIENT_COMMANDS,
+};
 use cairn_common::preview_shell;
 use cairn_common::remote_gui::DeviceStatus;
 use futures::{SinkExt, StreamExt};
@@ -30,7 +32,7 @@ use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
 pub const SUBPROTOCOL: &str = "cairn-gui.v1";
 pub const CODE_TTL: Duration = Duration::from_secs(60);
-const MAX_BODY: usize = 1024 * 1024;
+const MAX_BODY: usize = cairn_common::remote_gui::MAX_DESKTOP_INVOKE_BYTES;
 const CURSOR_TABLE_CAPACITY: usize = 1024;
 const MAX_SESSIONS: usize = 8;
 const MAX_CODES: usize = 8;
@@ -440,6 +442,13 @@ impl Inner {
         Ok(path)
     }
 
+    fn acts_as_desktop(&self) -> bool {
+        self.status
+            .read()
+            .unwrap()
+            .is_some_and(|status| status.acts_as_desktop)
+    }
+
     fn failure(&self, error: Error) -> Response {
         let link = LinkReport::from(&error);
         self.set_link(link.clone());
@@ -713,9 +722,19 @@ async fn session(State(inner): State<Arc<Inner>>, request: Request) -> Response 
         .map(|(name, ..)| *name)
         .chain(inner.approvals.iter().flat_map(|_| page_approvals()))
         .collect();
+    let acts_as_desktop = inner.acts_as_desktop();
+    let refusals: serde_json::Map<String, Value> = remote_page_exceptions()
+        .filter(|_| acts_as_desktop)
+        .map(|(command, reason)| (command.to_owned(), json!(reason)))
+        .collect();
     let mut body = json!({
         "mode": "remoteGui",
-        "capabilities": { "commands": commands, "planConfirm": true },
+        "capabilities": {
+            "commands": commands,
+            "planConfirm": true,
+            "actsAsDesktop": acts_as_desktop,
+            "refusals": refusals,
+        },
         "csrf": session.csrf,
         "device": {
             "displayName": inner.device.display_name,
@@ -765,20 +784,39 @@ async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     let Ok(call) = serde_json::from_slice::<Call>(&bytes) else {
         return refusal(StatusCode::BAD_REQUEST, "expected {command, args}");
     };
-    let approvals = inner
-        .approvals
-        .as_ref()
-        .filter(|_| page_approvals().any(|name| name == call.command));
-    if approvals.is_none() && !command_allowed(&call.command) {
-        return refusal(
-            StatusCode::FORBIDDEN,
-            &format!("{} is not available from a remote GUI", call.command),
-        );
-    }
     let args = if call.args.is_null() {
         json!({})
     } else {
         call.args
+    };
+    let approvals = if inner.acts_as_desktop() {
+        if let Some((_, reason)) =
+            remote_page_exceptions().find(|(command, _)| *command == call.command)
+        {
+            return refusal(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "{} is not available in a remote window: {reason}",
+                    call.command
+                ),
+            );
+        }
+        inner
+            .approvals
+            .as_ref()
+            .filter(|_| may_need_signature(&call.command, &args))
+    } else {
+        let approvals = inner
+            .approvals
+            .as_ref()
+            .filter(|_| page_approvals().any(|name| name == call.command));
+        if approvals.is_none() && !command_allowed(&call.command) {
+            return refusal(
+                StatusCode::FORBIDDEN,
+                &format!("{} is not available from a remote GUI", call.command),
+            );
+        }
+        approvals
     };
     let reply = match approvals {
         Some(approvals) => approvals.run(&call.command, args).await,
@@ -1595,6 +1633,53 @@ mod tests {
             rig.send("GET", "/_cairn/session", &[], "").await.status,
             401
         );
+    }
+
+    #[tokio::test]
+    async fn a_desktop_equivalent_device_is_refused_only_the_exceptions() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let send = |command: &str| json!({"command": command, "args": {}}).to_string();
+        assert_eq!(
+            rig.post(&cookie, Some(&csrf), &send("start_recipe_execution"))
+                .await
+                .status,
+            403,
+            "the runner has not said that this device acts as the desktop"
+        );
+        rig.bridge.set_status(DeviceStatus {
+            expires_at: i64::MAX,
+            last_active: true,
+            acts_as_desktop: true,
+        });
+        for command in ["start_recipe_execution", "write_pty", "a_future_command"] {
+            assert_eq!(
+                rig.post(&cookie, Some(&csrf), &send(command)).await.status,
+                200,
+                "{command}"
+            );
+        }
+        let dialed = rig.fake.invoked.lock().unwrap().len();
+        for command in [
+            "voice_status",
+            "create_browser",
+            "secret_store_reset",
+            "operator_act_key_prepare",
+            "remote_client_enroll",
+            "box_setup_approve",
+        ] {
+            let reply = rig.post(&cookie, Some(&csrf), &send(command)).await;
+            assert_eq!(reply.status, 403, "{command}");
+        }
+        assert_eq!(rig.fake.invoked.lock().unwrap().len(), dialed);
+        let session = rig
+            .send("GET", "/_cairn/session", &[("Cookie", &cookie)], "")
+            .await;
+        let session: Value = serde_json::from_str(&session.body).unwrap();
+        assert_eq!(session["capabilities"]["actsAsDesktop"], true);
+        assert!(session["capabilities"]["refusals"]["voice_status"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("dictation")));
     }
 
     #[tokio::test]

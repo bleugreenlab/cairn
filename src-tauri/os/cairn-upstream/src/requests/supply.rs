@@ -74,7 +74,7 @@ pub async fn choose_stacking(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("request {} does not exist", input.request_id))?;
-    if remote {
+    if remote && !appearance.acts_as_desktop() {
         cairn_core::operator_requests::remote::require_owned(orch, &request).await?;
     }
     const UNSTACKABLE: &str =
@@ -154,7 +154,7 @@ pub async fn supply_fields(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("request {} does not exist", input.request_id))?;
-    if remote {
+    if remote && !appearance.acts_as_desktop() {
         cairn_core::operator_requests::remote::require_owned(orch, &request).await?;
     }
     const UNWRITABLE: &str = "only a card that opens a pull request, edits its body or replies \

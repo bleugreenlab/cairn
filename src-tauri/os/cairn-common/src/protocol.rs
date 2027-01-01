@@ -40,6 +40,7 @@ pub enum DispatchOrigin {
         enrollment_id: String,
         principal: Box<crate::identity::PrincipalRef>,
         page_project_id: Option<String>,
+        acts_as_desktop: bool,
     },
     RelayedJobProcess(RelayedJobProcess),
     ApiClient(Box<ApiClientOrigin>),
@@ -142,6 +143,18 @@ impl CallbackRequest {
             )
             | None => None,
         }
+    }
+
+    pub fn reads_as_desktop(&self) -> bool {
+        self.is_desktop_operator()
+            || matches!(
+                self.origin,
+                Some(DispatchOrigin::EnrolledRemoteClient {
+                    page_project_id: None,
+                    acts_as_desktop: true,
+                    ..
+                })
+            )
     }
 
     pub fn is_desktop_operator(&self) -> bool {

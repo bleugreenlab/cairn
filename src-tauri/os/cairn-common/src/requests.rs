@@ -204,9 +204,12 @@ pub fn operator_filer(
         && credential == Some(DESKTOP_OPERATOR_CREDENTIAL_REF);
     let signed_in = matches!(principal, PrincipalRef::Human { .. })
         && evidence.transport == AppearanceTransport::AuthenticatedOperator;
-    if !(desktop || signed_in) {
+    let device = matches!(principal, PrincipalRef::Machine { .. })
+        && evidence.transport == AppearanceTransport::RemoteClient
+        && appearance.acts_as_desktop();
+    if !(desktop || signed_in || device) {
         return Err(
-            "an operator filing comes from the desktop operator credential or a signed-in owner or admin",
+            "an operator filing comes from the desktop operator credential, an enrolled device with a hardware-backed key, or a signed-in owner or admin",
         );
     }
     Ok(())

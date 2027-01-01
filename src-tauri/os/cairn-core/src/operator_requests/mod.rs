@@ -2321,7 +2321,7 @@ async fn validate_card_decision(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<(), String> {
-    if !store::is_remote_card_operator(principal, appearance) {
+    if appearance.acts_as_desktop() || !store::is_remote_card_operator(principal, appearance) {
         return validate_operator(principal, appearance);
     }
     let request = lookup(orch, id)

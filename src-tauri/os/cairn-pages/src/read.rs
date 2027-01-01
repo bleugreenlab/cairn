@@ -771,7 +771,15 @@ async fn read_rows(
     }
     let targets: Vec<_> = targets.into_iter().map(|target| target.uri).collect();
     let raw = match reader {
-        PageReader::EnrolledRemote(origin) => {
+        PageReader::EnrolledRemote(origin)
+            if !matches!(
+                origin.as_ref(),
+                DispatchOrigin::EnrolledRemoteClient {
+                    acts_as_desktop: true,
+                    ..
+                }
+            ) =>
+        {
             let DispatchOrigin::EnrolledRemoteClient {
                 enrollment_id,
                 principal,
@@ -786,6 +794,7 @@ async fn read_rows(
                 enrollment_id: enrollment_id.clone(),
                 principal: principal.clone(),
                 page_project_id: Some(project_id.to_owned()),
+                acts_as_desktop: false,
             };
             dispatch_rows(orch, origin, &targets, include_bodies).await
         }

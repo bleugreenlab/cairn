@@ -1642,11 +1642,32 @@ impl AppearanceSnapshot {
             AppearanceTransport::RemoteClient => {
                 matches!(evidence.address, Address::Device { .. })
                     && evidence.verification.status() == VerificationStatus::Verified
+                    && (self.acts_as_desktop()
+                        || evidence
+                            .verification
+                            .method()
+                            .properties()
+                            .is_some_and(|method| {
+                                method.per_act && method.runner_verifies_signature
+                            }))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn acts_as_desktop(&self) -> bool {
+        let evidence = &self.evidence;
+        match evidence.transport {
+            AppearanceTransport::AuthenticatedDesktop => true,
+            AppearanceTransport::RemoteClient => {
+                matches!(evidence.address, Address::Device { .. })
+                    && evidence.verification.status() == VerificationStatus::Verified
+                    && evidence.verification.method()
+                        == VerificationMethod::EnrolledDeviceCredential
                     && evidence
                         .verification
-                        .method()
-                        .properties()
-                        .is_some_and(|method| method.per_act && method.runner_verifies_signature)
+                        .key_backing()
+                        .is_some_and(|backing| backing.permitted() == KeyBacking::OsBacked)
             }
             _ => false,
         }

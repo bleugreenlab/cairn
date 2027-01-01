@@ -345,7 +345,9 @@ pub async fn status(db: &LocalDb, runner: &str, enrollment_id: &str) -> DbResult
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT enrolled_endpoint_id, expires_at FROM executor_enrollments
+                    "SELECT enrolled_endpoint_id, expires_at,
+                            COALESCE(remote_permitted_key_backing, 'os_backed')
+                     FROM executor_enrollments
                      WHERE device_kind='remote_client' AND runner_device_id=?1
                        AND revoked_at IS NULL AND expires_at>?2",
                     params![runner, chrono::Utc::now().timestamp()],
@@ -354,10 +356,13 @@ pub async fn status(db: &LocalDb, runner: &str, enrollment_id: &str) -> DbResult
             let mut status = DeviceStatus {
                 expires_at: 0,
                 last_active: true,
+                acts_as_desktop: false,
             };
             while let Some(row) = rows.next().await? {
                 if row.text(0)? == id {
                     status.expires_at = row.i64(1)?;
+                    status.acts_as_desktop =
+                        KeyBacking::parse(&row.text(2)?) == Some(KeyBacking::OsBacked);
                 } else {
                     status.last_active = false;
                 }

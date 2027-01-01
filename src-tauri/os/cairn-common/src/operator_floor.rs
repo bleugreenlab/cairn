@@ -5,6 +5,13 @@ use crate::identity::{VerificationLevel, VerificationMethod};
 use crate::requests::RequestKind;
 use VerificationLevel::{LocalUserVerification, OperatorCredential};
 
+mod remote_desktop;
+
+pub use remote_desktop::{
+    may_need_signature, remote_desktop_exceptions, remote_desktop_refusal, remote_page_exceptions,
+    MAC_APP_COMMANDS, REMOTE_DESKTOP_EXCEPTIONS,
+};
+
 #[derive(Clone, Copy)]
 pub enum FloorRule {
     Fixed(VerificationLevel),

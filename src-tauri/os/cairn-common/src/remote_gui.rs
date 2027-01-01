@@ -9,6 +9,9 @@ pub const NONCE_HEADER: &str = "x-cairn-gui-nonce";
 pub const SIGNATURE_HEADER: &str = "x-cairn-gui-signature";
 pub const RESUME_HEADER: &str = "x-cairn-gui-resume";
 
+// WHY: a 25 MiB attachment travels as base64 inside a JSON command.
+pub const MAX_DESKTOP_INVOKE_BYTES: usize = 36 * 1024 * 1024;
+
 pub const DEVICE: &str = "/gui/device";
 pub const DEVICE_RELEASE: &str = "/gui/device/release";
 
@@ -17,6 +20,8 @@ pub const DEVICE_RELEASE: &str = "/gui/device/release";
 pub struct DeviceStatus {
     pub expires_at: i64,
     pub last_active: bool,
+    #[serde(default)]
+    pub acts_as_desktop: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
