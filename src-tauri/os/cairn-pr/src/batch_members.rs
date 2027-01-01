@@ -16,7 +16,8 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::storage::pr_submissions;
 
 use crate::armed_merge::{
-    live_readiness, notify_armer, readiness, ArmedMergeStatus, ForgeLag, Readiness,
+    live_readiness, notify_armer, readiness, ArmedMergeStatus, CancelOutcome, ForgeLag,
+    MergeCancellation, Readiness,
 };
 
 pub(crate) struct Pull {
@@ -517,9 +518,9 @@ pub(crate) async fn cancel(
     db: &LocalDb,
     member: &BatchMember,
     reason: Option<&str>,
-) -> Result<String, String> {
+) -> Result<MergeCancellation, String> {
     let head = &member.request.head_sha;
-    let (ending, mut outcome) = match reason {
+    let (ending, mut reply) = match reason {
         Some(reason) => (
             Ending::Ejected {
                 reason: reason.to_owned(),
@@ -531,10 +532,14 @@ pub(crate) async fn cancel(
             format!("The pull request for `{head}` was taken out of its batch."),
         ),
     };
-    if member.status == MemberStatus::Sealed {
-        outcome.push_str(
+    let outcome = if member.status == MemberStatus::Sealed {
+        reply.push_str(
             " Its commit is still on the batch branch; revert it there before the batch lands.",
         );
-    }
-    leave(orch, db, member, ending, outcome).await
+        CancelOutcome::LeftOnBatchBranch
+    } else {
+        CancelOutcome::Cancelled
+    };
+    let reply = leave(orch, db, member, ending, reply).await?;
+    Ok(MergeCancellation { outcome, reply })
 }

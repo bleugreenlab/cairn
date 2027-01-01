@@ -24,7 +24,9 @@ use cairn_pr::actions::github_fake::{
     age_merge_attempts, git_that_releases_pins, protect_main, Answer, Forge,
 };
 use cairn_pr::actions::{MrContext, PrResolutionAttribution};
-use cairn_pr::armed_merge::{arm, cancel, read_status, reconcile_affected, ArmMerge};
+use cairn_pr::armed_merge::{
+    arm, cancel, read_status, reconcile_affected, ArmMerge, CancelOutcome,
+};
 use cairn_vcs::jj::testing::{VcsLayout, VcsTemplate};
 use tempfile::TempDir;
 
@@ -812,9 +814,12 @@ async fn cancellation_disarms_and_notifies_without_landing() {
     };
     s.arm().await;
     s.assert_waiting_for("review").await;
-    cancel(&s.orch, s.db(), &s.context.mr_id, None)
-        .await
-        .unwrap();
+    for expected in [CancelOutcome::Cancelled, CancelOutcome::NothingToCancel] {
+        let cancelled = cancel(&s.orch, s.db(), &s.context.mr_id, None)
+            .await
+            .unwrap();
+        assert_eq!(cancelled.outcome, expected, "{}", cancelled.reply);
+    }
     s.finish_review("approved").await;
     reconcile_affected(&s.orch, &s.review).await.unwrap();
     s.assert_disarmed("cancelled").await;

@@ -514,9 +514,10 @@ async fn cancelling_takes_a_member_out_and_a_reason_ejects_it() {
         let Some(s) = Scenario::batched().await else {
             return;
         };
-        cancel(&s.orch, s.db(), &s.context.mr_id, reason)
+        let cancelled = cancel(&s.orch, s.db(), &s.context.mr_id, reason)
             .await
             .unwrap();
+        assert_eq!(cancelled.outcome, CancelOutcome::Cancelled);
         assert_eq!(s.member().await.ejected_reason.as_deref(), reason);
         s.assert_left(status, expected).await;
         assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "open");
@@ -527,6 +528,35 @@ async fn cancelling_takes_a_member_out_and_a_reason_ejects_it() {
             "it can be armed again"
         );
     }
+}
+
+#[tokio::test]
+async fn cancelling_a_sealed_member_says_its_commit_is_still_on_the_batch_branch() {
+    let Some(s) = Scenario::batched().await else {
+        return;
+    };
+    s.db()
+        .execute(
+            "UPDATE batch_merge_members SET status = 'sealed', batch_issue_id = ?2
+              WHERE merge_request_id = ?1",
+            params![
+                s.context.mr_id.as_str(),
+                s.context.issue_id.as_deref().unwrap()
+            ],
+        )
+        .await
+        .unwrap();
+    let cancelled = cancel(&s.orch, s.db(), &s.context.mr_id, None)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.outcome, CancelOutcome::LeftOnBatchBranch);
+    assert!(
+        cancelled.reply.contains("still on the batch branch"),
+        "{}",
+        cancelled.reply
+    );
+    assert_eq!(s.state().await, None);
+    assert_eq!(s.member().await.status, MemberStatus::Cancelled);
 }
 
 #[tokio::test]

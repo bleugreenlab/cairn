@@ -350,24 +350,51 @@ pub async fn arm(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CancelOutcome {
+    Cancelled,
+    LeftOnBatchBranch,
+    NothingToCancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeCancellation {
+    pub outcome: CancelOutcome,
+    pub reply: String,
+}
+
+impl MergeCancellation {
+    fn nothing(reply: &str) -> Self {
+        Self {
+            outcome: CancelOutcome::NothingToCancel,
+            reply: reply.into(),
+        }
+    }
+}
+
 pub async fn cancel(
     orch: &Orchestrator,
     db: &LocalDb,
     mr_id: &str,
     reason: Option<&str>,
-) -> Result<String, String> {
+) -> Result<MergeCancellation, String> {
+    const NOT_CANCELLABLE: &str = "No cancellable merge is armed for this pull request.";
     let lock = intent_lock(mr_id);
     let _guard = lock.lock().await;
     if let Some(member) = members::active(db, mr_id).await? {
         return batch_members::cancel(orch, db, &member, reason).await;
     }
     let Some(intent) = merge_intents::get(db, mr_id).await? else {
-        return Ok("No merge is armed for this pull request.".into());
+        return Ok(MergeCancellation::nothing(
+            "No merge is armed for this pull request.",
+        ));
     };
     if intent.state != MergeIntentState::Armed {
-        return Ok("No cancellable merge is armed for this pull request.".into());
+        return Ok(MergeCancellation::nothing(NOT_CANCELLABLE));
     }
-    finish(
+    let reply = finish(
         orch,
         db,
         &intent,
@@ -379,7 +406,19 @@ pub async fn cancel(
             None => format!("Merge for `{}` cancelled.", intent.request.head_sha),
         },
     )
-    .await
+    .await?;
+    // WHY: a pull request resolved outside this lock settles its intent first, and `finish` still
+    // returns the outcome it was asked to record.
+    let recorded = merge_intents::get(db, mr_id)
+        .await?
+        .and_then(|intent| intent.outcome);
+    if recorded.as_deref() != Some(reply.as_str()) {
+        return Ok(MergeCancellation::nothing(NOT_CANCELLABLE));
+    }
+    Ok(MergeCancellation {
+        outcome: CancelOutcome::Cancelled,
+        reply,
+    })
 }
 
 pub(crate) async fn notify_armer(

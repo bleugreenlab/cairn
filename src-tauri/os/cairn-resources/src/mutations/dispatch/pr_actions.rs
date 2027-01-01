@@ -171,6 +171,7 @@ pub(super) async fn run(
                 cairn_pr::armed_merge::cancel(orch, &db, &mr_context.mr_id, reason)
                     .await
                     .map_err(action_failure)?
+                    .reply
             }
         }
         PrAction::Close => {
