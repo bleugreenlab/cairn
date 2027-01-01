@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(unused_imports, dead_code))]
-use super::handle_session_crash;
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
@@ -145,35 +143,4 @@ pub async fn reseed_notices(orch: &Orchestrator) -> Vec<serde_json::Value> {
         })
         .await
         .unwrap()
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_ordinary_crashed_resume_is_only_logged() {
-    let db = test_db().await;
-    seed_crashed_run(&db, "run-ordinary", "sess-ordinary", "resume", None).await;
-    let orch = test_orchestrator(db);
-
-    assert!(
-        handle_session_crash(&orch, "run-ordinary").is_none(),
-        "a resume that crashed for some other reason has no automatic recovery"
-    );
-    assert!(reseed_notices(&orch).await.is_empty());
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fresh_run_never_plans_a_reseed() {
-    let db = test_db().await;
-    seed_crashed_run(
-        &db,
-        "run-fresh",
-        "sess-fresh",
-        "fresh",
-        Some("session_unresolvable"),
-    )
-    .await;
-    let orch = test_orchestrator(db);
-
-    assert!(
-        handle_session_crash(&orch, "run-fresh").is_none(),
-        "a fresh run passes no --resume flag, so it can never be the one to recover"
-    );
-    assert!(reseed_notices(&orch).await.is_empty());
 }

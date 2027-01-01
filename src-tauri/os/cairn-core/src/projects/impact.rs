@@ -490,5 +490,54 @@ fn sweep_idle(graphs: &Arc<ImpactGraphs>) {
     });
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Graphs(Arc<ImpactGraphs>);
+
+    impl Graphs {
+        pub fn of(orch: &Orchestrator) -> Self {
+            Self(orch.impact_graphs.clone())
+        }
+
+        pub fn claim(&self, project_id: &str) -> bool {
+            self.0.claim(project_id)
+        }
+
+        pub fn finish(&self, project_id: &str, error: Option<&str>) {
+            drop(Refreshing {
+                graphs: self.0.clone(),
+                project_id: project_id.to_string(),
+                error: error.map(str::to_string),
+            });
+        }
+
+        pub fn error(&self, project_id: &str) -> Option<String> {
+            self.0.slots()[project_id].error.clone()
+        }
+
+        pub fn projects(&self) -> Vec<String> {
+            self.0.slots().keys().cloned().collect()
+        }
+
+        pub fn drop_idle(&self, idle: Duration) -> bool {
+            self.0.drop_idle(idle)
+        }
+
+        pub async fn hold_builds(&self) -> tokio::sync::SemaphorePermit<'_> {
+            self.0.building.acquire().await.unwrap()
+        }
+    }
+
+    pub fn note_base_advance(
+        orch: &Orchestrator,
+        project_id: &str,
+        repo_path: &str,
+        default_branch: &str,
+    ) {
+        super::note_base_advance(orch, project_id, repo_path, default_branch);
+    }
+}

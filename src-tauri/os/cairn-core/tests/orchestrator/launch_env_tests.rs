@@ -8,10 +8,15 @@ use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHo
 use cairn_models::session::local::LocalSessionHost;
 use cairn_platform::services::process::{ChildProcess, RealProcessSpawner, SpawnConfig};
 
-use super::models::testing::{credentialed_config, seed_launch_credentials, seeded_orchestrator};
-use super::models::ModelRuntime;
-use super::Orchestrator;
-use crate::backends::{backend_for_name, launch};
+use cairn_core::internal::backends::{backend_for_name, launch};
+use cairn_core::internal::orchestrator::launch_testing::{
+    runner_callback_url, runner_stdio_attachment,
+};
+use cairn_core::internal::orchestrator::models::testing::{
+    credentialed_config, seed_launch_credentials, seeded_orchestrator,
+};
+use cairn_core::internal::orchestrator::models::ModelRuntime;
+use cairn_core::internal::orchestrator::Orchestrator;
 
 const HOME_URI: &str = "cairn://p/COVERAGE/1/1/builder";
 const CLAUDE_KEY: &str = "sk-ant-coverage-claude-key";
@@ -116,21 +121,21 @@ async fn launch(launched: &Launched, backend: &'static str, ephemeral: bool) -> 
     let mut launch_config = credentialed_config(orch, &run_id, &session_id, "sonnet", ephemeral);
     launch_config.working_dir = launched.work.display().to_string();
     if backend == "codex" {
-        launch_config.model = Some(crate::models::Model::new("gpt-coverage"));
+        launch_config.model = Some(cairn_core::models::Model::new("gpt-coverage"));
     }
-    launch_config.mcp = crate::config::mcp_setup::runner_stdio_attachment(orch, Some(HOME_URI));
-    let bearer = crate::callback::run_bearer::bearer_for_attachment(
+    launch_config.mcp = runner_stdio_attachment(orch, Some(HOME_URI));
+    let bearer = cairn_core::internal::callback::run_bearer::bearer_for_attachment(
         orch,
         &launch_config.mcp,
         &run_id,
         HOME_URI,
     )
     .unwrap();
-    let audience = crate::callback::run_bearer::audience_for_url(
-        &crate::fleet::residency::runner_callback_url(orch),
-    )
-    .unwrap();
-    let bearer_value = crate::callback::run_bearer::service_credential(&bearer, &audience).unwrap();
+    let audience =
+        cairn_core::internal::callback::run_bearer::audience_for_url(&runner_callback_url(orch))
+            .unwrap();
+    let bearer_value =
+        cairn_core::internal::callback::run_bearer::service_credential(&bearer, &audience).unwrap();
     launch_config.mcp_bearer = Some(bearer);
     let launch_orch = orch.clone();
     let runtime = tokio::runtime::Handle::current();
@@ -177,7 +182,7 @@ async fn recorded(dir: &Path, start: Start) -> (String, String) {
 }
 
 fn socket(orch: &Orchestrator) -> String {
-    crate::callback::run_bearer::callback_socket_path(&orch.config_dir)
+    cairn_core::internal::callback::run_bearer::callback_socket_path(&orch.config_dir)
         .display()
         .to_string()
 }
@@ -257,7 +262,7 @@ async fn the_pooled_codex_server_and_its_shim_carry_no_callback_credential() {
         env.lines().any(|line| line
             == format!(
                 "CAIRN_RUN_ID={}",
-                crate::callback::run_bearer::POOLED_CODEX_RUN_SENTINEL
+                cairn_core::internal::callback::run_bearer::POOLED_CODEX_RUN_SENTINEL
             )),
         "the pooled server was the one launched:\n{env}"
     );

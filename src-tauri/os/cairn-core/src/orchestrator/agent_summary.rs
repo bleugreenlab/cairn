@@ -138,7 +138,8 @@ impl Agent {
     }
 }
 
-fn vibe_mood(css_color: Option<&str>) -> usize {
+#[doc(hidden)]
+pub fn vibe_mood(css_color: Option<&str>) -> usize {
     let Some((lightness, chroma, hue)) = css_color.and_then(parse_css_color) else {
         return GRAY;
     };
@@ -578,34 +579,4 @@ async fn operator_waits(
     })
     .await?;
     Ok(found.into_iter().collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn moods_partition_the_hue_wheel_and_leave_colourless_vibes_gray() {
-        let color = |hue: i32, chroma: f32| format!("oklch(0.72 {chroma:.3} {hue})");
-        for (start, end, mood) in [
-            (0, 45, RED),
-            (45, 80, ORANGE),
-            (80, 115, YELLOW),
-            (115, 170, GREEN),
-            (170, 225, TEAL),
-            (225, 285, BLUE),
-            (285, 345, PURPLE),
-            (345, 361, RED),
-            (-95, -94, BLUE),
-        ] {
-            for hue in start..end {
-                assert_eq!(vibe_mood(Some(&color(hue, 0.06))), mood, "hue {hue}");
-            }
-        }
-        assert_eq!(vibe_mood(Some(&color(150, 0.02))), GREEN);
-        assert_eq!(vibe_mood(Some(&color(150, 0.019))), GRAY);
-        assert_eq!(vibe_mood(Some("oklch(1.2 0.06 150)")), GRAY);
-        assert_eq!(vibe_mood(Some("orchid")), GRAY);
-        assert_eq!(vibe_mood(None), GRAY);
-    }
 }

@@ -203,3 +203,75 @@ machines: []
     );
     assert_eq!(inventory.profiles.len(), before.profiles.len());
 }
+
+mod key_tests {
+    use cairn_core::internal::orchestrator::inference_keys;
+    use cairn_core::internal::orchestrator::inference_route::testing::{probe, route};
+    use cairn_core::surface_testing::sparks_db;
+    use cairn_fleet::models::inventory::load_inventory;
+    use cairn_fleet::models::records::testing::DSV4F;
+    use cairn_fleet::pools::PoolKey;
+    use cairn_inference::{Deployment, DeploymentId, Network};
+
+    #[tokio::test]
+    async fn an_engine_refusing_its_key_is_not_measured() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (status, expected) in [
+            ("401 Unauthorized", false),
+            ("403 Forbidden", false),
+            ("404 Not Found", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let deployment = Deployment {
+                id: "d".into(),
+                source: Default::default(),
+                profile: "p".into(),
+                machines: vec!["box".into()],
+                head: "box".into(),
+                api_port: listener.local_addr().unwrap().port(),
+                api_path: "/v1".into(),
+                health_path: "/health".into(),
+                standby: false,
+            };
+            let server = cairn_common::task::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0u8; 1024];
+                    let read = socket.read(&mut request).await.unwrap();
+                    let status = if request[..read].starts_with(b"GET /v1/models ") {
+                        status
+                    } else {
+                        "200 OK"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let (_, answered) = probe(&deployment, "127.0.0.1", None, "m").await;
+            assert_eq!(answered, expected, "{status}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_route_is_refused_while_its_key_cannot_be_read() {
+        let db = sparks_db("inference-route-unreadable-key").await;
+        let inventory = load_inventory(&db).await.unwrap();
+        let id = DeploymentId::from(DSV4F);
+        inference_keys::ensure(&id).unwrap();
+        let _broken = cairn_core::security::secret_store::break_for_test();
+        let refused = route(
+            &inventory,
+            &Network::default(),
+            &id,
+            &PoolKey::from("pool"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("API key could not be read"), "{refused}");
+    }
+}

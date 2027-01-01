@@ -4,6 +4,10 @@ use cairn_config::keybinds::{self, KeySequence, KeybindsFile};
 
 use super::Orchestrator;
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod provider_enablement;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod provider_enablement;
 
 // WHY: the operator credential is appended unconditionally because a configured
@@ -445,55 +449,23 @@ impl Orchestrator {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_update_without_channels_does_not_request_telegram_token() {
-        validate_telegram_channel_update(None, || {
-            panic!("Telegram token lookup must be lazy when channels are absent")
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn settings_update_with_channels_preserves_token_lookup_failure() {
-        let error = "Secret store unavailable: its data key cannot be read".to_string();
-        let result = validate_telegram_channel_update(Some(&ChannelsConfig::default()), || {
-            Err(error.clone())
-        });
-        assert_eq!(result, Err(error));
-    }
-
-    #[test]
-    fn settings_update_with_channels_requests_telegram_token() {
-        let mut requested = false;
-
-        validate_telegram_channel_update(Some(&ChannelsConfig::default()), || {
-            requested = true;
-            Ok(None)
-        })
-        .unwrap();
-
-        assert!(requested);
-    }
-}
-
 fn agy_home_in_use(home: &std::path::Path) -> bool {
     std::fs::read_dir(home).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-#[cfg(test)]
-mod agy_home_tests {
-    #[test]
-    fn only_a_home_agy_has_run_in_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("agy-home");
-        assert!(!super::agy_home_in_use(&home));
-        std::fs::create_dir_all(&home).unwrap();
-        assert!(!super::agy_home_in_use(&home));
-        std::fs::create_dir_all(home.join(".gemini")).unwrap();
-        assert!(super::agy_home_in_use(&home));
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
+    use super::ChannelsConfig;
+
+    pub fn validate_telegram_channel_update(
+        channels: Option<&ChannelsConfig>,
+        token: impl FnOnce() -> Result<Option<crate::security::BrokeredSecret>, String>,
+    ) -> Result<(), String> {
+        super::validate_telegram_channel_update(channels, token)
+    }
+
+    pub fn agy_home_in_use(home: &std::path::Path) -> bool {
+        super::agy_home_in_use(home)
     }
 }

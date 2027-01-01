@@ -11,6 +11,8 @@ use cairn_models::subscription::testing::TempHomes;
 use cairn_models::subscription::{ModelHost, Unsubscribed};
 use std::sync::Arc;
 
+mod accounts;
+
 async fn test_orchestrator() -> Orchestrator {
     test_builder().await.build()
 }

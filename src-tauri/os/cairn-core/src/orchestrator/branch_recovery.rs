@@ -15,26 +15,6 @@ pub(crate) const BUDGET_EXPLICIT: &str = "explicit";
 
 const REPAIR_ALLOWANCE: Duration = Duration::from_secs(20);
 
-#[cfg(test)]
-static TEST_REPAIR_ALLOWANCE_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-fn repair_allowance() -> Duration {
-    #[cfg(test)]
-    {
-        let override_ms = TEST_REPAIR_ALLOWANCE_MS.load(std::sync::atomic::Ordering::SeqCst);
-        if override_ms > 0 {
-            return Duration::from_millis(override_ms);
-        }
-    }
-    REPAIR_ALLOWANCE
-}
-
-#[cfg(test)]
-type RepairHook = Box<dyn Fn() + Send + Sync>;
-#[cfg(test)]
-static TEST_REPAIR_HOOK: Mutex<Option<RepairHook>> = Mutex::new(None);
-
 // WHY: A repair worker is in process and cannot be cancelled, so one that outlives its allowance
 // keeps running after the store lock is released; this registry stops a later attempt from
 // validating or clearing its fence meanwhile.
@@ -115,29 +95,30 @@ fn unrecorded_refusal(store: &Path) -> Option<String> {
         .map(|(_, reason)| reason.clone())
 }
 
-fn repair_backoff_seconds(attempts: i64) -> i64 {
+#[doc(hidden)]
+pub fn repair_backoff_seconds(attempts: i64) -> i64 {
     (300_i64 * (1_i64 << attempts.saturating_sub(1).clamp(0, 4))).min(3600)
 }
 
 #[derive(Debug, Clone)]
+#[doc(hidden)]
 pub struct RecoveryRecord {
-    pub(crate) id: String,
-    pub(crate) project_id: String,
-    pub(crate) store_path: String,
-    #[doc(hidden)]
+    pub id: String,
+    pub project_id: String,
+    pub store_path: String,
     pub scope: RecoveryScope,
-    pub(crate) phase: String,
-    pub(crate) budget_class: String,
-    pub(crate) principal: Option<String>,
-    pub(crate) operation: String,
-    pub(crate) affected: Vec<String>,
-    pub(crate) coordinates: RecoveryCoordinates,
-    pub(crate) diagnostic: String,
-    pub(crate) generation: i64,
-    pub(crate) repair_attempts: i64,
-    pub(crate) next_repair_at: i64,
-    pub(crate) last_repair_outcome: Option<String>,
-    pub(crate) created_at: i64,
+    pub phase: String,
+    pub budget_class: String,
+    pub principal: Option<String>,
+    pub operation: String,
+    pub affected: Vec<String>,
+    pub coordinates: RecoveryCoordinates,
+    pub diagnostic: String,
+    pub generation: i64,
+    pub repair_attempts: i64,
+    pub next_repair_at: i64,
+    pub last_repair_outcome: Option<String>,
+    pub created_at: i64,
 }
 
 impl RecoveryRecord {
@@ -187,7 +168,7 @@ impl RecoveryRecord {
         )
     }
 
-    fn notice(&self, outcome: &str) -> String {
+    pub fn notice(&self, outcome: &str) -> String {
         let survivors = if self.coordinates.survivors.is_empty() {
             String::new()
         } else {
@@ -799,7 +780,7 @@ async fn run_one_attempt(
                 .into(),
         );
     }
-    let allowance = repair_allowance();
+    let allowance = REPAIR_ALLOWANCE;
     let deadline = std::time::Instant::now() + allowance;
     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     ACTIVE_REPAIRS
@@ -921,14 +902,6 @@ fn attempt(
             );
         }
         *admitted = Some(coordinates.clone());
-    }
-    #[cfg(test)]
-    if let Some(hook) = TEST_REPAIR_HOOK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-    {
-        hook();
     }
     match cairn_vcs::jj::repair_branch_recovery(store, &coordinates, &record.id, merged_missing) {
         RepairVerdict::Verified { operation_id } => Attempt::Cleared(format!(
@@ -1319,148 +1292,17 @@ pub fn render_for_page(record: &RecoveryRecord) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
     use super::*;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn reporter_notice_uses_peer_identity_and_respects_its_mute() {
-        use crate::orchestrator::wakes::{mute, subscribe};
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-        use cairn_core_base::storage::SearchIndex;
-        use std::sync::Arc;
-
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("jj-branch-recovery-sender.db").await,
-        );
-        let config_dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(DbState::new(
-            db.clone(),
-            Arc::new(
-                SearchIndex::open_or_create(config_dir.path().join("search-index.db")).unwrap(),
-            ),
-        ));
-        let services = Arc::new(
-            TestServicesBuilder::new()
-                .with_process(RecordingProcessSpawner::new())
-                .build(),
-        );
-        let orch = Orchestrator::builder(
-            state,
-            services,
-            config_dir.path().to_path_buf(),
-            crate::surface_testing::surface_ports(),
-        )
-        .build();
-        db.execute_script(
-            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES ('p','default','P','prj','/tmp/p',1,1);
-             INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
-               VALUES ('t','p','execution','active','none',1,1);
-             INSERT INTO jobs(id, thread_id, project_id, node_name, uri_segment, status, created_at, updated_at)
-               VALUES ('j','t','p','thread','thread','idle',1,1);
-             INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
-               VALUES ('r','p','j','live',1,1);",
-        ).await.unwrap();
-        const REPORTER: &str = "cairn://reporters/jj-branch-recovery";
-        mute(&db, "j", "peer", None, None, None, None, "agent")
-            .await
-            .unwrap();
-        subscribe(&db, "j", "peer", Some(REPORTER), None, "agent")
-            .await
-            .unwrap();
-        let record = RecoveryRecord {
-            id: "recovery".into(),
-            project_id: "p".into(),
-            store_path: "/tmp/p".into(),
-            scope: RecoveryScope::Store,
-            phase: "restore_outcome_unknown".into(),
-            budget_class: BUDGET_AUTOMATIC.into(),
-            principal: None,
-            operation: "reconcile".into(),
-            affected: Vec::new(),
-            coordinates: RecoveryCoordinates {
-                scope: RecoveryScope::Store,
-                phase: cairn_vcs::jj::RollbackFailurePhase::RestoreOutcomeUnknown,
-                pre_op: None,
-                pre_view: None,
-                pre_git: None,
-                failed_view: None,
-                bookmarks: Vec::new(),
-                survivors: Vec::new(),
-                evidence: Vec::new(),
-            },
-            diagnostic: "unverified rollback".into(),
-            generation: 1,
-            repair_attempts: 0,
-            next_repair_at: 0,
-            last_repair_outcome: None,
-            created_at: 1,
-        };
-        announce(&orch, &db, &record, &record.notice("fenced"))
-            .await
-            .unwrap();
-        let pushes = db
-            .query_all(
-                "SELECT key, wake, boundary FROM attention_pushes WHERE recipient='j'",
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            pushes.len(),
-            1,
-            "the exact reporter reference enables delivery"
-        );
-        assert!(
-            !pushes[0].0.contains(":operator_message:"),
-            "a machine notice is not the user's word"
-        );
-        let urgency = db
-            .query_one(
-                "SELECT urgency FROM messages WHERE channel_type='direct'",
-                (),
-                |row| row.opt_text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(urgency.as_deref(), Some("steer"));
-        assert_eq!(pushes[0].1, "wake");
-        assert_eq!(pushes[0].2, "event", "the incident retains steer urgency");
-
-        mute(&db, "j", "peer", Some(REPORTER), None, None, None, "agent")
-            .await
-            .unwrap();
-        announce(&orch, &db, &record, &record.notice("fenced"))
-            .await
-            .unwrap();
-        let messages = db
-            .query_one(
-                "SELECT COUNT(*) FROM messages WHERE channel_type='thread' AND channel_id='t'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(messages, 2, "muting retains the thread conversation record");
-        let pushes_after = db
-            .query_one(
-                "SELECT COUNT(*) FROM attention_pushes WHERE recipient='j'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(pushes_after, 1, "the reporter mute prevents another wake");
-    }
-
-    #[test]
-    fn repair_backoff_starts_at_five_minutes_and_caps_at_an_hour() {
-        assert_eq!(repair_backoff_seconds(1), 300);
-        assert_eq!(repair_backoff_seconds(2), 600);
-        assert_eq!(repair_backoff_seconds(5), 3600);
-        assert_eq!(repair_backoff_seconds(50), 3600);
+    pub async fn announce(
+        orch: &Orchestrator,
+        db: &LocalDb,
+        record: &RecoveryRecord,
+        notice: &str,
+    ) -> Result<(), String> {
+        super::announce(orch, db, record, notice).await
     }
 }

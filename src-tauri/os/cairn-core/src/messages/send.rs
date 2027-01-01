@@ -1981,7 +1981,8 @@ async fn deliver_to_live(
 // WHY: A recipient's full launch can outlive the sender's callback deadline.
 const WAKE_REPLY_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 
-enum RecipientWake {
+#[doc(hidden)]
+pub enum RecipientWake {
     Muted,
     ReviewStopped,
     Settled(Result<delivery::NudgeOutcome, String>),
@@ -1992,7 +1993,8 @@ fn direct_message_reply(recipient_label: &str, outcome: String) -> String {
     format!("Sent direct message to {recipient_label}. {outcome}")
 }
 
-fn recipient_outcome(wake: RecipientWake) -> String {
+#[doc(hidden)]
+pub fn recipient_outcome(wake: RecipientWake) -> String {
     use delivery::NudgeOutcome;
     let wake = match wake {
         RecipientWake::Muted => {
@@ -2134,41 +2136,4 @@ fn describe_unsteered(kept: &[crate::messages::delivery::UnsteeredCall]) -> Stri
         .map(|call| call.describe(now_ms))
         .collect::<Vec<_>>()
         .join(", and ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::messages::delivery::{NudgeOutcome, UnsteeredCall};
-
-    #[test]
-    fn an_escalation_that_steers_nothing_names_the_call_its_reason_and_its_age() {
-        let since_ms = chrono::Utc::now().timestamp_millis() - 50 * 60_000;
-        let reply = recipient_outcome(RecipientWake::Settled(Ok(NudgeOutcome::Steered {
-            calls: vec!["run".into()],
-            detached: Vec::new(),
-            kept: vec![UnsteeredCall {
-                label: "slow review".into(),
-                why: "its batch runs inside Cairn on the runner".into(),
-                queued: false,
-                since_ms,
-            }],
-            ended_waits: Vec::new(),
-            set_aside_tasks: Vec::new(),
-        })));
-        assert!(
-            reply.starts_with(
-                "It is in a `run` call (`slow review`) whose batch has been running for 50m "
-            ),
-            "{reply}"
-        );
-        assert!(
-            reply.contains(
-                "which was not answered early because its batch runs inside Cairn on the runner. \
-                 It reads your message when that call returns"
-            ),
-            "{reply}"
-        );
-        assert!(reply.contains("action:\"stop\""), "{reply}");
-    }
 }

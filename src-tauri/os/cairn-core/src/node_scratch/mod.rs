@@ -11,15 +11,6 @@ pub mod put;
 pub mod report;
 pub mod snapshot;
 
-#[cfg(test)]
-#[allow(dead_code)]
-mod test_sync_fixture;
-
-#[cfg(test)]
-use crate as engine;
-#[cfg(test)]
-use crate::surface_testing::surface_ports as resource_port;
-
 pub use owner::{resolve_scratch, NodeScratch, ResolvedScratch};
 
 use cairn_common::executor_protocol::{

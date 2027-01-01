@@ -109,7 +109,8 @@ fn generated_paths(git: &StoreGit, head: &str, paths: &[&str]) -> Result<BTreeSe
     Ok(generated)
 }
 
-fn package_roots<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+#[doc(hidden)]
+pub fn package_roots<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
     paths
         .filter_map(|path| path.rsplit_once('/'))
         .filter(|(_, name)| MANIFESTS.contains(name))
@@ -117,7 +118,8 @@ fn package_roots<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
         .collect()
 }
 
-fn area(packages: &BTreeSet<String>, path: &str) -> String {
+#[doc(hidden)]
+pub fn area(packages: &BTreeSet<String>, path: &str) -> String {
     let mut directory = path;
     while let Some((parent, _)) = directory.rsplit_once('/') {
         if packages.contains(parent) {
@@ -132,32 +134,5 @@ fn area(packages: &BTreeSet<String>, path: &str) -> String {
             .collect::<Vec<_>>()
             .join("/"),
         None => ".".to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_path_belongs_to_its_nearest_package_or_its_top_directories() {
-        let packages = package_roots(
-            [
-                "Cargo.toml",
-                "os/a/Cargo.toml",
-                "os/a/ui/package.json",
-                "os/a/src/lib.rs",
-            ]
-            .into_iter(),
-        );
-        for (path, expected) in [
-            ("os/a/src/deep/lib.rs", "os/a"),
-            ("os/a/ui/src/x.ts", "os/a/ui"),
-            ("docs/guide/a/b.md", "docs/guide"),
-            ("docs/x.md", "docs"),
-            ("README.md", "."),
-        ] {
-            assert_eq!(area(&packages, path), expected, "{path}");
-        }
     }
 }

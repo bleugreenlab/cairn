@@ -25,15 +25,16 @@ pub(crate) const WORK_IN_PROCESS_SQL: &str =
 pub const TASK_RETURN_GRACE_SECS: u64 = 300;
 
 #[derive(Debug)]
-struct LifetimeFacts {
-    session_id: String,
-    session_status: String,
-    backend: String,
-    job_id: String,
-    job_status: String,
-    work_in_process: bool,
-    returned_task: bool,
-    last_provider_request_at: Option<i64>,
+#[doc(hidden)]
+pub struct LifetimeFacts {
+    pub session_id: String,
+    pub session_status: String,
+    pub backend: String,
+    pub job_id: String,
+    pub job_status: String,
+    pub work_in_process: bool,
+    pub returned_task: bool,
+    pub last_provider_request_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,8 @@ pub enum RetireCause {
 }
 
 impl RetireCause {
-    fn exit_reason(self) -> &'static str {
+    #[doc(hidden)]
+    pub fn exit_reason(self) -> &'static str {
         match self {
             Self::SessionClosed => "session_closed",
             Self::JobCancelled => "job_cancelled",
@@ -110,7 +112,8 @@ pub struct Retired {
     pub backend: String,
 }
 
-fn lifetime_verdict(
+#[doc(hidden)]
+pub fn lifetime_verdict(
     facts: &LifetimeFacts,
     process_idle_secs: u64,
     now: i64,
@@ -140,7 +143,8 @@ fn lifetime_verdict(
     }
 }
 
-fn lifetime_facts_sql() -> String {
+#[doc(hidden)]
+pub fn lifetime_facts_sql() -> String {
     format!(
         "SELECT r.id, s.id, s.status, s.backend, j.id, j.status,
                 {WORK_IN_PROCESS_SQL},
@@ -420,92 +424,4 @@ pub fn launch_still_wanted(
         super::common::run_status(orch, run_id).as_deref(),
         Some(status) if status != "starting" && status != "live"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn facts(returned_task: bool, work_in_process: bool) -> LifetimeFacts {
-        LifetimeFacts {
-            session_id: "s".into(),
-            session_status: "open".into(),
-            backend: "claude".into(),
-            job_id: "j".into(),
-            job_status: "complete".into(),
-            work_in_process,
-            returned_task,
-            last_provider_request_at: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn lifetime_facts_seek_by_key_and_read_no_events() {
-        let db = cairn_core_base::storage::migrated_test_db("lifetime-facts-plan").await;
-        let plan = cairn_core_base::storage::query_plan(
-            &db,
-            &lifetime_facts_sql(),
-            vec![r#"["a","b"]"#.to_string().into()],
-        )
-        .await;
-        for key in [
-            "SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)",
-            "SEARCH s USING INDEX sqlite_autoindex_sessions_1 (id=?)",
-            "SEARCH j USING INDEX sqlite_autoindex_jobs_1 (id=?)",
-        ] {
-            assert!(plan.contains(key), "{key} missing from:\n{plan}");
-        }
-        assert!(!plan.contains("events"), "{plan}");
-    }
-
-    #[test]
-    fn a_returned_task_retires_after_its_grace_and_not_before() {
-        let now = 1_000_000;
-        let returned = facts(true, false);
-        assert_eq!(
-            lifetime_verdict(&returned, TASK_RETURN_GRACE_SECS, now),
-            Some(RetireCause::TaskReturned)
-        );
-        assert_eq!(returned.session_status, "open");
-        assert_eq!(RetireCause::TaskReturned.exit_reason(), "task_returned");
-        assert_eq!(
-            lifetime_verdict(&returned, TASK_RETURN_GRACE_SECS - 1, now),
-            None
-        );
-        assert_eq!(
-            lifetime_verdict(&facts(true, true), 3 * TASK_RETURN_GRACE_SECS, now),
-            None
-        );
-        assert_eq!(
-            lifetime_verdict(&facts(false, false), TASK_RETURN_GRACE_SECS, now),
-            None
-        );
-    }
-
-    #[test]
-    fn an_idle_top_level_job_retires_only_past_its_horizon() {
-        let now = 1_000_000;
-        let idle = LifetimeFacts {
-            job_status: "idle".into(),
-            ..facts(false, false)
-        };
-        assert_eq!(
-            lifetime_verdict(&idle, 10 * TASK_RETURN_GRACE_SECS, now),
-            None
-        );
-        assert_eq!(
-            lifetime_verdict(&idle, 3600, now),
-            Some(RetireCause::IdlePastHorizon)
-        );
-        let agy = LifetimeFacts {
-            backend: "agy".into(),
-            last_provider_request_at: Some(now - 7_199),
-            ..idle
-        };
-        assert_eq!(lifetime_verdict(&agy, 7_199, now), None);
-        assert_eq!(
-            lifetime_verdict(&agy, 7_200, now + 1),
-            Some(RetireCause::IdlePastHorizon)
-        );
-    }
 }

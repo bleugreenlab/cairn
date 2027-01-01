@@ -4,7 +4,8 @@ use crate::orchestrator::Orchestrator;
 use cairn_common::shell_words::command_for_classification;
 use cairn_core_base::services::sandbox;
 
-fn is_safe_jj_workspace_refresh_status_command(command: &str) -> bool {
+#[doc(hidden)]
+pub fn is_safe_jj_workspace_refresh_status_command(command: &str) -> bool {
     let segments: Vec<&str> = command.split("&&").map(str::trim).collect();
     if segments.len() != 2 {
         return false;
@@ -365,141 +366,28 @@ fn apply_session_grants(policy: &mut sandbox::SandboxPolicy, granted: &[String])
 
 pub const READ_ONLY_CHECKOUT_DENIAL: &str = "This command tried to write the project's own checkout on this machine, which is read-only for agents — the write was blocked by the kernel sandbox, and nothing was left behind. Make the change in your own working directory instead: `write` for file edits, or a `run` batch carrying a `commit_msg`.";
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
     use super::*;
 
-    #[test]
-    fn resident_policy_serialization_carries_only_explicit_grants() {
-        use crate::authorization::fence::Crossing;
-        let checkout = std::path::Path::new("/work/wt");
-        let explicit = std::path::Path::new("/etc/hosts");
-        let defaults = sandbox::default_writable_extra();
-        for readonly in [false, true] {
-            let mut policy = run_fence_policy(checkout, readonly, vec![]);
-            let serialized = serde_json::to_value(resident_sandbox_policy(&policy)).unwrap();
-            assert_eq!(serialized["writableExtra"], serde_json::json!([]));
-            let wire: cairn_common::executor_protocol::ResidentSandboxPolicy =
-                serde_json::from_value(serialized).unwrap();
-            for default in &defaults {
-                assert!(!wire
-                    .writable_extra
-                    .contains(&default.to_string_lossy().into_owned()));
-            }
-            apply_session_grants(&mut policy, &[Crossing::write_outside(explicit).descriptor]);
-            let serialized = serde_json::to_value(resident_sandbox_policy(&policy)).unwrap();
-            assert_eq!(
-                serialized["writableExtra"],
-                serde_json::json!([explicit.to_string_lossy()])
-            );
-            assert_eq!(serialized["worktreeWritable"], !readonly);
-        }
+    pub fn run_fence_policy(
+        checkout: &std::path::Path,
+        readonly: bool,
+        deny_read: Vec<std::path::PathBuf>,
+    ) -> sandbox::SandboxPolicy {
+        super::run_fence_policy(checkout, readonly, deny_read)
     }
 
-    #[test]
-    fn safe_jj_workspace_refresh_status_command_rejects_extra_shell_work() {
-        assert!(!is_safe_jj_workspace_refresh_status_command(
-            "jj workspace update-stale; touch outside && jj st"
-        ));
-        assert!(!is_safe_jj_workspace_refresh_status_command(
-            "jj workspace update-stale && jj log"
-        ));
+    pub fn apply_session_grants(policy: &mut sandbox::SandboxPolicy, granted: &[String]) {
+        super::apply_session_grants(policy, granted)
     }
 
-    #[test]
-    fn session_grants_reach_a_policy_only_as_a_bounded_grant() {
-        use crate::authorization::fence::Crossing;
-        let read = std::path::Path::new("/outside/known_hosts");
-        // WHY: Landlock grants only a path that exists.
-        let write = std::path::Path::new("/etc/hosts");
-        let granted = vec![
-            Crossing::read_denied(read).descriptor,
-            Crossing::write_outside(write).descriptor,
-            Crossing::write_outside(std::path::Path::new("/home/dev/.cairn")).descriptor,
-            "git status --short".to_string(),
-        ];
-        let checkout = std::path::Path::new("/work/wt");
-        let baseline = sandbox::SandboxPolicy::for_run(checkout, &[], vec![]);
-        let mut policy = baseline.clone();
-
-        apply_session_grants(&mut policy, &granted);
-
-        let mut expected = baseline.writable_extra;
-        expected.push(write.to_path_buf());
-        assert_eq!(policy.writable_extra, expected);
-        assert_eq!(policy.readable_extra, vec![read.to_path_buf()]);
-    }
-
-    #[test]
-    fn safe_jj_workspace_refresh_status_carveout_grants_only_repo_pointer_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let worktree = dir.path().join("ws");
-        let jj_dir = worktree.join(".jj");
-        let store_repo = dir.path().join("store").join(".jj").join("repo");
-        std::fs::create_dir_all(&jj_dir).unwrap();
-        std::fs::create_dir_all(&store_repo).unwrap();
-        std::fs::write(jj_dir.join("repo"), "../../store/.jj/repo\n").unwrap();
-
-        let mut policy = {
-            let mut policy =
-                sandbox::SandboxPolicy::for_run(std::path::Path::new("/"), &[], Vec::new());
-            policy.worktree = worktree.clone();
-            policy.writable_extra = vec![];
-            policy.deny_read = vec![];
-            policy.writable_regex = vec![];
-            policy.worktree_writable = true;
-            policy.socket_resolvable = vec![];
-            policy.control_sockets = Vec::new();
-            policy.readable_extra = vec![];
-            policy.violation_tag = sandbox::ViolationTag::fresh();
-            policy.reach = Default::default();
-            policy.withheld_logins = sandbox::withheld_from_fenced_runs();
-            policy
-        };
-        apply_safe_jj_workspace_refresh_status_carveout(
-            &mut policy,
-            &worktree,
-            Some("jj workspace update-stale && jj st"),
-        );
-
-        assert_eq!(
-            policy.writable_extra,
-            vec![store_repo.canonicalize().unwrap()]
-        );
-    }
-
-    #[test]
-    fn safe_jj_workspace_refresh_status_carveout_rejects_other_commands() {
-        let dir = tempfile::tempdir().unwrap();
-        let worktree = dir.path().join("ws");
-        let jj_dir = worktree.join(".jj");
-        let store_repo = dir.path().join("store").join(".jj").join("repo");
-        std::fs::create_dir_all(&jj_dir).unwrap();
-        std::fs::create_dir_all(&store_repo).unwrap();
-        std::fs::write(jj_dir.join("repo"), "../../store/.jj/repo\n").unwrap();
-
-        let mut policy = {
-            let mut policy =
-                sandbox::SandboxPolicy::for_run(std::path::Path::new("/"), &[], Vec::new());
-            policy.worktree = worktree.clone();
-            policy.writable_extra = vec![];
-            policy.deny_read = vec![];
-            policy.writable_regex = vec![];
-            policy.worktree_writable = true;
-            policy.socket_resolvable = vec![];
-            policy.control_sockets = Vec::new();
-            policy.readable_extra = vec![];
-            policy.violation_tag = sandbox::ViolationTag::fresh();
-            policy.reach = Default::default();
-            policy.withheld_logins = sandbox::withheld_from_fenced_runs();
-            policy
-        };
-        apply_safe_jj_workspace_refresh_status_carveout(
-            &mut policy,
-            &worktree,
-            Some("jj workspace update-stale && jj st && touch outside"),
-        );
-
-        assert!(policy.writable_extra.is_empty());
+    pub fn apply_safe_jj_workspace_refresh_status_carveout(
+        policy: &mut sandbox::SandboxPolicy,
+        checkout: &std::path::Path,
+        command_for_grant: Option<&str>,
+    ) {
+        super::apply_safe_jj_workspace_refresh_status_carveout(policy, checkout, command_for_grant)
     }
 }

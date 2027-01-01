@@ -108,39 +108,3 @@ pub(super) async fn recovery_keeps_hold(
     }
     Ok(false)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::execution::jobs::lifecycle::ContinuationIntent;
-    use crate::execution::jobs::{ResumeContext, WakeCause};
-
-    #[test]
-    fn only_a_whole_continuation_delivers_queued_input() {
-        let queued = ResumeContext {
-            delivers_queued: true,
-            ..Default::default()
-        };
-        let whole = serde_json::to_string(&HeldContinuation::capture(
-            None,
-            Some(&queued),
-            &ContinuationIntent::Normal,
-            WakeCause::System,
-        ))
-        .unwrap();
-        for (payload, delivers) in [
-            (whole.as_str(), true),
-            (r#"{"delivers_queued":true}"#, false),
-            (r#"{"delivers_queued":true"#, false),
-        ] {
-            let hold: ProviderLimitHold = serde_json::from_value(serde_json::json!({
-                "id": "hold", "jobId": "job", "kind": "resume", "backend": "codex",
-                "boundarySource": "recheck", "observedCount": 1, "launchAttempts": 0,
-                "launchFailuresJson": "[]", "state": "active", "createdAt": 1, "updatedAt": 1,
-                "resumeJson": payload
-            }))
-            .unwrap();
-            assert_eq!(delivers_queued(&hold), delivers, "{payload}");
-        }
-    }
-}

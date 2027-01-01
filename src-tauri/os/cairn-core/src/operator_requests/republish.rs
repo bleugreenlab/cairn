@@ -20,7 +20,8 @@ pub enum FactsInput {
     Sweep,
 }
 
-pub(crate) const INTERVAL: Duration = Duration::from_secs(2);
+#[doc(hidden)]
+pub const INTERVAL: Duration = Duration::from_secs(2);
 
 static SENDER: OnceLock<mpsc::UnboundedSender<FactsInput>> = OnceLock::new();
 
@@ -48,12 +49,13 @@ struct Slot {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Coalescer {
+#[doc(hidden)]
+pub struct Coalescer {
     slots: HashMap<String, Slot>,
 }
 
 impl Coalescer {
-    pub(crate) fn signal(&mut self, id: &str, now: Instant) -> bool {
+    pub fn signal(&mut self, id: &str, now: Instant) -> bool {
         match self.slots.get_mut(id) {
             Some(slot) if slot.due || now < slot.last + INTERVAL => {
                 slot.due = true;
@@ -76,7 +78,7 @@ impl Coalescer {
         }
     }
 
-    pub(crate) fn next_due(&self) -> Option<Instant> {
+    pub fn next_due(&self) -> Option<Instant> {
         self.slots
             .values()
             .filter(|slot| slot.due)
@@ -84,7 +86,7 @@ impl Coalescer {
             .min()
     }
 
-    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<String> {
+    pub fn take_due(&mut self, now: Instant) -> Vec<String> {
         let mut due = Vec::new();
         self.slots.retain(|id, slot| {
             if now < slot.last + INTERVAL {
@@ -214,40 +216,5 @@ pub async fn recompute(orch: &Orchestrator, id: &str) {
     if let Err(error) = super::publish(orch, &request, adapter.as_ref()).await {
         let error = super::scrub_text(error);
         tracing::debug!(request_id = %id, %error, "operator request facts republish failed");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_burst_runs_the_leading_signal_and_one_trailing_run() {
-        let start = Instant::now();
-        let mut coalescer = Coalescer::default();
-        let mut runs = Vec::new();
-        for flap in 0..50u64 {
-            let at = start + Duration::from_millis(flap * 20);
-            if coalescer.signal("r", at) {
-                runs.push(at);
-            }
-            runs.extend(coalescer.take_due(at).into_iter().map(|_| at));
-        }
-        let last_flap = start + Duration::from_millis(49 * 20);
-        assert_eq!(
-            runs,
-            vec![start],
-            "only the leading flap ran inside the burst"
-        );
-        let due = coalescer.next_due().expect("a trailing run is due");
-        assert_eq!(due, start + INTERVAL);
-        assert!(due > last_flap);
-        assert_eq!(coalescer.take_due(due), vec!["r".to_string()]);
-        runs.push(due);
-        assert!(runs.len() <= 2);
-        assert_eq!(runs.iter().filter(|at| **at > last_flap).count(), 1);
-        assert_eq!(coalescer.next_due(), None);
-        assert!(coalescer.take_due(due + INTERVAL).is_empty());
-        assert!(coalescer.signal("r", due + INTERVAL * 2));
     }
 }

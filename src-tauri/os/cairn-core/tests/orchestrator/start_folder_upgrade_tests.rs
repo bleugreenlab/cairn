@@ -9,13 +9,13 @@ use cairn_platform::services::process::RealProcessSpawner;
 use serde_json::Value;
 
 use super::launch_env_tests::StandInHost;
-use super::models::ModelRuntime;
-use super::Orchestrator;
-use crate::agent_process::orphan::{ProcessEntry, ProcessPresence, ProcessTable};
-use crate::runs::queries::restart_resume_tests::{
+use cairn_core::internal::agent_process::orphan::{ProcessEntry, ProcessPresence, ProcessTable};
+use cairn_core::internal::orchestrator::models::ModelRuntime;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::queries::restart_resume_tests::{
     resume, seed_node_job, seed_turn, test_orchestrator, BOOT_AT,
 };
-use crate::runs::queries::RestartResumeSummary;
+use cairn_core::runs::queries::RestartResumeSummary;
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -254,7 +254,7 @@ async fn processes_left_in_a_job_folder_are_stopped_and_their_conversations_resu
     );
     let sweeping = orch.clone();
     tokio::task::spawn_blocking(move || {
-        crate::runs::queries::reconcile_stale_runs(
+        cairn_core::runs::queries::reconcile_stale_runs(
             &sweeping,
             sweeping.services.emitter.as_ref(),
             BOOT_AT,

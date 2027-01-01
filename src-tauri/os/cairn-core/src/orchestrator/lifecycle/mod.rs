@@ -50,6 +50,9 @@ pub use backend_turn::{
     apply_owned_turn_outcome, fail_owned_turn, was_host_interrupted, ClaudeTurnContext,
     CodexTurnContext,
 };
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use backend_turn::{interrupt_settlement, InterruptSettlement};
 
 pub use crate::workflow_host::rearm_failed_resolutions_on_startup;
 pub(crate) use cairn_session::runs::queries::CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON;

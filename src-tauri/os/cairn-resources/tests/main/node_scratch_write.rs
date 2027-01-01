@@ -2,7 +2,7 @@ use cairn_common::executor_protocol::ScratchWriteBackOutcome;
 use cairn_core::internal as engine;
 use cairn_core::surface_testing::surface_ports as resource_port;
 
-#[path = "../../../cairn-core/src/node_scratch/test_sync_fixture.rs"]
+#[path = "../../../cairn-core/tests/domains/node_scratch/test_sync_fixture.rs"]
 mod sync_fixture;
 use sync_fixture::{applied, read, world, World};
 

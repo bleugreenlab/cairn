@@ -5,13 +5,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::Instrument;
 
-pub(super) struct SweepTick {
+pub struct SweepTick {
     span: tracing::Span,
     parts: Mutex<Vec<(&'static str, Duration)>>,
 }
 
 impl SweepTick {
-    pub(super) fn start() -> Arc<Self> {
+    pub fn start() -> Arc<Self> {
         Arc::new(Self {
             span: tracing::info_span!(
                 target: "profiler",
@@ -24,21 +24,21 @@ impl SweepTick {
         })
     }
 
-    pub(super) async fn time<F: Future>(&self, name: &'static str, sweep: F) -> F::Output {
+    pub async fn time<F: Future>(&self, name: &'static str, sweep: F) -> F::Output {
         let started = Instant::now();
         let output = sweep.instrument(self.span.clone()).await;
         self.add(name, started.elapsed());
         output
     }
 
-    pub(super) fn run<T>(&self, name: &'static str, sweep: impl FnOnce() -> T) -> T {
+    pub fn run<T>(&self, name: &'static str, sweep: impl FnOnce() -> T) -> T {
         let started = Instant::now();
         let output = self.span.in_scope(sweep);
         self.add(name, started.elapsed());
         output
     }
 
-    pub(super) async fn blocking(
+    pub async fn blocking(
         self: &Arc<Self>,
         sweeps: impl FnOnce(&Self) + Send + 'static,
     ) -> Result<(), tokio::task::JoinError> {
@@ -77,35 +77,5 @@ impl Drop for SweepTick {
             "slowest_ms",
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn each_sub_sweeps_time_lands_under_its_own_name() {
-        let capture = cairn_common::logging::ProfilerCapture::install();
-        let tick = SweepTick::start();
-        for _ in 0..2 {
-            tick.time("slow_async", tokio::time::sleep(Duration::from_millis(250)))
-                .await;
-        }
-        tick.time("quick_async", tokio::time::sleep(Duration::from_millis(5)))
-            .await;
-        tick.blocking(|tick| tick.run("blocking", || ()))
-            .await
-            .unwrap();
-        drop(tick);
-
-        let spans = capture.span_meta("process_sweep");
-        assert_eq!(spans.len(), 1, "{spans:?}");
-        assert_eq!(
-            spans[0]["sweeps"],
-            "slow_async=500.0,quick_async=5.0,blocking_pool_wait=0.0,blocking=0.0"
-        );
-        assert_eq!(spans[0]["slowest"], "slow_async");
-        assert_eq!(spans[0]["slowest_ms"], 500);
     }
 }

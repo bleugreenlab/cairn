@@ -1237,85 +1237,6 @@ impl Orchestrator {
     }
 }
 
-#[cfg(test)]
-mod query_credential_tests {
-    use super::testing::{hub_reply, workspace_with_hub};
-    use super::*;
-    use cairn_models::interface::complete::{
-        Complete, CompletionCall, CompletionReply, CompletionWire,
-    };
-    use cairn_secret_store::{Expected, SlotValue};
-
-    #[derive(Default)]
-    struct Authorizations(Mutex<Vec<String>>);
-
-    impl Complete for Authorizations {
-        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
-            let CompletionWire::Embeddings(endpoint) = call.wire else {
-                panic!("a hub embeds over the OpenAI wire");
-            };
-            let sent = endpoint
-                .headers
-                .iter()
-                .find(|(name, _)| name == "authorization")
-                .map(|(_, value)| value.clone());
-            self.0.lock().unwrap().push(sent.unwrap_or_default());
-            Ok(CompletionReply::Embeddings(
-                serde_json::from_value(hub_reply(1)).unwrap(),
-            ))
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_repeated_query_sends_the_key_its_slot_holds_now() {
-        let (mut orch, _, key) = workspace_with_hub(Vec::new()).await;
-        let sent = Arc::new(Authorizations::default());
-        orch.models_runtime.complete = sent.clone();
-        let ask = |orch: &Orchestrator| {
-            orch.embed_query_once(
-                &format!("{key}/qwen/qwen3-embedding-4b"),
-                &EmbedRequest {
-                    texts: vec!["what is cairn".into()],
-                    purpose: Purpose::Query,
-                    width: Width::Native,
-                },
-                Duration::from_secs(5),
-                &AtomicBool::new(false),
-            )
-        };
-        ask(&orch).unwrap();
-
-        let metadata = orch.provider_metadata().unwrap().unwrap();
-        let account = &metadata.accounts[0];
-        let (locator, label) = crate::credentials::provider_slot(account).unwrap();
-        let secrets = orch.provider_secret_backend().unwrap();
-        let held = secrets.lookup(&locator).unwrap().unwrap();
-        let rotated = secrets
-            .put(
-                account.api_provider.as_str(),
-                locator.clone(),
-                label,
-                SlotValue::single(
-                    crate::credentials::API_KEY_FIELD,
-                    zeroize::Zeroizing::new("sk-hub-replaced".into()),
-                ),
-                held.provenance,
-            )
-            .unwrap();
-        ask(&orch).unwrap();
-        assert_eq!(
-            *sent.0.lock().unwrap(),
-            ["Bearer sk-hub", "Bearer sk-hub-replaced"]
-        );
-
-        assert!(secrets
-            .remove_if(&locator, &Expected::from(&rotated))
-            .unwrap());
-        assert!(ask(&orch).is_err(), "an earlier key is not reused");
-        assert_eq!(sent.0.lock().unwrap().len(), 2);
-    }
-}
-
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use std::collections::VecDeque;
@@ -1333,50 +1254,42 @@ pub mod testing {
     };
     use crate::orchestrator::Orchestrator;
 
-    #[test]
-    fn a_query_route_is_resolved_again_when_its_endpoint_is_gone() {
-        use super::{route_lost, EmbedError, Once, Resolved};
-        let routes: Resolved<String> = Resolved::new(std::time::Duration::from_secs(300));
-        let endpoint = Mutex::new("sp1".to_string());
-        let resolved = Mutex::new(0);
-        let resolve = || -> Result<String, Once> {
-            *resolved.lock().unwrap() += 1;
-            Ok(endpoint.lock().unwrap().clone())
-        };
-        let live = Mutex::new("sp1".to_string());
-        let send = |route: &String| -> Result<String, Once> {
-            if *route == *live.lock().unwrap() {
-                Ok(route.clone())
-            } else {
-                Err(Once::Failed(EmbedError::Completion(
-                    CompletionError::Unreachable(format!("{route} refused the connection")),
-                )))
-            }
-        };
-        let call = |selection: &str| routes.call(selection, resolve, send, route_lost).unwrap();
+    pub struct QueryRoutes<R>(super::Resolved<R>);
 
-        assert_eq!(call("m"), "sp1");
-        assert_eq!(call("m"), "sp1");
-        assert_eq!(*resolved.lock().unwrap(), 1, "the route is reused");
+    impl<R> QueryRoutes<R> {
+        pub fn new(ttl: Duration) -> Self {
+            Self(super::Resolved::new(ttl))
+        }
 
-        *endpoint.lock().unwrap() = "fedora".to_string();
-        *live.lock().unwrap() = "fedora".to_string();
-        assert_eq!(call("m"), "fedora");
-        assert_eq!(*resolved.lock().unwrap(), 2, "resolved again once");
-        assert_eq!(call("m"), "fedora");
-        assert_eq!(*resolved.lock().unwrap(), 2);
+        pub fn call<T, E>(
+            &self,
+            key: &str,
+            resolve: impl Fn() -> Result<R, E>,
+            send: impl Fn(&R) -> Result<T, E>,
+            lost: impl Fn(&E) -> bool,
+        ) -> Result<T, E> {
+            self.0.call(key, resolve, send, lost)
+        }
+    }
 
-        assert_eq!(call("other"), "fedora");
-        assert_eq!(
-            *resolved.lock().unwrap(),
-            3,
-            "a new selection resolves its own"
-        );
+    pub fn route_lost(failure: &super::Once) -> bool {
+        super::route_lost(failure)
+    }
 
-        *live.lock().unwrap() = "nowhere".to_string();
-        let fresh: Resolved<String> = Resolved::new(std::time::Duration::from_secs(300));
-        assert!(fresh.call("m", resolve, send, route_lost).is_err());
-        assert_eq!(*resolved.lock().unwrap(), 4);
+    pub fn embed_query_once(
+        orch: &Orchestrator,
+        model: &str,
+        request: &super::EmbedRequest,
+        within: Duration,
+        cancel: &super::AtomicBool,
+    ) -> Result<super::Embeddings, super::Once> {
+        orch.embed_query_once(model, request, within, cancel)
+    }
+
+    pub fn provider_secret_backend(
+        orch: &Orchestrator,
+    ) -> Option<Arc<dyn crate::credentials::AccountSecrets>> {
+        orch.provider_secret_backend()
     }
 
     #[cfg(any(test, feature = "test-utils"))]

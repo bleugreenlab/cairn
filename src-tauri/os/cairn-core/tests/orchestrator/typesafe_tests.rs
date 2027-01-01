@@ -1,7 +1,7 @@
-pub use super::typesafe_testing::*;
-use crate::backends::typesafe::TYPESAFE_BACKEND_KEY;
-use crate::backends::{backend_for_name, launch};
-use crate::models::decision::DecisionFailure;
+use cairn_core::internal::backends::typesafe::TYPESAFE_BACKEND_KEY;
+use cairn_core::internal::backends::{backend_for_name, launch};
+use cairn_core::internal::orchestrator::typesafe_testing::*;
+use cairn_core::models::decision::DecisionFailure;
 use cairn_models::interface::{ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
 #[tokio::test(flavor = "multi_thread")]
@@ -61,8 +61,12 @@ async fn without_a_key_typesafe_offers_nothing() {
 async fn sessions_and_completions_are_refused() {
     let (orch, server) = workspace(true, false).await;
     let backend = backend_for_name(Some(TYPESAFE_BACKEND_KEY));
-    let config =
-        super::models::testing::config("run-typesafe", "session-typesafe", "jev-1.14.0", false);
+    let config = cairn_core::internal::orchestrator::models::testing::config(
+        "run-typesafe",
+        "session-typesafe",
+        "jev-1.14.0",
+        false,
+    );
     let refused =
         launch::start_session(&orch, TYPESAFE_BACKEND_KEY, backend.as_ref(), config).unwrap_err();
     assert!(refused.contains("jev-1.14.0"), "{refused}");

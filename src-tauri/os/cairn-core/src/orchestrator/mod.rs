@@ -6,10 +6,18 @@ use cairn_fleet::handle::DrainProjectionFleetExt as _;
 use cairn_fleet::handle::ResidencyRoutesFleetInternal as _;
 pub mod account_events;
 pub mod account_manager;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod account_notice;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod account_notice;
 pub mod addons;
 pub mod agent_summary;
 pub mod agents;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod agy_profiles;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod agy_profiles;
 pub mod attention;
 pub mod attention_delivery;
@@ -23,6 +31,10 @@ pub mod build_services;
 pub mod catalog_discovery;
 pub mod catch_up;
 pub mod check_config_boot;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod claude_credentials;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod claude_credentials;
 pub mod config_resource;
 mod config_store_write;
@@ -32,6 +44,10 @@ pub mod custom_providers;
 pub mod decide;
 #[doc(hidden)]
 pub mod decide_adapters;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod subscription_periods;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
@@ -41,6 +57,10 @@ pub use decide_adapters::{AdapterBinding, AdapterStaging, AdapterUse, DecideCall
 pub mod base_branch_sync;
 pub mod complete;
 pub mod embed;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod stranded_checkout;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod stranded_checkout;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod unlanded_default;
@@ -89,10 +109,22 @@ pub mod render_slots;
 pub mod replay_base;
 pub mod served_api;
 pub mod session;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod settings;
+#[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod settings;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod sign_in_notices;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod sign_in_notices;
 pub use sign_in_notices::time_left as sign_in_time_left;
 pub mod host_network;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod installation_read;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod installation_read;
 pub mod runner_storage;
 pub mod skills;
@@ -101,6 +133,10 @@ pub mod startup_readiness;
 pub use startup_readiness::StartupReadiness;
 #[doc(hidden)]
 pub mod store_lock;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod sweep_tick;
+#[cfg(not(any(test, feature = "test-utils")))]
 mod sweep_tick;
 pub(crate) use store_lock::branch_preparation_operation;
 pub use store_lock::describe_preparation_wait;
@@ -4785,13 +4821,9 @@ impl Orchestrator {
     }
 }
 
-#[cfg(all(test, unix))]
-mod launch_env_tests;
-#[cfg(all(test, unix))]
-mod start_folder_upgrade_tests;
-#[cfg(test)]
-mod typesafe_tests;
-
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod launch_testing;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod typesafe_testing {
     use super::models::ModelRuntime;

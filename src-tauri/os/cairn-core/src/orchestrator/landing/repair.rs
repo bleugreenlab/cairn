@@ -16,12 +16,12 @@ const NOTICE_THREAD: &str = "devops";
 const ATTEMPT_PREFIX: &str = "bind-repair-";
 
 #[derive(Default)]
-pub(crate) struct Examined {
+pub struct Examined {
     tips: Mutex<HashMap<(String, String), String>>,
 }
 
 impl Examined {
-    fn first_look(&self, project_id: &str, branch: &str, tip: &str) -> bool {
+    pub fn first_look(&self, project_id: &str, branch: &str, tip: &str) -> bool {
         let mut tips = self.tips.lock().unwrap_or_else(|e| e.into_inner());
         let key = (project_id.to_string(), branch.to_string());
         if tips.get(&key).map(String::as_str) == Some(tip) {
@@ -428,19 +428,4 @@ async fn merged_issue(
 
 fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_tip_is_examined_once_per_branch() {
-        let examined = Examined::default();
-        assert!(examined.first_look("p", "main", "a"));
-        assert!(!examined.first_look("p", "main", "a"));
-        assert!(examined.first_look("p", "release", "a"));
-        assert!(examined.first_look("p", "main", "b"));
-        assert!(examined.first_look("q", "main", "b"));
-    }
 }

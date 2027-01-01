@@ -8,7 +8,8 @@ use std::sync::Arc;
 use crate::config::mcp_servers::McpServerConfig;
 use crate::security::BrokeredMcpConfig;
 
-pub(crate) mod untrusted;
+#[doc(hidden)]
+pub mod untrusted;
 
 pub const DEFAULT_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

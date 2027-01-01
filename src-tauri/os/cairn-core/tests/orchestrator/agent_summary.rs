@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::agent_summary::{AgentSummary, FleetSummary};
+use cairn_core::internal::orchestrator::agent_summary::{vibe_mood, AgentSummary, FleetSummary};
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
@@ -10,8 +10,13 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 const GREEN: usize = 0;
+const TEAL: usize = 1;
 const BLUE: usize = 2;
+const PURPLE: usize = 3;
 const GRAY: usize = 4;
+const YELLOW: usize = 5;
+const ORANGE: usize = 6;
+const RED: usize = 7;
 const FAILED: usize = 8;
 const BLOCKED: usize = 9;
 
@@ -409,4 +414,29 @@ async fn blocked_issues_list_the_oldest_eight_waits_once_each() {
         fleet.read().await.b,
         ["1234", "1235", "1243", "1242", "1241", "1240", "1239", "1238"]
     );
+}
+
+#[test]
+fn moods_partition_the_hue_wheel_and_leave_colourless_vibes_gray() {
+    let color = |hue: i32, chroma: f32| format!("oklch(0.72 {chroma:.3} {hue})");
+    for (start, end, mood) in [
+        (0, 45, RED),
+        (45, 80, ORANGE),
+        (80, 115, YELLOW),
+        (115, 170, GREEN),
+        (170, 225, TEAL),
+        (225, 285, BLUE),
+        (285, 345, PURPLE),
+        (345, 361, RED),
+        (-95, -94, BLUE),
+    ] {
+        for hue in start..end {
+            assert_eq!(vibe_mood(Some(&color(hue, 0.06))), mood, "hue {hue}");
+        }
+    }
+    assert_eq!(vibe_mood(Some(&color(150, 0.02))), GREEN);
+    assert_eq!(vibe_mood(Some(&color(150, 0.019))), GRAY);
+    assert_eq!(vibe_mood(Some("oklch(1.2 0.06 150)")), GRAY);
+    assert_eq!(vibe_mood(Some("orchid")), GRAY);
+    assert_eq!(vibe_mood(None), GRAY);
 }

@@ -1,7 +1,12 @@
-use super::*;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::projects::impact::testing::{note_base_advance, Graphs};
+use cairn_core::projects::impact::{current, ImpactView};
+use cairn_db::turso::params;
+use std::sync::Arc;
+use std::time::Duration;
 
-fn graphs(ids: &[&str]) -> Arc<ImpactGraphs> {
-    let graphs = Arc::new(ImpactGraphs::default());
+fn graphs(ids: &[&str]) -> Graphs {
+    let graphs = Graphs::default();
     for id in ids {
         assert!(graphs.claim(id));
     }
@@ -12,28 +17,20 @@ fn graphs(ids: &[&str]) -> Arc<ImpactGraphs> {
 fn a_refresh_is_claimed_once_and_released_with_its_error() {
     let graphs = graphs(&["p"]);
     assert!(!graphs.claim("p"));
-    drop(Refreshing {
-        graphs: graphs.clone(),
-        project_id: "p".to_string(),
-        error: Some("no objects".to_string()),
-    });
-    assert_eq!(graphs.slots()["p"].error.as_deref(), Some("no objects"));
+    graphs.finish("p", Some("no objects"));
+    assert_eq!(graphs.error("p").as_deref(), Some("no objects"));
     assert!(graphs.claim("p"), "a failed project can be tried again");
-    assert_eq!(graphs.slots()["p"].error, None);
+    assert_eq!(graphs.error("p"), None);
 }
 
 #[test]
 fn idle_projects_are_dropped_unless_they_are_refreshing() {
     let graphs = graphs(&["busy", "quiet"]);
-    drop(Refreshing {
-        graphs: graphs.clone(),
-        project_id: "quiet".to_string(),
-        error: None,
-    });
+    graphs.finish("quiet", None);
     assert!(graphs.drop_idle(Duration::from_secs(60)));
-    assert_eq!(graphs.slots().len(), 2);
+    assert_eq!(graphs.projects().len(), 2);
     assert!(graphs.drop_idle(Duration::ZERO));
-    assert_eq!(graphs.slots().keys().collect::<Vec<_>>(), ["busy"]);
+    assert_eq!(graphs.projects(), ["busy"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -67,18 +64,20 @@ async fn a_read_reports_warming_while_the_first_build_waits() {
         )),
         Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         home.path().to_path_buf(),
-        crate::surface_testing::surface_ports(),
+        cairn_core::surface_testing::surface_ports(),
     )
     .jj_binary_path(bin)
     .build();
+    crate::common::unit_test_defaults(&orch);
+    let graphs = Graphs::of(&orch);
 
     note_base_advance(&orch, "p", &repo.path().to_string_lossy(), "main");
     assert!(
-        orch.impact_graphs.slots().is_empty(),
+        graphs.projects().is_empty(),
         "an advance builds nothing for a project nobody asked about"
     );
 
-    let held = orch.impact_graphs.building.acquire().await.unwrap();
+    let held = graphs.hold_builds().await;
     let view = current(&orch, &orch.db.local, "p").await.unwrap();
     assert!(matches!(view, ImpactView::Warming { head: ref at } if *at == head));
     drop(held);

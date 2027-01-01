@@ -138,3 +138,57 @@ mod sub_model_tests {
         assert!(choose((Some("lg"), None), None, Some("turbo")).is_err());
     }
 }
+
+mod committed_assignment_tests {
+    use super::*;
+    use cairn_core_base::storage::LocalDb;
+
+    #[tokio::test]
+    async fn committed_assignment_crosses_the_reading_at_its_first_run_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("orch.db"))
+            .await
+            .unwrap();
+        let reading_at = 31 * 86400 + 30;
+        let first_start = reading_at + 1;
+        db.execute_script(format!(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i','p',1,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','p','running',1,1);
+             INSERT INTO jobs(id,execution_id,project_id,issue_id,status,agent_config_id,model,created_at,updated_at)
+               VALUES('j','e','p','i','running','Reviewer','opus',1,1);
+             INSERT INTO sessions(id,job_id,backend,status,sequence,account_id,created_at,updated_at)
+               VALUES('s','j','claude','open',1,'account',1,1);
+             INSERT INTO runs(id,project_id,job_id,session_id,status,started_at,start_mode,created_at,updated_at)
+               VALUES('never-started','p','j','s','exited',NULL,'fresh',1,2),
+                     ('resume','p','j','s','live',{first_start}+5,'resume',{first_start}+4,{first_start}+5),
+                     ('first','p','j','s','exited',{first_start},'fresh',2,{first_start}+2);"
+        ))
+        .await
+        .unwrap();
+
+        assert!(committed_assignments(&db, reading_at, None)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let now = first_start + 6;
+        let assignments = committed_assignments(&db, now, None).await.unwrap();
+        let [assignment] = assignments.as_slice() else {
+            panic!("one committed assignment per started session");
+        };
+        assert!((reading_at..=now).contains(&assignment.assigned_at));
+        assert_eq!(assignment.assigned_at, first_start);
+        assert_eq!(assignment.account_id, "account");
+        assert_eq!(assignment.model, "opus");
+        assert_eq!(assignment.role.as_deref(), Some("Reviewer"));
+        assert!(committed_assignments(&db, now, Some("j"))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}

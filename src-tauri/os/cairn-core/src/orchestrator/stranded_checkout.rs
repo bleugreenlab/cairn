@@ -25,7 +25,7 @@ fn stranded() -> std::sync::MutexGuard<'static, HashMap<String, Stranding>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) fn because(default: &str, left: &LeftBehind) -> Option<String> {
+pub fn because(default: &str, left: &LeftBehind) -> Option<String> {
     match left {
         LeftBehind::LocalDefaultWork => Some(format!(
             "local {default} contains work not represented by origin/{default}. Cairn left it untouched and uses origin/{default} for agent work. Review the two histories before syncing them"
@@ -194,22 +194,5 @@ impl HoldSource for Notices {
             })
             .into_iter()
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_reason_names_the_files_and_what_to_do() {
-        assert_eq!(
-            because("main", &LeftBehind::Untracked(vec!["added.rs".into()])).unwrap(),
-            "main now adds files where you have added.rs, which git does not track. Move it aside, then run `git checkout main`"
-        );
-        assert!(because("main", &LeftBehind::Unknown("boom".into()))
-            .unwrap()
-            .contains("could not tell"));
-        assert_eq!(because("main", &LeftBehind::TrackedEdits), None);
     }
 }

@@ -11,6 +11,8 @@ use serde_json::json;
 
 use cairn_core::credentials::{ApiProvider, ProviderAuth};
 
+mod query;
+
 fn offer(provider: &str, model: &str) -> SelectedOffer {
     SelectedOffer {
         provider: provider.into(),

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tempfile::tempdir;
 
-fn run_git(args: &[&str], dir: &Path) -> Result<(), String> {
+pub(super) fn run_git(args: &[&str], dir: &Path) -> Result<(), String> {
     let output = cairn_platform::env::git()
         .args(args)
         .current_dir(dir)

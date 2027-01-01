@@ -33,3 +33,13 @@ pub use schedules::*;
 pub use side_channel::*;
 pub use store::*;
 pub use types::*;
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod pooled_recovery_testing {
+    pub fn delivers_queued(
+        hold: &cairn_attention::wakes::provider_limits::ProviderLimitHold,
+    ) -> bool {
+        super::pooled_recovery::delivers_queued(hold)
+    }
+}

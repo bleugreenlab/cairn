@@ -4,6 +4,7 @@ mod queued;
 mod replacement;
 mod replacement_effects;
 mod replacement_lifecycle_tests;
+mod send;
 mod side_channel;
 mod system;
 mod transcript;

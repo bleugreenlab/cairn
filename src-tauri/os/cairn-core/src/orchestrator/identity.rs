@@ -1412,5 +1412,6 @@ pub fn codex_auth_json(chatgpt_account_id: &str, email: &str, refresh_token: &st
     .to_string()
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing;

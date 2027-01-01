@@ -1,5 +1,11 @@
+mod batch_facts;
+mod batch_seal;
 mod bind;
 mod file_history;
+mod head_seal;
+mod lost_merge;
+mod repair;
+mod store_merge;
 mod structural_merge;
 
 mod tests {
