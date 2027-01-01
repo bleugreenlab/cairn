@@ -10,13 +10,13 @@ use cairn_core::execution::recipe::{
     prepare_pull_request_launch, start_prepared_execution, LaunchIntent,
 };
 use cairn_core::execution::review_verdicts::carry_in_flight;
-use cairn_core::internal::orchestrator::landing::batch_facts::{self, PullFacts};
+use cairn_core::internal::orchestrator::landing::batch_facts;
 use cairn_core::internal::orchestrator::landing::batch_seal::{
     self, BaseConflict, Residue, SealCandidate,
 };
 use cairn_core::internal::orchestrator::landing::checkout::resolve_project_default_branch;
 use cairn_core::internal::orchestrator::{base_advance, shared_keyed_lock, Orchestrator};
-use cairn_core::models::{TriggerType, WaitingPull};
+use cairn_core::models::TriggerType;
 use cairn_core_base::batch_merge_members::{self as members, BatchMember, MemberStatus};
 use cairn_core_base::merge_batches::{self as batches, BatchState, MergeBatch};
 use cairn_core_base::merge_intents::{self, MergeIntentState};
@@ -30,9 +30,12 @@ use crate::armed_merge::{self, ArmMerge};
 use crate::batch_members;
 
 pub(crate) mod guard;
+mod measure;
 mod policy;
 mod records;
 mod remediation;
+
+pub(crate) use measure::{measured_pool, Waiting};
 
 pub(crate) const SURFACE: &str = "batch-coordinator";
 const TICK: Duration = Duration::from_secs(60);
@@ -41,9 +44,6 @@ const REARM_AFTER_SECS: i64 = 600;
 
 type ProjectLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 static PROJECT_LOCKS: LazyLock<ProjectLocks> = LazyLock::new(Default::default);
-
-type Measured = HashMap<String, (String, PullFacts, BTreeSet<String>)>;
-static MEASURED: LazyLock<Mutex<HashMap<String, Measured>>> = LazyLock::new(Default::default);
 
 type Probed = HashMap<String, (String, BTreeSet<String>)>;
 static PROBED: LazyLock<Mutex<Probed>> = LazyLock::new(Default::default);
@@ -131,10 +131,14 @@ pub async fn reconcile_project(orch: &Orchestrator, project_id: &str) -> Result<
     match batches::open(&project.db, project_id).await? {
         Some(batch) if batch.state == BatchState::Sealing => project.seal(&batch).await,
         Some(batch) => {
-            if project.advance(&batch).await? == Standing::Ended {
-                project.start_when_due().await?;
+            let standing = project.advance(&batch).await;
+            if matches!(standing, Ok(Standing::Ended)) {
+                return project.start_when_due().await;
             }
-            Ok(())
+            if let Err(error) = project.measure_waiting().await {
+                log::warn!("Waiting members of {project_id} were not measured: {error}");
+            }
+            standing.map(|_| ())
         }
         None => project.start_when_due().await,
     }
@@ -326,44 +330,11 @@ impl<'a> Project<'a> {
         all_returned
     }
 
-    async fn measure(&self, waiting: &[BatchMember]) -> Result<Vec<WaitingPull>, String> {
-        let tip = batch_facts::target_tip(self.orch, self.id, &self.target).await?;
-        let mut known = lock(&MEASURED).remove(self.id).unwrap_or_default();
-        let (mut kept, mut pulls) = (Measured::new(), Vec::new());
-        for member in waiting {
-            let head = &member.request.head_sha;
-            let measured = match known.remove(head).filter(|(base, ..)| *base == tip) {
-                Some(measured) => Ok(measured),
-                None => {
-                    async {
-                        let facts = batch_facts::pull_facts(self.orch, self.id, &tip, head).await?;
-                        let suites =
-                            handoff::member_batch_suites(self.orch, &member.job_id, head).await?;
-                        Ok::<_, String>((tip.clone(), facts, suites.into_iter().collect()))
-                    }
-                    .await
-                }
-            };
-            match measured {
-                Ok(measured) => {
-                    pulls.push(WaitingPull {
-                        id: member.request.id.clone(),
-                        enrolled_at: member.enrolled_at,
-                        lines: measured.1.lines,
-                        suites: measured.2.clone(),
-                        areas: measured.1.areas.clone(),
-                    });
-                    kept.insert(head.clone(), measured);
-                }
-                // WHY: one unreadable pull request must not hold back every other one.
-                Err(error) => log::warn!(
-                    "Batch member {} is left out of this pass: {error}",
-                    member.request.id
-                ),
-            }
-        }
-        lock(&MEASURED).insert(self.id.to_owned(), kept);
-        Ok(pulls)
+    fn changed(&self, table: &str) {
+        let _ = self.orch.services.emitter.emit(
+            "db-change",
+            serde_json::json!({"table": table, "action": "update", "projectId": self.id}),
+        );
     }
 
     async fn start_when_due(&self) -> Result<(), String> {
@@ -388,7 +359,10 @@ impl<'a> Project<'a> {
             None => None,
         };
         match batches::begin(&self.db, self.id, &self.key, parent.as_deref()).await? {
-            Some(batch) => self.seal(&batch).await,
+            Some(batch) => {
+                self.changed("merge_batches");
+                self.seal(&batch).await
+            }
             None => Ok(()),
         }
     }
@@ -413,6 +387,7 @@ impl<'a> Project<'a> {
         self.rebase(&waiting, &sealed.conflicts).await;
         if sealed.sealed.is_empty() {
             batches::abandon(&self.db, &batch.id).await?;
+            self.changed("merge_batches");
             return Ok(());
         }
         let issue = match &batch.issue_id {
@@ -421,6 +396,7 @@ impl<'a> Project<'a> {
                 let lines = self.member_lines(&waiting, &sealed.sealed).await?;
                 let issue = self.file_issue(batch, &lines).await?;
                 batches::name_issue(&self.db, &batch.id, &issue).await?;
+                self.changed("merge_batches");
                 issue
             }
         };
@@ -432,6 +408,7 @@ impl<'a> Project<'a> {
             );
             return Ok(());
         }
+        self.changed("merge_batches");
         batch_seal::dispatch_regenerations(
             self.orch,
             self.db.clone(),
@@ -865,6 +842,7 @@ impl<'a> Project<'a> {
                 "{address} merged, and some of its pull requests are not yet recorded as merged"
             ));
         }
+        self.changed("merge_batches");
         Ok(Standing::Ended)
     }
 
@@ -940,6 +918,7 @@ impl<'a> Project<'a> {
         members: &[BatchMember],
     ) -> Result<Standing, String> {
         batches::abandon(&self.db, &batch.id).await?;
+        self.changed("merge_batches");
         for member in members {
             armed_merge::announce(self.orch, &self.db, &member.job_id).await;
         }

@@ -75,7 +75,6 @@ pub enum NotificationKind {
     Question,
     Permission,
     Tenet,
-    PrReady,
     AgentFailed,
     ReleaseFailed,
     AwaitingReview,
@@ -121,11 +120,6 @@ pub enum NotificationAction {
     Permission { request: PermissionActionRequest },
     #[serde(rename_all = "camelCase")]
     Tenet { number: i64, tenet_uri: String },
-    #[serde(rename_all = "camelCase")]
-    Merge {
-        action_run_id: String,
-        merge_method: String,
-    },
     #[serde(rename_all = "camelCase")]
     Hold {
         source: String,

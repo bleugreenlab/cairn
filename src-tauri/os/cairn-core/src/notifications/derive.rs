@@ -97,32 +97,6 @@ impl JobPlace {
         }
     }
 
-    fn artifact_uri(&self, project_key: &str, output_name: Option<&str>) -> String {
-        if let (Some(home), Some(name)) = (&self.home, output_name) {
-            return format!("{home}/{name}");
-        }
-        match (self.node_address(), output_name) {
-            (Some((number, seq, segment)), Some(name)) => match self.parent_segment.as_deref() {
-                Some(parent) => uri::build_task_artifact_uri_named(
-                    project_key,
-                    number,
-                    seq,
-                    parent,
-                    segment,
-                    Some(name),
-                ),
-                None => uri::build_node_artifact_uri_named(
-                    project_key,
-                    number,
-                    seq,
-                    segment,
-                    Some(name),
-                ),
-            },
-            _ => self.uri(project_key),
-        }
-    }
-
     fn label(&self) -> String {
         let who = self
             .node_name
@@ -339,53 +313,6 @@ pub fn tenet_rewording_entry(
     )
 }
 
-#[doc(hidden)]
-pub struct PrRow {
-    pub id: String,
-    pub owner: String,
-    pub title: String,
-    pub merge_method: String,
-    pub opened_at: i64,
-    pub output_name: Option<String>,
-    pub action_segment: Option<String>,
-    pub action_seq: Option<i64>,
-    pub issue_number: Option<i64>,
-}
-
-#[doc(hidden)]
-pub fn pr_entry(
-    project: &ProjectRef,
-    place: Option<&JobPlace>,
-    row: PrRow,
-    resolved_at: Option<i64>,
-) -> OperatorNotification {
-    let source_uri = match (place, row.action_segment, row.action_seq, row.issue_number) {
-        (Some(place), ..) => place.artifact_uri(&project.key, row.output_name.as_deref()),
-        (None, Some(segment), Some(seq), Some(number)) => {
-            uri::build_node_uri(&project.key, number as i32, seq as i32, &segment)
-        }
-        (None, _, _, Some(number)) => uri::build_issue_uri(&project.key, number as i32),
-        _ => uri::build_project_uri(&project.key),
-    };
-    let on = row
-        .issue_number
-        .map(|n| format!("#{n} "))
-        .unwrap_or_default();
-    entry(
-        project,
-        format!("pr:{}", row.id),
-        NotificationKind::PrReady,
-        row.opened_at,
-        format!("{on}{}", row.title),
-        source_uri,
-        resolved_at,
-        Some(NotificationAction::Merge {
-            action_run_id: row.owner,
-            merge_method: row.merge_method,
-        }),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn failure_entry(
@@ -527,20 +454,16 @@ fn review_entry(project: &ProjectRef, row: &StoredRow) -> Option<OperatorNotific
 
 const STORED_SQL: &str =
     "SELECT n.kind, n.source_id, n.at, COALESCE(n.resolved_at, n.issue_resolved_at),
-        n.stale_at, n.deferral_id, n.resurfaced_by, n.detail_json, n.job_id,
+        n.stale_at, n.deferral_id, n.resurfaced_by, n.detail_json,
         p.run_id, p.questions, p.uri_segment, p.context,
         pr.run_id, pr.tool_use_id, pr.tool_name, pr.tool_input, pr.created_at,
         tn.number, tn.statement,
-        ar.uri_segment, ae.seq, pi.number,
         a.output_name, ac.until_json, n.issue_id, i.title,
         {PLACE}
    FROM operator_notifications n INDEXED BY {INDEX}
    LEFT JOIN prompts p ON n.kind = 'question' AND p.id = n.source_id
    LEFT JOIN permission_requests pr ON n.kind = 'permission' AND pr.id = n.source_id
    LEFT JOIN tenets tn ON n.kind = 'tenet' AND tn.id = n.source_id
-   LEFT JOIN action_runs ar ON n.kind = 'pr_ready' AND ar.id = n.job_id
-   LEFT JOIN executions ae ON ae.id = ar.execution_id
-   LEFT JOIN issues pi ON n.kind = 'pr_ready' AND pi.id = n.issue_id
    LEFT JOIN artifacts a ON n.kind = 'awaiting_review' AND a.id = n.source_id
    LEFT JOIN ask_conditions ac ON ac.id = n.deferral_id AND ac.fired_at IS NULL
    LEFT JOIN jobs j ON j.id = n.job_id
@@ -579,7 +502,6 @@ struct StoredRow {
     stale_at: Option<i64>,
     resurfaced_by: Option<String>,
     detail: serde_json::Value,
-    job_id: Option<String>,
     question: (
         Option<String>,
         Option<String>,
@@ -588,7 +510,6 @@ struct StoredRow {
     ),
     permission: Option<PermissionActionRequest>,
     tenet: (Option<i64>, Option<String>),
-    action: (Option<String>, Option<i64>, Option<i64>),
     review_output: Option<String>,
     deferral_until: Option<String>,
     issue_id: Option<String>,
@@ -597,14 +518,14 @@ struct StoredRow {
 }
 
 fn read_stored(row: &Row) -> Result<StoredRow, DbError> {
-    let permission = match row.opt_text(13)? {
+    let permission = match row.opt_text(12)? {
         Some(run_id) => Some(PermissionActionRequest {
             id: row.text(1)?,
             run_id,
-            tool_use_id: row.text(14)?,
-            tool_name: row.text(15)?,
-            tool_input: serde_json::from_str(&row.text(16)?).unwrap_or(serde_json::Value::Null),
-            created_at: row.i64(17)?,
+            tool_use_id: row.text(13)?,
+            tool_name: row.text(14)?,
+            tool_input: serde_json::from_str(&row.text(15)?).unwrap_or(serde_json::Value::Null),
+            created_at: row.i64(16)?,
         }),
         None => None,
     };
@@ -616,21 +537,19 @@ fn read_stored(row: &Row) -> Result<StoredRow, DbError> {
         stale_at: row.opt_i64(4)?,
         resurfaced_by: row.opt_text(6)?,
         detail: serde_json::from_str(&row.text(7)?).unwrap_or(serde_json::Value::Null),
-        job_id: row.opt_text(8)?,
         question: (
+            row.opt_text(8)?,
             row.opt_text(9)?,
             row.opt_text(10)?,
             row.opt_text(11)?,
-            row.opt_text(12)?,
         ),
         permission,
-        tenet: (row.opt_i64(18)?, row.opt_text(19)?),
-        action: (row.opt_text(20)?, row.opt_i64(21)?, row.opt_i64(22)?),
-        review_output: row.opt_text(23)?,
-        deferral_until: row.opt_text(24)?,
-        issue_id: row.opt_text(25)?,
-        issue_title: row.opt_text(26)?,
-        place: JobPlace::read(row, 27)?,
+        tenet: (row.opt_i64(17)?, row.opt_text(18)?),
+        review_output: row.opt_text(19)?,
+        deferral_until: row.opt_text(20)?,
+        issue_id: row.opt_text(21)?,
+        issue_title: row.opt_text(22)?,
+        place: JobPlace::read(row, 23)?,
     })
 }
 
@@ -687,28 +606,6 @@ fn render(
                 number?,
                 &statement?,
                 row.at,
-                resolved_at,
-            ))
-        }
-        "pr_ready" => {
-            let (action_segment, action_seq, issue_number) = row.action;
-            let place = row.place.job_id.is_some().then_some(&row.place);
-            let issue_number = issue_number.or(row.place.issue_number);
-            Some(pr_entry(
-                project,
-                place,
-                PrRow {
-                    id: row.source_id,
-                    owner: row.job_id.unwrap_or_default(),
-                    title: detail_text(&row.detail, "title").unwrap_or_default(),
-                    merge_method: detail_text(&row.detail, "merge_method")
-                        .unwrap_or_else(|| "squash".to_string()),
-                    opened_at: row.at,
-                    output_name: detail_text(&row.detail, "output_name"),
-                    action_segment,
-                    action_seq,
-                    issue_number,
-                },
                 resolved_at,
             ))
         }

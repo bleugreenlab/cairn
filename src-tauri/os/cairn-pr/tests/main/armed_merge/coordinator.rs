@@ -574,3 +574,136 @@ async fn red_batch_starts_one_builder(reserved: bool) {
         .unwrap();
     assert!(sealed.iter().all(|m| m.status == MemberStatus::Sealed));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(jj)]
+async fn the_center_follows_a_pull_request_from_the_pool_into_its_batch() {
+    let config = serde_json::json!({"batchedMerge": {"enabled": true}});
+    let Some(mut s) = Scenario::with_config(Some(config), false).await else {
+        return;
+    };
+    let emitter = std::sync::Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
+    s.orch.services = std::sync::Arc::new(cairn_core_base::services::Services {
+        emitter: emitter.clone(),
+        ..(*s.orch.services).clone()
+    });
+    let project = s.context.project_id.clone();
+    let announced = |table: &str| {
+        emitter
+            .events_named("db-change")
+            .iter()
+            .any(|change| change["table"] == table && change["projectId"] == project.as_str())
+    };
+    let center = || async {
+        let mut projects = cairn_pr::center::list(&s.orch, Some(&project))
+            .await
+            .unwrap();
+        assert_eq!(projects.len(), 1);
+        projects.remove(0)
+    };
+    assert!(cairn_pr::center::list(&s.orch, Some("absent"))
+        .await
+        .unwrap()
+        .is_empty());
+
+    let open = center().await;
+    assert!(open.batch.is_none() && open.pool.is_none());
+    let [pull] = open.pull_requests.as_slice() else {
+        panic!("{open:?}");
+    };
+    assert_eq!(pull.action_run_id, s.context.job_id);
+    assert_eq!(pull.uri, "cairn://p/armed/1/1/builder/create-pr");
+    assert!(pull.is_local && pull.pending_merge.is_none());
+
+    s.arm().await;
+    let armed = center().await;
+    assert_eq!(
+        armed.pull_requests[0].pending_merge.as_ref().unwrap().state,
+        cairn_core::models::PendingMergeState::Armed
+    );
+    s.finish_review("approved").await;
+    reconcile_affected(&s.orch, &s.context.job_id)
+        .await
+        .unwrap();
+    s.coordinate().await;
+    let pool = center().await.pool.expect("one pull request waits");
+    assert_eq!(pool.waiting, 1);
+    assert!(pool.lines.is_some_and(|lines| lines > 0), "{pool:?}");
+    assert!(announced("batch_merge_members"), "a new measurement");
+    assert!(!announced("merge_batches"));
+    let rule = pool.rule.unwrap();
+    assert_eq!((rule.settings.min, rule.settings.max_lines), (2, 1000));
+    assert_eq!(rule.due_at, Some(pool.oldest_enrolled_at + 30 * 60));
+
+    s.second_member().await;
+    let pool = center().await.pool.unwrap();
+    assert_eq!((pool.waiting, pool.lines), (2, None), "one is unmeasured");
+    assert_eq!(
+        pool.rule.unwrap().due_at,
+        None,
+        "an unmeasured member does not count toward the quorum"
+    );
+
+    s.coordinate().await;
+    assert!(announced("merge_batches"), "a sealed batch");
+    let (row, _) = s.open_batch_pull().await;
+    assert_eq!(
+        s.number("SELECT COUNT(*) FROM operator_notifications")
+            .await,
+        0,
+        "opening a pull request tells the operator nothing"
+    );
+    let sealed = center().await;
+    let batch = sealed.batch.as_ref().unwrap();
+    assert_eq!((batch.number, batch.state), (1, "active"));
+    assert!(batch.issue.is_some() && !batch.remediating);
+    assert!(!batch.member_ids.is_empty());
+    assert_eq!(
+        sealed.pull_requests.len(),
+        2,
+        "the batch stands for its own pull request"
+    );
+    for id in &batch.member_ids {
+        let member = sealed.pull_requests.iter().find(|pull| pull.id == *id);
+        let pending = member.unwrap().pending_merge.as_ref().unwrap();
+        assert_eq!(pending.batch_issue, batch.issue);
+    }
+
+    assert!(batches::record_remediation(s.db(), &row.id, "fixing")
+        .await
+        .unwrap());
+    assert!(center().await.batch.unwrap().remediating);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(jj)]
+async fn a_pool_is_measured_while_another_batch_is_open() {
+    let Some(s) = Scenario::due(None).await else {
+        return;
+    };
+    s.db()
+        .execute("UPDATE projects SET next_issue_number = 9", ())
+        .await
+        .unwrap();
+    s.coordinate().await;
+    assert_eq!(s.batch_row().await.state, BatchState::Active);
+    let second = s.second_member().await;
+    let pool = || async {
+        let project = cairn_pr::center::list(&s.orch, Some(&s.context.project_id))
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(project.batch.unwrap().state, "active");
+        project.pool.expect("the second pull request waits")
+    };
+    assert_eq!(pool().await.lines, None);
+
+    s.coordinate().await;
+    let waiting = pool().await;
+    assert_eq!((waiting.waiting, waiting.lines), (1, Some(1)), "{second}");
+    assert_eq!(
+        waiting.rule.unwrap().due_at,
+        None,
+        "no batch starts while one is open"
+    );
+}

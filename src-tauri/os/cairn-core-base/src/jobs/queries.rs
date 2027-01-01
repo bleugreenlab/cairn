@@ -2259,7 +2259,7 @@ mod tests {
             let _ = db
                 .write(move |conn| {
                     Box::pin(async move {
-                        cairn_db::stored_status::notifications::pr_row_opened(conn, mr).await
+                        cairn_db::stored_status::executions::pr_opened(conn, mr).await
                     })
                 })
                 .await
@@ -2351,7 +2351,7 @@ mod tests {
         let opened = db
             .write(|conn| {
                 Box::pin(async move {
-                    cairn_db::stored_status::notifications::pr_row_opened(conn, "mr3").await
+                    cairn_db::stored_status::executions::pr_opened(conn, "mr3").await
                 })
             })
             .await

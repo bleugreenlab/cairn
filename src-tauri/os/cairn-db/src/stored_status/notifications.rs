@@ -9,7 +9,6 @@ use crate::turso::params;
 pub const KIND_QUESTION: &str = "question";
 pub const KIND_PERMISSION: &str = "permission";
 pub const KIND_TENET: &str = "tenet";
-pub const KIND_PR: &str = "pr_ready";
 pub const KIND_FAILURE: &str = "agent_failed";
 pub const KIND_REVIEW: &str = "awaiting_review";
 pub const KIND_DEAD_AIR: &str = "child_dead_air";
@@ -623,232 +622,6 @@ pub async fn tenet_closed(
     Ok(StatusWritten {
         changed: closed.is_some(),
     })
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PrDetail {
-    pub title: String,
-    pub merge_method: String,
-    pub checks_status: Option<String>,
-    pub mergeable: Option<String>,
-    pub output_name: Option<String>,
-}
-
-fn detail_json<T: serde::Serialize>(detail: &T) -> String {
-    serde_json::to_string(detail).unwrap_or_else(|_| "{}".to_string())
-}
-
-pub async fn pr_opened(
-    conn: &TrackedConnection,
-    cause: &Cause<'_>,
-    detail: &PrDetail,
-) -> DbResult<StatusWritten> {
-    let json = detail_json(detail);
-    let written = insert(conn, KIND_PR, cause, false, false, None, &json, None).await?;
-    if written.changed {
-        return Ok(written);
-    }
-    let reopened = conn
-        .execute(
-            &format!(
-                "UPDATE operator_notifications
-                    SET cause_open = 1, resolved_at = NULL, job_id = ?3, issue_id = ?6,
-                        at = ?4, detail_json = ?5, issue_resolved_at = {ISSUE_RESOLVED_AT_SQL}
-                  WHERE kind = 'pr_ready' AND source_id = ?1 AND project_id = ?2
-                    AND (cause_open = 0 OR job_id IS NOT ?3 OR detail_json IS NOT ?5
-                         OR issue_id IS NOT ?6)"
-            ),
-            params![
-                cause.source_id,
-                cause.project_id,
-                cause.job_id,
-                cause.at,
-                json.as_str(),
-                cause.issue_id
-            ],
-        )
-        .await?;
-    let written = StatusWritten::from_rows(reopened);
-    if written.changed {
-        announce(conn, cause.project_id);
-    }
-    Ok(written)
-}
-
-pub async fn pr_resolved(
-    conn: &TrackedConnection,
-    merge_request_id: &str,
-    at: i64,
-) -> DbResult<StatusWritten> {
-    if close(conn, KIND_PR, merge_request_id, at).await?.is_some() {
-        return Ok(StatusWritten { changed: true });
-    }
-    let mut rows = conn
-        .query(
-            "UPDATE operator_notifications SET resolved_at = ?2
-              WHERE kind = 'pr_ready' AND source_id = ?1 AND cause_open = 0
-                AND resolved_at IS NOT ?2
-             RETURNING project_id",
-            params![merge_request_id, at],
-        )
-        .await?;
-    let project = match rows.next().await? {
-        Some(row) => Some(row.text(0)?),
-        None => None,
-    };
-    drop(rows);
-    match project {
-        Some(project_id) => {
-            announce(conn, &project_id);
-            Ok(StatusWritten { changed: true })
-        }
-        None => Ok(StatusWritten::UNCHANGED),
-    }
-}
-
-pub async fn pr_seed_retired(conn: &TrackedConnection, mr_id: &str) -> DbResult<StatusWritten> {
-    deleted(
-        conn,
-        "DELETE FROM operator_notifications WHERE kind = 'pr_ready' AND source_id = ?1 RETURNING project_id",
-        mr_id,
-    )
-    .await
-}
-
-pub async fn pr_row_opened(
-    conn: &TrackedConnection,
-    merge_request_id: &str,
-) -> DbResult<StatusWritten> {
-    let mut rows = conn
-        .query(
-            "SELECT mr.project_id, mr.job_id, mr.issue_id, mr.opened_at, mr.title,
-                    mr.merge_method, mr.checks_status, mr.github_mergeable,
-                    (SELECT a.output_name FROM artifacts a WHERE a.job_id = mr.job_id
-                      ORDER BY a.created_at DESC, a.version DESC LIMIT 1)
-               FROM merge_requests mr WHERE mr.id = ?1",
-            params![merge_request_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(StatusWritten::UNCHANGED);
-    };
-    let (project_id, job_id, issue_id, opened_at) = (
-        row.text(0)?,
-        row.opt_text(1)?,
-        row.opt_text(2)?,
-        row.i64(3)?,
-    );
-    let detail = PrDetail {
-        title: row.text(4)?,
-        merge_method: row.text(5)?,
-        checks_status: row.opt_text(6)?,
-        mergeable: row.opt_text(7)?,
-        output_name: row.opt_text(8)?,
-    };
-    drop(rows);
-    let shown = super::executions::pr_opened(conn, merge_request_id).await?;
-    let entry = pr_opened(
-        conn,
-        &Cause {
-            source_id: merge_request_id,
-            project_id: &project_id,
-            job_id: job_id.as_deref(),
-            turn_id: None,
-            issue_id: issue_id.as_deref(),
-            at: opened_at,
-        },
-        &detail,
-    )
-    .await?;
-    Ok(shown.merge(entry))
-}
-
-pub async fn pr_row_summarized(
-    conn: &TrackedConnection,
-    merge_request_id: &str,
-) -> DbResult<StatusWritten> {
-    let mut rows = conn
-        .query(
-            "SELECT title, checks_status, github_mergeable FROM merge_requests WHERE id = ?1",
-            params![merge_request_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(StatusWritten::UNCHANGED);
-    };
-    let (title, checks_status, mergeable) = (row.text(0)?, row.opt_text(1)?, row.opt_text(2)?);
-    drop(rows);
-    pr_summary(
-        conn,
-        merge_request_id,
-        &title,
-        checks_status.as_deref(),
-        mergeable.as_deref(),
-    )
-    .await
-}
-
-pub async fn pr_summary(
-    conn: &TrackedConnection,
-    merge_request_id: &str,
-    title: &str,
-    checks_status: Option<&str>,
-    mergeable: Option<&str>,
-) -> DbResult<StatusWritten> {
-    let mut rows = conn
-        .query(
-            "UPDATE operator_notifications
-                SET detail_json = json_set(detail_json, '$.title', ?2,
-                                           '$.checks_status', ?3, '$.mergeable', ?4)
-              WHERE kind = 'pr_ready' AND source_id = ?1
-                AND (json_extract(detail_json, '$.title') IS NOT ?2
-                     OR json_extract(detail_json, '$.checks_status') IS NOT ?3
-                     OR json_extract(detail_json, '$.mergeable') IS NOT ?4)
-             RETURNING project_id",
-            params![merge_request_id, title, checks_status, mergeable],
-        )
-        .await?;
-    let project = match rows.next().await? {
-        Some(row) => Some(row.text(0)?),
-        None => None,
-    };
-    drop(rows);
-    match project {
-        Some(project_id) => {
-            announce(conn, &project_id);
-            Ok(StatusWritten { changed: true })
-        }
-        None => Ok(StatusWritten::UNCHANGED),
-    }
-}
-
-pub async fn pr_job_artifact(
-    conn: &TrackedConnection,
-    job_id: &str,
-    output_name: Option<&str>,
-) -> DbResult<StatusWritten> {
-    let mut rows = conn
-        .query(
-            "UPDATE operator_notifications
-                SET detail_json = json_set(detail_json, '$.output_name', ?2)
-              WHERE job_id = ?1 AND kind = 'pr_ready'
-                AND json_extract(detail_json, '$.output_name') IS NOT ?2
-             RETURNING project_id",
-            params![job_id, output_name],
-        )
-        .await?;
-    let project = match rows.next().await? {
-        Some(row) => Some(row.text(0)?),
-        None => None,
-    };
-    drop(rows);
-    match project {
-        Some(project_id) => {
-            announce(conn, &project_id);
-            Ok(StatusWritten { changed: true })
-        }
-        None => Ok(StatusWritten::UNCHANGED),
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1557,7 +1330,7 @@ pub async fn artifact_version_written(
 ) -> DbResult<StatusWritten> {
     let mut rows = conn
         .query(
-            "SELECT a.job_id, a.output_name, a.confirmed, a.created_at, a.parent_version_id,
+            "SELECT a.job_id, a.confirmed, a.created_at, a.parent_version_id,
                     EXISTS (SELECT 1 FROM merge_requests mr WHERE mr.job_id = a.job_id)
                FROM artifacts a WHERE a.id = ?1",
             params![artifact_id],
@@ -1566,20 +1339,18 @@ pub async fn artifact_version_written(
     let Some(row) = rows.next().await? else {
         return Ok(StatusWritten::UNCHANGED);
     };
-    let (job_id, output_name, confirmed, created_at, parent, has_pr) = (
+    let (job_id, confirmed, created_at, parent, has_pr) = (
         row.opt_text(0)?,
-        row.opt_text(1)?,
-        row.i64(2)? != 0,
-        row.i64(3)?,
-        row.opt_text(4)?,
-        row.i64(5)? != 0,
+        row.i64(1)? != 0,
+        row.i64(2)?,
+        row.opt_text(3)?,
+        row.i64(4)? != 0,
     );
     drop(rows);
     let Some(job_id) = job_id else {
         return Ok(StatusWritten::UNCHANGED);
     };
     let mut written = super::executions::artifact_version_inserted(conn, artifact_id).await?;
-    written = written.merge(pr_job_artifact(conn, &job_id, output_name.as_deref()).await?);
     if let Some(parent) = parent.as_deref() {
         written = written.merge(review_closed(conn, parent, created_at).await?);
     }

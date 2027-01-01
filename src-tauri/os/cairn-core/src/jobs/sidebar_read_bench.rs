@@ -22,7 +22,7 @@ const PR_BODY_BYTES: usize = 4_800;
 const QUESTION_BYTES: usize = 1_200;
 const TOOL_INPUT_BYTES: usize = 1_600;
 const TENET_BYTES: usize = 520;
-const PR_DETAIL: &str = r#"{"output_name":"plan","title":"Ship it","merge_method":"squash"}"#;
+
 const FAILURE_DETAIL: &str = r#"{"ending":"failed"}"#;
 
 struct Shape {
@@ -771,60 +771,6 @@ async fn seed_notifications(
         tenets,
     )
     .await?;
-
-    let unresolved = s.live + s.backlog;
-    let pr = |m: usize| {
-        let n = s.issues - m;
-        let host = Host {
-            job: s.first_job(n),
-            issue: Some(n),
-            turn: String::new(),
-            run: String::new(),
-        };
-        (format!("{p}m{m}"), host)
-    };
-    for (window, range) in [
-        (Window::Open, 0..scaled(30)),
-        (Window::Recent, unresolved..unresolved + scaled(250)),
-        (Window::Old, RECENT_ISSUES..RECENT_ISSUES + scaled(750)),
-    ] {
-        for m in range {
-            let (id, host) = pr(m);
-            entry(
-                "pr_ready",
-                &id,
-                Some(&host),
-                None,
-                host.issue,
-                window.times(i, now),
-                None,
-                true,
-                PR_DETAIL,
-            );
-            i += 1;
-        }
-    }
-    let left_open = RECENT_ISSUES + scaled(750);
-    for (j, m) in (left_open..left_open + scaled(150)).enumerate() {
-        let (id, host) = pr(m);
-        let resolved = if j < scaled(100) {
-            now - j as i64 * 3_000
-        } else {
-            now - 10 * DAY - j as i64 * 60
-        };
-        entry(
-            "pr_ready",
-            &id,
-            Some(&host),
-            None,
-            host.issue,
-            (resolved - 600, None),
-            Some(resolved),
-            true,
-            PR_DETAIL,
-        );
-        i += 1;
-    }
 
     let failed_open = scaled(150) + scaled(100);
     for (window, hosts) in [

@@ -11,6 +11,7 @@ pub mod actions;
 pub mod armed_merge;
 pub mod batch_coordinator;
 pub mod batch_members;
+pub mod center;
 pub mod close;
 pub mod forge_read;
 #[cfg(test)]

@@ -40,16 +40,28 @@ impl BatchedMergeSettings {
     }
 
     pub fn due(&self, waiting: &[WaitingPull], now: i64) -> bool {
-        let Some(oldest) = waiting.iter().map(|pull| pull.enrolled_at).min() else {
-            return false;
-        };
+        self.full(waiting) || self.due_at(waiting).is_some_and(|at| now >= at)
+    }
+
+    fn full(&self, waiting: &[WaitingPull]) -> bool {
         let lines: u64 = waiting.iter().map(|pull| pull.lines).sum();
-        let waited = Duration::from_secs(u64::try_from(now - oldest).unwrap_or(0));
-        let quorum = self.min.min(MAX_BATCH_PRS) as usize;
-        lines >= u64::from(self.max_lines)
-            || waiting.len() >= MAX_BATCH_PRS as usize
-            || (waiting.len() >= quorum && waited >= self.every())
-            || waited >= self.lone_pr_flush_after()
+        lines >= u64::from(self.max_lines) || waiting.len() >= MAX_BATCH_PRS as usize
+    }
+
+    pub fn quorum(&self) -> u32 {
+        self.min.min(MAX_BATCH_PRS)
+    }
+
+    pub fn due_at(&self, waiting: &[WaitingPull]) -> Option<i64> {
+        let oldest = waiting.iter().map(|pull| pull.enrolled_at).min()?;
+        let wait = if self.full(waiting) {
+            Duration::ZERO
+        } else if waiting.len() >= self.quorum() as usize {
+            self.every()
+        } else {
+            self.lone_pr_flush_after()
+        };
+        Some(oldest.saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX)))
     }
 
     pub fn pack(&self, waiting: &[WaitingPull]) -> Vec<String> {
@@ -199,6 +211,30 @@ mod tests {
         };
         assert!(!wide.due(&small(9), EVERY));
         assert!(wide.due(&small(10), 9));
+    }
+
+    #[test]
+    fn the_due_time_is_the_oldest_wait_until_a_cap_makes_it_now() {
+        let settings = BatchedMergeSettings::default();
+        let at = |lines: &[u64]| {
+            let pulls: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .map(|(n, lines)| pull(&format!("p{n}"), 100 + n as i64, *lines, &[], &[]))
+                .collect();
+            settings.due_at(&pulls)
+        };
+        assert_eq!(at(&[]), None);
+        assert_eq!(at(&[1]), Some(100 + 2 * EVERY));
+        assert_eq!(at(&[1, 1]), Some(100 + EVERY));
+        assert_eq!(at(&[999]), Some(100 + 2 * EVERY));
+        assert_eq!(at(&[600, 400]), Some(100), "the line cap");
+        assert_eq!(at(&[1; 9]), Some(100 + EVERY));
+        assert_eq!(at(&[1; 10]), Some(100), "the count cap");
+        assert!(
+            settings.due(&[pull("a", 100, 1000, &[], &[])], 0),
+            "a full pool seals even when the clock is behind"
+        );
     }
 
     #[test]

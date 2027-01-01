@@ -535,12 +535,6 @@ async fn claim_merge_request_resolution_in_generation(
                         resolution == PrNodeResolution::Merge,
                     )
                     .await?;
-                    let _ = cairn_db::stored_status::notifications::pr_resolved(
-                        conn,
-                        &mr_id,
-                        resolved_at,
-                    )
-                    .await?;
                 }
                 Ok(moved)
             })

@@ -20,6 +20,7 @@ pub(super) async fn begin(
     if !batches::record_remediation(&project.db, &batch.id, &execution).await? {
         return Ok(());
     }
+    project.changed("merge_batches");
     start(project, batch, issue, &execution, members, pull).await
 }
 

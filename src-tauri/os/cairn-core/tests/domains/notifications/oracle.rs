@@ -48,7 +48,6 @@ pub(crate) async fn derive_snapshot(
     entries.extend(permissions(db, &project, since).await?);
     entries.extend(tenets(db, &project, since).await?);
     entries.extend(tenet_rewordings(db, &project, since).await?);
-    entries.extend(pull_requests(db, &project, since).await?);
     entries.extend(agent_failures(db, &project, since).await?);
     entries.extend(awaiting_review(db, &project, now).await?);
     entries.extend(cairn_core::notifications::derive::holds(holds, &project));
@@ -287,91 +286,6 @@ async fn tenet_rewordings(
                 cairn_core::notifications::derive::tenet_rewording_entry(
                     project, number, revision, &statement, retire, created_at, closed_at,
                 )
-            },
-        )
-        .collect())
-}
-
-const PR_OPEN: &str = "mr.status = 'open'";
-const PR_RECENT: &str = "mr.status <> 'open' AND COALESCE(mr.merged_at, mr.closed_at) >= ?2";
-
-async fn pull_requests(
-    db: &LocalDb,
-    project: &ProjectRef,
-    since: i64,
-) -> Result<Vec<OperatorNotification>, String> {
-    let sql = format!(
-        "SELECT mr.id, mr.job_id, mr.title, mr.status, mr.merge_method, mr.opened_at,
-                COALESCE(mr.merged_at, mr.closed_at),
-                (SELECT a.output_name FROM artifacts a WHERE a.job_id = mr.job_id
-                  ORDER BY a.created_at DESC, a.version DESC LIMIT 1),
-                ar.uri_segment, ae.seq, pi.number, pi.status, pi.updated_at,
-                {PLACE_COLUMNS}
-           FROM merge_requests mr
-           LEFT JOIN jobs j ON j.id = mr.job_id
-           {PLACE_JOINS}
-           LEFT JOIN action_runs ar ON ar.id = mr.job_id
-           LEFT JOIN executions ae ON ae.id = ar.execution_id
-           LEFT JOIN issues pi ON pi.id = mr.issue_id
-          WHERE mr.project_id = ?1"
-    );
-    let rows = open_and_recent(db, &sql, PR_OPEN, PR_RECENT, &project.id, since, |row| {
-        let place = match row.opt_text(13)? {
-            Some(_) => Some(JobPlace::read(row, 13)?),
-            None => None,
-        };
-        Ok((
-            (
-                row.text(0)?,
-                row.text(1)?,
-                row.text(2)?,
-                row.text(3)?,
-                row.text(4)?,
-                row.i64(5)?,
-                row.opt_i64(6)?,
-            ),
-            row.opt_text(7)?,
-            (
-                row.opt_text(8)?,
-                row.opt_i64(9)?,
-                row.opt_i64(10)?,
-                row.opt_text(11)?,
-                row.opt_i64(12)?,
-            ),
-            place,
-        ))
-    })
-    .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(
-            |(
-                (id, owner, title, status, merge_method, opened_at, closed_at),
-                output_name,
-                (action_segment, action_seq, number, issue_status, issue_updated_at),
-                place,
-            )| {
-                let resolved_at = if status == "open" {
-                    issue_resolved_at(issue_status.as_deref(), issue_updated_at)
-                } else {
-                    Some(closed_at?)
-                };
-                Some(cairn_core::notifications::derive::pr_entry(
-                    project,
-                    place.as_ref(),
-                    cairn_core::notifications::derive::PrRow {
-                        id,
-                        owner,
-                        title,
-                        merge_method,
-                        opened_at,
-                        output_name,
-                        action_segment,
-                        action_seq,
-                        issue_number: number,
-                    },
-                    resolved_at,
-                ))
             },
         )
         .collect())

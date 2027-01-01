@@ -88,6 +88,45 @@ pub async fn open(db: &LocalDb, project_id: &str) -> Result<Option<MergeBatch>, 
     .map_err(|error| error.to_string())
 }
 
+#[derive(Debug, Clone)]
+pub struct OpenBatchRow {
+    pub id: String,
+    pub seq: i64,
+    pub state: BatchState,
+    pub issue_number: Option<i64>,
+    pub remediating: bool,
+}
+
+pub type ProjectName = (String, String, String);
+
+pub async fn list_open(
+    db: &LocalDb,
+    project_id: Option<&str>,
+) -> Result<Vec<(ProjectName, OpenBatchRow)>, String> {
+    db.query_all(
+        "SELECT p.id, p.key, p.name, b.id, b.seq, b.state, i.number,
+                b.remediation_execution_id IS NOT NULL
+           FROM merge_batches b JOIN projects p ON p.id = b.project_id
+           LEFT JOIN issues i ON i.id = b.issue_id
+          WHERE b.state IN ('sealing', 'active') AND (?1 IS NULL OR b.project_id = ?1)",
+        params![project_id],
+        |row| {
+            Ok((
+                (row.text(0)?, row.text(1)?, row.text(2)?),
+                OpenBatchRow {
+                    id: row.text(3)?,
+                    seq: row.i64(4)?,
+                    state: BatchState::parse(&row.text(5)?)?,
+                    issue_number: row.opt_i64(6)?,
+                    remediating: row.i64(7)? != 0,
+                },
+            ))
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 pub async fn of_issue(db: &LocalDb, issue_id: &str) -> Result<Option<MergeBatch>, String> {
     db.query_opt(
         format!("{SELECT} WHERE issue_id = ?1 AND issue_id IS NOT NULL"),

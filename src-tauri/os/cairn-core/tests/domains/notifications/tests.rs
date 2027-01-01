@@ -138,18 +138,18 @@ fn release_failures_resolve_when_verified_or_superseded() {
 #[test]
 fn the_wire_shape_is_camel_case_with_snake_case_kinds() {
     let entry = OperatorNotification {
-        key: "pr:mr1".into(),
+        key: "tenet:4".into(),
         project_id: "p".into(),
         project_key: "cairn".into(),
-        kind: NotificationKind::PrReady,
+        kind: NotificationKind::Tenet,
         at: 1,
         summary: "s".into(),
         source_uri: "cairn://p/cairn".into(),
         state: NotificationState::Open,
         state_at: None,
-        action: Some(NotificationAction::Merge {
-            action_run_id: "j1".into(),
-            merge_method: "squash".into(),
+        action: Some(NotificationAction::Tenet {
+            number: 4,
+            tenet_uri: "cairn://p/cairn/tenets/4".into(),
         }),
         deferred_until: None,
         stale: false,
@@ -158,22 +158,22 @@ fn the_wire_shape_is_camel_case_with_snake_case_kinds() {
     assert_eq!(
         serde_json::to_value(&entry).unwrap(),
         serde_json::json!({
-            "key": "pr:mr1",
+            "key": "tenet:4",
             "projectId": "p",
             "projectKey": "cairn",
-            "kind": "pr_ready",
+            "kind": "tenet",
             "at": 1,
             "summary": "s",
             "sourceUri": "cairn://p/cairn",
             "state": "open",
             "stateAt": null,
-            "action": {"kind": "merge", "actionRunId": "j1", "mergeMethod": "squash"},
+            "action": {"kind": "tenet", "number": 4, "tenetUri": "cairn://p/cairn/tenets/4"},
         })
     );
 }
 
 #[tokio::test]
-async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
+async fn an_entry_carries_the_newest_headline_about_its_issue() {
     let db =
         std::sync::Arc::new(cairn_core_base::storage::migrated_test_db("notif-headline").await);
     db.execute_script(
@@ -184,10 +184,19 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
          INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES
            ('nh-i7', 'p-nh', 7, 'Seven', 'active', 1, 1),
            ('nh-i8', 'p-nh', 8, 'Eight', 'active', 1, 1);
-         INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at, checks_status) VALUES
-           ('nh-mr7', 'nh-gone-7', 'p-nh', 'nh-i7', 'Seven', 'agent/7', 'main', 'open', 10, 10, 'pending'),
-           ('nh-mr8', 'nh-gone-8', 'p-nh', 'nh-i8', 'Eight', 'agent/8', 'main', 'open', 20, 20, NULL),
-           ('nh-unlinked', 'nh-gone-unlinked', 'p-nh', NULL, 'Unlinked', 'agent/unlinked', 'main', 'open', 30, 30, NULL);",
+         INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES
+           ('nh-e7', 'build', 'nh-i7', 'p-nh', 'running', 1, 1),
+           ('nh-e8', 'build', 'nh-i8', 'p-nh', 'running', 1, 1);
+         INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment) VALUES
+           ('nh-j7', 'nh-e7', 'nh-i7', 'p-nh', 'Builder', 'running', 1, 1, 'builder'),
+           ('nh-j8', 'nh-e8', 'nh-i8', 'p-nh', 'Builder', 'running', 1, 1, 'builder');
+         INSERT INTO sessions (id, job_id, created_at, updated_at) VALUES ('nh-s7', 'nh-j7', 1, 1), ('nh-s8', 'nh-j8', 1, 1);
+         INSERT INTO runs (id, job_id, created_at, updated_at) VALUES ('nh-r7', 'nh-j7', 1, 1), ('nh-r8', 'nh-j8', 1, 1);
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES
+           ('nh-t7', 'nh-s7', 'nh-r7', 'nh-j7', 1, 'failed', 'initial', 10, 10, 10),
+           ('nh-t8', 'nh-s8', 'nh-r8', 'nh-j8', 1, 'failed', 'initial', 20, 20, 20);
+         UPDATE jobs SET current_turn_id = 'nh-t7' WHERE id = 'nh-j7';
+         UPDATE jobs SET current_turn_id = 'nh-t8' WHERE id = 'nh-j8';",
     )
     .await
     .unwrap();
@@ -227,10 +236,7 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
         .iter()
         .map(|entry| (entry.key.as_str(), entry))
         .collect();
-    let seven = by_key["pr:nh-mr7"];
-    assert_eq!(seven.kind, NotificationKind::PrReady);
-    assert_eq!(seven.summary, "#7 Seven");
-    assert_eq!(by_key["pr:nh-unlinked"].summary, "Unlinked");
+    let seven = by_key["agent_failed:nh-t7"];
     assert_eq!(
         seven.headline,
         Some(cairn_common::headlines::HeadlineAbout {
@@ -238,7 +244,7 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
             uri: "cairn://p/nh/t/coord/db/headlines/2".into(),
         })
     );
-    assert_eq!(by_key["pr:nh-mr8"].headline, None);
+    assert_eq!(by_key["agent_failed:nh-t8"].headline, None);
     let wire = serde_json::to_value(seven).unwrap();
     assert_eq!(
         wire["headline"],

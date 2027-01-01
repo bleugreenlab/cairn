@@ -1233,50 +1233,49 @@ async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
     ))
     .await
     .unwrap();
-    let pr_migration = rest
+    let retire = rest
         .iter()
-        .copied()
-        .find(|migration| migration.name() == "pr_ready_detail")
-        .expect("the registry names pr_ready_detail");
-    MigrationRunner::new(rest).run(&db).await.unwrap();
-    assert_stored_is_derived(&db, "backfill").await;
-
-    async fn details(db: &LocalDb) -> Vec<(String, String)> {
-        db.query_all(
-            "SELECT kind || ':' || source_id, detail_json FROM operator_notifications ORDER BY 1",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
+        .position(|migration| migration.name() == "retire_pr_ready")
+        .expect("the registry names retire_pr_ready");
+    let (backfill, retire) = rest.split_at(retire);
+    MigrationRunner::new(backfill.to_vec())
+        .run(&db)
         .await
-        .unwrap()
-    }
-    async fn pr_detail(db: &LocalDb) -> String {
-        db.query_one(
-            "SELECT detail_json FROM operator_notifications WHERE kind = 'pr_ready' AND source_id = 'mr'",
+        .unwrap();
+    db.execute_script(
+        "INSERT INTO operator_notification_dismissals (entry_key, project_id, dismissed_at)
+           VALUES ('pr:mr', 'p', 1), ('question:q-open', 'p', 1);",
+    )
+    .await
+    .unwrap();
+    async fn stored_keys(db: &LocalDb) -> Vec<String> {
+        db.query_all(
+            "SELECT kind || ':' || source_id FROM operator_notifications ORDER BY 1",
             (),
             |row| row.text(0),
         )
         .await
         .unwrap()
     }
-    let backfilled = details(&db).await;
-    db.execute_script(pr_migration.sql()).await.unwrap();
-    assert_eq!(details(&db).await, backfilled, "a second run");
-    let stored_json = pr_detail(&db).await;
-    db.execute(
-        "DELETE FROM operator_notifications WHERE kind = 'pr_ready'",
-        (),
-    )
-    .await
-    .unwrap();
-    db.write(|conn| Box::pin(async move { stored::pr_row_opened(conn, "mr").await.map(|_| ()) }))
+    let mut expected = stored_keys(&db).await;
+    assert!(expected.contains(&"pr_ready:mr".to_string()));
+    expected.retain(|key| key != "pr_ready:mr");
+
+    MigrationRunner::new(retire.to_vec())
+        .run(&db)
         .await
         .unwrap();
-    let live_json = pr_detail(&db).await;
-    let parse = |json: &str| serde_json::from_str::<stored::PrDetail>(json).unwrap();
-    assert_eq!(parse(&stored_json), parse(&live_json));
-    assert_eq!(stored_json, live_json);
-    assert_eq!(parse(&stored_json).title, "Ship it");
+    assert_eq!(stored_keys(&db).await, expected);
+    let dismissed = db
+        .query_all(
+            "SELECT entry_key FROM operator_notification_dismissals",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dismissed, ["question:q-open"]);
+    assert_stored_is_derived(&db, "backfill").await;
 }
 
 async fn failures(db: &LocalDb) -> Vec<(String, NotificationState, String)> {

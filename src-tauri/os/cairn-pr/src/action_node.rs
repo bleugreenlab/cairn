@@ -1275,7 +1275,6 @@ async fn retire_unbound_seed(
             canonical,
         )
         .await?;
-        let _ = cairn_db::stored_status::notifications::pr_seed_retired(conn, &id).await?;
     }
     Ok(())
 }
@@ -1286,9 +1285,9 @@ async fn merge_request_opened_conn(
     job_id: &str,
     now: i64,
 ) -> Result<(), DbError> {
-    use cairn_db::stored_status::notifications as stored;
-    let _ = stored::pr_row_opened(conn, mr_id).await?;
-    let _ = stored::reviews_closed_for_job(conn, job_id, now).await?;
+    use cairn_db::stored_status::{executions, notifications};
+    let _ = executions::pr_opened(conn, mr_id).await?;
+    let _ = notifications::reviews_closed_for_job(conn, job_id, now).await?;
     Ok(())
 }
 
