@@ -1,3 +1,5 @@
+pub mod batch_facts;
+pub mod batch_seal;
 pub mod bind;
 pub mod checkout;
 pub mod config_preflight;

@@ -13,7 +13,10 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpec, FiledRequest};
 
 mod batch_filing;
-pub use batch_filing::{declares_batch_suites, file_unrequested_batch_suites};
+pub use batch_filing::{
+    declares_batch_suites, file_missing_lanes, file_unrequested_batch_suites, member_batch_suites,
+    missing_lanes,
+};
 
 #[doc(hidden)]
 pub const HANDOFF: &str = "handoff";
@@ -109,7 +112,7 @@ async fn job_ships_a_pr(db: &LocalDb, job_id: &str) -> Result<bool, String> {
                 return Ok(false);
             };
             let (Some(node_id), Some(execution_id)) = (row.opt_text(0)?, row.opt_text(1)?) else {
-                return Ok(false);
+                return cairn_db::db_records::is_branch_carrier_conn(conn, &job_id).await;
             };
             crate::execution::jobs::node_ships_a_pr_conn(conn, &node_id, &execution_id).await
         })
@@ -762,6 +765,9 @@ async fn deliver(
         return Ok(None);
     }
     let db = requests::request_db(orch, &row.project_id).await?;
+    if crate::messages::delivery::is_branch_carrier(&db, job_id).await? {
+        return Ok(None);
+    }
     let Some(coords) = resolve_job_coords(&db, job_id).await? else {
         return Ok(None);
     };

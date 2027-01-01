@@ -35,6 +35,7 @@ use super::pr_actions::seed_active_review;
 use super::pr_actions_fixtures::*;
 
 mod batched;
+mod coordinator;
 
 struct Scenario {
     orch: Orchestrator,
@@ -91,6 +92,12 @@ impl Scenario {
         let project = create_project(&db, "armed", repo_path).await;
         cairn_core::projects::library_trust::trust_for_test(&db, &project).await;
         let issue = create_issue(&db, &project, 1).await;
+        db.execute(
+            "UPDATE projects SET next_issue_number = 2 WHERE id = ?1",
+            params![project.as_str()],
+        )
+        .await
+        .unwrap();
         let execution = "armed-execution";
         insert_execution(&db, execution, &project, &issue).await;
         let job = create_job_with_execution(&db, &project, &issue, Some(execution)).await;

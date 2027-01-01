@@ -457,13 +457,8 @@ fn definition<'a>(path: &str, line: &'a str) -> Option<&'a str> {
         .map(|name| name.as_str())
 }
 
-fn is_lockfile(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    name.ends_with(".lock") || name.ends_with("-lock.json") || name.ends_with("lock.yaml")
-}
-
 fn keys<'a>(path: &str, line: &'a str) -> Vec<&'a str> {
-    if is_lockfile(path) {
+    if cairn_common::path_kind::is_lockfile(path) {
         return Vec::new();
     }
     let lower = path.to_lowercase();

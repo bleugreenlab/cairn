@@ -132,6 +132,39 @@ fn landing_comment(landing: &RecordedLanding) -> String {
     )
 }
 
+async fn landed_in_batch(db: &LocalDb, mr_id: &str) -> Result<Option<String>, String> {
+    db.query_opt(
+        "SELECT batch.github_pr_number, batch.title
+           FROM batch_merge_members m
+           JOIN merge_requests batch ON batch.issue_id = m.batch_issue_id
+          WHERE m.merge_request_id = ?1 AND m.status = 'merged' AND batch.status = 'merged'
+            AND batch.id <> ?1
+          ORDER BY m.updated_at DESC LIMIT 1",
+        params![mr_id],
+        |row| {
+            let title = row.text(1)?;
+            Ok(match row.opt_i64(0)? {
+                Some(number) => format!("#{number} ({title})"),
+                None => title,
+            })
+        },
+    )
+    .await
+    .map_err(|error| format!("the batch that landed it is unreadable: {error}"))
+}
+
+fn batch_landing_comment(landing: &RecordedLanding, batch: &str) -> String {
+    format!(
+        "Landed on `{target}` as part of {batch}, in {commit}.\n\n\
+         Cairn tested and merged this change together with others in one pull request. GitHub marks \
+         a pull request merged only when it performs the merge, so this one shows as closed rather \
+         than merged. Its change is on `{target}`, and Cairn records it as merged.\n\n{marker}\n",
+        target = landing.target_branch,
+        commit = landing.commit,
+        marker = landing_marker(&landing.commit),
+    )
+}
+
 pub async fn settle_github_after_landing(
     orch: &Orchestrator,
     owner_id: &str,
@@ -173,7 +206,10 @@ pub async fn settle_github_after_landing(
             &owner,
             &repo,
             number,
-            &landing_comment(&landing),
+            &match landed_in_batch(&db, &context.mr_id).await? {
+                Some(batch) => batch_landing_comment(&landing, &batch),
+                None => landing_comment(&landing),
+            },
         )
         .await?;
         true

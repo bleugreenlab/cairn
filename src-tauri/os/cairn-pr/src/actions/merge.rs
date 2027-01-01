@@ -625,6 +625,14 @@ async fn merge_pr_for_job_past_barrier(
     if replies_with_lanes && expected.is_none() {
         refuse_active_agent_review(&db, &merge_context).await?;
     }
+    let _batch = crate::batch_coordinator::guard::admit_landing(
+        orch,
+        &db,
+        &merge_context,
+        attribution.as_ref(),
+        expected.is_some(),
+    )
+    .await?;
     let resolution_context = capture_landing_resolution(&db, &merge_context).await?;
     let repo_path = merge_context.mr.repo_path.clone();
 

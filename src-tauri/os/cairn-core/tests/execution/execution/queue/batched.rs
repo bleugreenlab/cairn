@@ -392,7 +392,9 @@ async fn a_batch_issue_is_listed_only_with_an_agent_and_leads_one_per_project() 
         "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
            VALUES('i-batch','p',50,'Batch merge','active',1,1);
          INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-           VALUES('one','recipe-default','i-batch','p','running',5,1);",
+           VALUES('one','recipe-default','i-batch','p','running',5,1);
+         INSERT INTO jobs(id,execution_id,issue_id,project_id,status,branch,uri_segment,created_at,updated_at)
+           VALUES('carrier','one','i-batch','p','complete','batch/p-1','branch',5,5);",
     )
     .await
     .unwrap();

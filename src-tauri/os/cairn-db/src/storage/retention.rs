@@ -546,6 +546,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("merge_attempt_events", "merge_requests"),
     owned("merge_intents", "merge_requests"),
     owned("batch_merge_members", "merge_requests"),
+    owned("merge_batches", "projects"),
     owned("pr_resolution_attributions", "merge_requests").budget(32),
     owned("pr_submissions", "merge_requests"),
     owned("human_base_merge_policy_events", "projects"),

@@ -23,6 +23,7 @@ pub mod jobs;
 pub mod labels;
 pub mod landing;
 pub mod library_roots;
+pub mod merge_batches;
 pub mod merge_intents;
 pub mod merge_requests;
 pub mod messages;

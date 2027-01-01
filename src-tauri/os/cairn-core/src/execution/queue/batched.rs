@@ -6,6 +6,7 @@ use std::sync::TryLockError;
 use cairn_core_base::batch_merge_members::{self as members, BatchMember, Ending, MemberStatus};
 use cairn_core_base::merge_intents::MergeIntent;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_db::db_records::BRANCH_CARRIER_PREDICATE;
 use cairn_db::turso::params;
 
 use super::QUEUE_LOCK;
@@ -262,7 +263,8 @@ fn agentless_batch_executions_sql(list: &str) -> String {
           WHERE e.id IN ({list})
             AND EXISTS (SELECT 1 FROM batch_merge_members m
                          WHERE m.batch_issue_id = e.issue_id AND m.batch_issue_id IS NOT NULL)
-            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.execution_id = e.id)"
+            AND NOT EXISTS (SELECT 1 FROM jobs j
+                             WHERE j.execution_id = e.id AND NOT ({BRANCH_CARRIER_PREDICATE}))"
     )
 }
 

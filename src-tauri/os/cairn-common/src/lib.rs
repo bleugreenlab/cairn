@@ -78,6 +78,7 @@ pub mod operator_act;
 pub mod operator_floor;
 pub mod operator_stop;
 pub mod owner_only;
+pub mod path_kind;
 pub mod path_suffix;
 pub mod paths;
 #[cfg(unix)]

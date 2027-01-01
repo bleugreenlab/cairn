@@ -9,6 +9,7 @@ use std::collections::HashMap;
 mod action_node;
 pub mod actions;
 pub mod armed_merge;
+pub mod batch_coordinator;
 pub mod batch_members;
 pub mod close;
 pub mod forge_read;
@@ -27,6 +28,7 @@ pub struct PrHost;
 pub fn spawn_approved_merge_reconcile(orch: &Orchestrator) {
     const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
     crate::actions::forge_wait::spawn_forge_settlement(orch.clone());
+    crate::batch_coordinator::spawn(orch);
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         let mut interval = tokio::time::interval(RECONCILE_INTERVAL);

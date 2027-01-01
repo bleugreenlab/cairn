@@ -114,6 +114,7 @@ async fn joined(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
 
 async fn changed(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
     crate::armed_merge::announce(orch, db, job_id).await;
+    crate::batch_coordinator::kick(orch, job_id);
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         if let Err(error) = cairn_core::execution::queue::settle(&orch).await {
@@ -519,6 +520,19 @@ pub(crate) async fn cancel(
     member: &BatchMember,
     reason: Option<&str>,
 ) -> Result<MergeCancellation, String> {
+    let _held = match &member.batch_issue_id {
+        Some(issue) if member.status == MemberStatus::Sealed => {
+            match crate::batch_coordinator::guard::hold_unlanded(db, issue).await? {
+                Some(held) => Some(held),
+                None => {
+                    return Ok(MergeCancellation::nothing(
+                        "The batch holding this pull request has already merged.",
+                    ))
+                }
+            }
+        }
+        _ => None,
+    };
     let head = &member.request.head_sha;
     let (ending, mut reply) = match reason {
         Some(reason) => (
@@ -534,7 +548,7 @@ pub(crate) async fn cancel(
     };
     let outcome = if member.status == MemberStatus::Sealed {
         reply.push_str(
-            " Its commit is still on the batch branch; revert it there before the batch lands.",
+            " Its commit is still on the batch branch, and the batch waits until it is removed.",
         );
         CancelOutcome::LeftOnBatchBranch
     } else {
