@@ -73,4 +73,4 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.14.16"
+version = "0.14.17"
