@@ -439,6 +439,24 @@ async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<Value>) -> String {
 }
 
 #[tokio::test]
+async fn the_submission_under_review_lookup_seeks_the_receipt_key() {
+    let db = test_db().await;
+    let plan = query_plan(
+        &db,
+        cairn_core::internal::orchestrator::lifecycle::review_push::REVIEW_TOLD_SQL,
+        vec![Value::Text(
+            "review:cairn://p/cairn/1#submission:s".to_string(),
+        )],
+    )
+    .await;
+    assert!(
+        plan.contains("SEARCH delivery_receipts USING") && plan.contains("(fact_key=?)"),
+        "seeks one receipt key: {plan}"
+    );
+    assert!(!plan.contains("SCAN"), "never walks every receipt: {plan}");
+}
+
+#[tokio::test]
 async fn review_readiness_statements_seek_by_job() {
     let db = test_db().await;
     let statements = [

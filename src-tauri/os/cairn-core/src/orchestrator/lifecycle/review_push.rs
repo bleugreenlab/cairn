@@ -429,14 +429,13 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
             return;
         }
     };
-    match crate::execution::advancement::issue_settled(&db, issue_id).await {
-        Ok(true) => {}
-        Ok(false) => return,
+    let settled = match crate::execution::advancement::issue_settled(&db, issue_id).await {
+        Ok(settled) => settled,
         Err(e) => {
             log::warn!("review readiness: issue_settled failed: {e}");
             return;
         }
-    }
+    };
     match cairn_core_base::batch_merge_members::active_for_job(&db, &producing_job_id).await {
         Ok(None) => {}
         Ok(Some(member)) => {
@@ -456,6 +455,23 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
             return;
         }
     };
+    if !settled {
+        match submission_under_review(&db, &producing_job_id, &ctx.issue_uri()).await {
+            Ok(Some(submission)) => {
+                crate::orchestrator::wakes::route_handoff_checks_edge(
+                    orch,
+                    &db,
+                    &producing_job_id,
+                    &ctx.issue_uri(),
+                    Some(&submission),
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("review readiness: submission under review unread: {e}"),
+        }
+        return;
+    }
     let subject = reviewable_ref_and_fingerprint(
         &db,
         &ctx.project_key,
@@ -470,8 +486,40 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
         &db,
         &producing_job_id,
         &ctx.issue_uri(),
+        None,
     )
     .await;
+}
+
+#[doc(hidden)]
+pub const REVIEW_TOLD_SQL: &str = "SELECT 1 FROM delivery_receipts
+  WHERE fact_key = ?1 AND +state = 'delivered' LIMIT 1";
+
+fn review_fact_key(key: &str, fingerprint: &str) -> String {
+    format!("{key}#{fingerprint}")
+}
+
+// WHY: A red lane or wave can resume the builder before the last answer lands, so a reviewer already
+// holding this submission is owed its checks while that turn runs.
+async fn submission_under_review(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+    issue_uri: &str,
+) -> Result<Option<String>, String> {
+    let Some(current) = cairn_db::storage::pr_submissions::current_for_job(db, job_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let submission_id = current.head.submission_id.clone();
+    let announced = announced_submission(db, current).await?;
+    let fact_key = review_fact_key(&format!("review:{issue_uri}"), &announced.fingerprint());
+    let told = db
+        .query_opt_i64(REVIEW_TOLD_SQL, (fact_key,))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(told.map(|_| submission_id))
 }
 
 #[doc(hidden)]
@@ -1244,7 +1292,7 @@ async fn create_review_push_rows(
     audience.exclude.jobs = excluded;
     audience.ride_along_jobs = ride_along_jobs;
     let push = cairn_attention::delivery::AudiencePush {
-        fact_key: format!("{key}#{fingerprint}"),
+        fact_key: review_fact_key(&key, &fingerprint),
         content: cairn_attention::delivery::PushContent::Fixed(content_ref),
         boundary: cairn_attention::push::Boundary::Event,
         key,

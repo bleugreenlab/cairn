@@ -29,6 +29,7 @@ pub async fn node_checks_settlement(
 pub enum TurnReading {
     Live,
     OwnWaiter,
+    SealedHead,
 }
 
 const DELEGATION_DEPTH_BOUND: usize = 32;
@@ -106,9 +107,16 @@ pub(crate) async fn node_checks_settlement_at_head(
     job_id: &str,
     head: &str,
 ) -> Result<ChecksSnapshot, String> {
-    settlement_snapshot(orch, job_id, None, TurnReading::Live, None, Some(head))
-        .await
-        .map(|(snapshot, _)| snapshot)
+    settlement_snapshot(
+        orch,
+        job_id,
+        None,
+        TurnReading::SealedHead,
+        None,
+        Some(head),
+    )
+    .await
+    .map(|(snapshot, _)| snapshot)
 }
 
 pub async fn node_checks_settlement_reading(
@@ -196,7 +204,7 @@ async fn settlement_snapshot(
         }
     };
     let mut parked_on = false;
-    let turn = if retired.is_some() || reading == TurnReading::OwnWaiter {
+    let turn = if retired.is_some() || reading != TurnReading::Live {
         HeadTurn::Idle
     } else {
         let stored = crate::messages::delivery::head_turn_for_job_async(orch, job_id).await;

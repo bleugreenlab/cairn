@@ -16,7 +16,8 @@ use teloxide::{
     errors::AsResponseParameters,
     prelude::*,
     types::{
-        ChatFullInfo, Message, MessageId, ParseMode, ReplyParameters, Update, UpdateKind, UserId,
+        ChatFullInfo, LinkPreviewOptions, Message, MessageId, ParseMode, ReplyParameters, Update,
+        UpdateKind, UserId,
     },
 };
 use tokio::sync::mpsc;
@@ -320,14 +321,23 @@ impl ChannelProvider for TelegramProvider {
             .map(|guid| parse_message(guid, self.chat_id))
             .transpose()?;
         let sent = retry_on_entity_parse_error(|formatted| {
-            let request = self.bot.send_message(
-                chat,
-                if formatted {
-                    rendered.html.clone()
-                } else {
-                    rendered.plain.clone()
-                },
-            );
+            let request = self
+                .bot
+                .send_message(
+                    chat,
+                    if formatted {
+                        rendered.html.clone()
+                    } else {
+                        rendered.plain.clone()
+                    },
+                )
+                .link_preview_options(LinkPreviewOptions {
+                    is_disabled: true,
+                    url: None,
+                    prefer_small_media: false,
+                    prefer_large_media: false,
+                    show_above_text: false,
+                });
             let request = match reply_to {
                 Some(id) => {
                     request.reply_parameters(ReplyParameters::new(id).allow_sending_without_reply())
@@ -966,6 +976,40 @@ mod tests {
             "{body}"
         );
         assert!(provider.send(&message("7:15")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn html_and_plain_text_sends_disable_link_previews() {
+        let (bot, requests) = mock_bot_sequence(vec![
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#,
+            r#"{"ok":true,"result":{"message_id":16,"date":1,"chat":{"id":42,"type":"private"},"text":"hi"}}"#,
+        ])
+        .await;
+        provider_on(bot, 42)
+            .send(&OutboundMessage {
+                conversation: "telegram:42".into(),
+                text: "**see** https://example.com/page".into(),
+                context_header: String::new(),
+                reply_to: None,
+            })
+            .await
+            .unwrap();
+        let bodies: Vec<serde_json::Value> = requests
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+                assert!(headers.to_ascii_lowercase().contains("/sendmessage "));
+                serde_json::from_str(body).unwrap()
+            })
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["parse_mode"], "HTML");
+        assert!(bodies[1].get("parse_mode").is_none(), "{}", bodies[1]);
+        for body in &bodies {
+            assert_eq!(body["link_preview_options"]["is_disabled"], true, "{body}");
+        }
     }
 
     #[tokio::test]
