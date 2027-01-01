@@ -1,4 +1,4 @@
-use cairn_common::installation_move::{can_finish, ordinary_start_refusal, ExportChoices};
+use cairn_common::installation_move::{ordinary_start_refusal, ExportChoices};
 use cairn_models::accounts::ProviderAuth;
 use serde::Serialize;
 
@@ -25,7 +25,6 @@ pub struct ProjectChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveCheck {
-    pub can_finish: bool,
     pub build: BuildIdentity,
     pub bytes_needed_there: u64,
     pub refusals: Vec<String>,
@@ -149,7 +148,6 @@ pub async fn check(
         .map(|account| account.label)
         .collect();
     Ok(MoveCheck {
-        can_finish: can_finish(),
         build,
         bytes_needed_there: size.needed_there(),
         refusals,

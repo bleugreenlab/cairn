@@ -371,14 +371,6 @@ impl MovePhase {
     }
 }
 
-// WHY: until every protection the other machine needs is built, a published Cairn may rehearse a move
-// and never finish one. A debug build has no real secrets to lose and is what the tests run.
-pub const fn can_finish() -> bool {
-    cfg!(debug_assertions)
-}
-
-pub const CANNOT_FINISH: &str = "This version of Cairn can prepare and rehearse a move, but it cannot finish one yet, because some of the protections for stored secrets on the other machine are not built. Nothing was released. Abandon the move to use Cairn here again";
-
 // WHY: the account that runs cairn-orch on the other machine. It is only an address: every connection
 // checks the host's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

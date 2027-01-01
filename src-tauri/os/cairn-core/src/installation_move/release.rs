@@ -5,8 +5,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cairn_common::auth::SECRET_STORE_FILE;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::installation_move::{
-    can_finish, read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MoveDirection,
-    MovePhase, MoveRecord, CANNOT_FINISH,
+    read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MoveDirection, MovePhase,
+    MoveRecord,
 };
 use cairn_core_base::issues::authorship::installation_machine_appearance;
 use cairn_core_base::storage::LocalDb;
@@ -67,9 +67,6 @@ pub async fn release(
     build: &BuildIdentity,
     request: &ReleaseRequest,
 ) -> Result<InstallOrder, String> {
-    if !can_finish() {
-        return Err(CANNOT_FINISH.into());
-    }
     if !orch.quiesce.is_moving() {
         return Err(NOT_QUIET.into());
     }

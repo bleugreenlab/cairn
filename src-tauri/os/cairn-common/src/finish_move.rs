@@ -5,8 +5,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::installation_move::{
-    can_finish, read_record, write_record, BoxOffer, MovePhase, MoveStep, MoveTerms, OtherSide,
-    SshDestination, CANNOT_FINISH,
+    read_record, write_record, BoxOffer, MovePhase, MoveStep, MoveTerms, OtherSide, SshDestination,
 };
 use crate::pinned_ssh::{Connection, HostCheck};
 
@@ -51,9 +50,6 @@ fn parsed(answer: &[u8]) -> Result<Value, String> {
 
 impl<T: ThisSide> Finishing<'_, T> {
     pub async fn run(&self) -> Result<(), String> {
-        if !can_finish() {
-            return Err(CANNOT_FINISH.into());
-        }
         let record = read_record(self.home)?.ok_or("No move is under way on this machine")?;
         let to = record
             .destination
