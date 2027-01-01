@@ -197,15 +197,9 @@ impl DbState {
                     }
                 }
                 ticks = ticks.wrapping_add(1);
-                let drained = match local
-                    .query_opt_i64(
-                        "SELECT 1 FROM search_outbox WHERE status = 'pending' LIMIT 1",
-                        (),
-                    )
-                    .await
-                {
-                    Ok(Some(_)) => search.drain(&local).await.map(|_| ()),
-                    Ok(None) => match search_backfill::enqueue_step(&local).await {
+                let drained = match cairn_db::storage::search_work_due(&local).await {
+                    Ok(true) => search.drain(&local).await.map(|_| ()),
+                    Ok(false) => match search_backfill::enqueue_step(&local).await {
                         Ok(Some(step)) => {
                             log_backfill_step(&step);
                             search.drain(&local).await.map(|_| ())

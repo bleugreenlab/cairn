@@ -31,6 +31,7 @@ pub mod backfill;
 #[cfg(test)]
 mod coverage_tests;
 mod documents;
+mod renumber;
 
 pub use documents::{
     DocumentAddress, SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION,
@@ -223,7 +224,6 @@ struct SearchDocument {
     authored_event: Option<(String, i32)>,
     created_at: i64,
     turn_id: Option<String>,
-    session_id: Option<String>,
     party_threads: Vec<String>,
     party_issues: Vec<String>,
     recipient_jobs: Vec<String>,
@@ -458,7 +458,6 @@ fn external_document(scope: &str, doc: ExternalDoc) -> SearchDocument {
         body: doc.body,
         created_at: doc.created_at,
         turn_id: None,
-        session_id: None,
         party_threads: Vec::new(),
         party_issues: Vec::new(),
         recipient_jobs: Vec::new(),
@@ -751,12 +750,35 @@ impl SearchOutboxEntry {
             && self.content_type == SearchContentType::Event
     }
 
+    fn renumbers_job_turns(&self) -> bool {
+        self.source_table == JOB_TURNS_OUTBOX_TABLE
+    }
+
     fn retags_issue_thread(&self) -> bool {
         self.source_table == ISSUE_THREAD_OUTBOX_TABLE
     }
 }
 
 pub const JOB_EVENTS_OUTBOX_TABLE: &str = "jobs";
+
+// WHY: a drain keeps only the last entry per source table and id, so sharing "jobs" would
+// let a renumber drop a pending delete of the same job's events.
+const JOB_TURNS_OUTBOX_TABLE: &str = "job_turns";
+
+// WHY: only a deferred renumber is dated ahead; triggers stamp other sources' entries in
+// seconds or milliseconds, so their times cannot be compared with the clock.
+const DUE_ENTRIES: &str =
+    "status = 'pending' AND NOT (source_table = 'job_turns' AND created_at > unixepoch())";
+
+pub async fn search_work_due(db: &LocalDb) -> DbResult<bool> {
+    let due = db
+        .query_opt_i64(
+            format!("SELECT 1 FROM search_outbox WHERE {DUE_ENTRIES} LIMIT 1"),
+            (),
+        )
+        .await?;
+    Ok(due.is_some())
+}
 
 pub const ISSUE_THREAD_OUTBOX_TABLE: &str = "issue_thread";
 
@@ -1452,6 +1474,7 @@ impl SearchIndex {
         let mut unread: HashSet<String> = HashSet::new();
         let mut actions: Vec<Action> = Vec::new();
         let mut retagged_issues: Vec<String> = Vec::new();
+        let mut renumbered_jobs: Vec<(&str, &str)> = Vec::new();
         for (entry, latest) in entries.iter().zip(latest) {
             if !latest || unregistered.contains(&entry.id) {
                 continue;
@@ -1463,6 +1486,10 @@ impl SearchIndex {
                 }) {
                     retagged_issues.push(entry.source_id.clone());
                 }
+                continue;
+            }
+            if entry.renumbers_job_turns() {
+                renumbered_jobs.push((&entry.id, &entry.source_id));
                 continue;
             }
             if entry.deletes_job_events() {
@@ -1600,6 +1627,17 @@ impl SearchIndex {
             changes.extend(self.retag_issue_documents(&retags)?);
         }
         documents::apply_changes(&metadata, changes).await?;
+        for (entry_id, job_id) in renumbered_jobs {
+            if let Some(projects) = project_ids {
+                let project = documents::recorded_job_project(&metadata, job_id).await?;
+                if project.is_none_or(|project| !projects.contains(&project)) {
+                    continue;
+                }
+            }
+            if !Box::pin(renumber::renumber_or_defer(db, &metadata, entry_id, job_id)).await? {
+                unread.insert(entry_id.to_string());
+            }
+        }
         applied_ids.retain(|id| !unread.contains(id));
         if acknowledge {
             if let Some(capture) = self.upgrade_changes.lock().unwrap().as_mut() {
@@ -2620,7 +2658,7 @@ impl SearchIndex {
                         &format!(
                             "SELECT id, source_table, source_id, content_type, op
                              FROM search_outbox
-                             WHERE status = 'pending'
+                             WHERE {DUE_ENTRIES}
                              ORDER BY rowid
                              LIMIT {DRAIN_BATCH}"
                         ),
@@ -2763,7 +2801,6 @@ impl SearchIndex {
             authored_event: None,
             created_at: doc_i64(doc, self.fields.created_at)?,
             turn_id: None,
-            session_id: None,
             party_threads: doc_texts(doc, self.fields.thread_id).skip(1).collect(),
             party_issues: doc_texts(doc, self.fields.issue_id).skip(1).collect(),
             recipient_jobs: Vec::new(),
@@ -2834,7 +2871,6 @@ impl SearchIndex {
                     authored_event: None,
                     created_at: 0,
                     turn_id: None,
-                    session_id: None,
                     party_threads: Vec::new(),
                     party_issues: Vec::new(),
                     recipient_jobs: Vec::new(),
@@ -2860,7 +2896,6 @@ impl SearchIndex {
                     authored_event: None,
                     created_at: meta.created_at,
                     turn_id: None,
-                    session_id: None,
                     party_threads: Vec::new(),
                     party_issues: Vec::new(),
                     recipient_jobs: Vec::new(),
@@ -3680,7 +3715,6 @@ fn event_search_document(
         authored_event,
         created_at: epoch_seconds(event.created_at),
         turn_id: event.turn_id,
-        session_id: event.session_id,
         party_threads: Vec::new(),
         party_issues: Vec::new(),
         recipient_jobs: Vec::new(),
@@ -3882,7 +3916,6 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
     }
     let mut document = SearchDocument {
         turn_id: None,
-        session_id: None,
         source_id: row.text(0)?,
         content_type,
         project_id,
@@ -4330,7 +4363,6 @@ fn thread_row_document(
         authored_event: None,
         created_at: row.created_at.map_or(now, epoch_seconds),
         turn_id: None,
-        session_id: None,
         party_threads: Vec::new(),
         party_issues: Vec::new(),
         recipient_jobs: Vec::new(),
@@ -4734,6 +4766,63 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn renumbering_a_job_reaches_hot_and_archived_events_of_every_session() {
+            let fixture = packed("search-renumber").await;
+            fixture
+                .db
+                .execute_script(
+                    "UPDATE runs SET issue_id = 'issue-1';
+                     UPDATE jobs SET uri_segment = 'builder' WHERE id = 'job-1';
+                     UPDATE executions SET seq = 1 WHERE id = 'exec-1';",
+                )
+                .await
+                .unwrap();
+            let key = |id: &str| source_key(&SearchContentType::Event, id);
+            let keys = [key(&fixture.events.plain), key(&fixture.events.second_run)];
+            for archived in [false, true] {
+                if archived {
+                    archive_for_test(&fixture.db).await;
+                    assert_eq!(hot_events(&fixture.db).await, 0);
+                }
+                fixture.index.rebuild(&fixture.db).await.unwrap();
+                let metadata = fixture.index.metadata_db().await.unwrap();
+                metadata
+                    .execute(
+                        "UPDATE search_documents SET turn = NULL, uri_tail = '/1/1/builder/chat'
+                          WHERE key = ?1",
+                        (keys[1].clone(),),
+                    )
+                    .await
+                    .unwrap();
+                fixture
+                    .db
+                    .execute(
+                        "INSERT INTO search_outbox(id, source_table, source_id, content_type, op,
+                                                   status, created_at)
+                         VALUES (lower(hex(randomblob(16))), 'job_turns', 'job-1', 'event',
+                                 'resync', 'pending', 1)",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                fixture.index.apply_pending(&fixture.db).await.unwrap();
+                let rows = fixture.index.document_metadata(&keys).await.unwrap();
+                let numbered: Vec<_> = keys
+                    .iter()
+                    .map(|key| (rows[key].turn, rows[key].uri_tail.as_str()))
+                    .collect();
+                assert_eq!(
+                    numbered,
+                    [
+                        (Some(1), "/1/1/builder/chat/turn/1"),
+                        (Some(2), "/1/1/builder/chat/turn/2"),
+                    ],
+                    "archived: {archived}"
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn a_rebuild_indexes_archived_events_from_their_packs() {
             let fixture = packed("search-rebuild").await;
             let before = found(&fixture.index);
@@ -5015,6 +5104,96 @@ mod tests {
                 .unwrap();
             assert!(fixture.index.rebuild(&fixture.db).await.is_err());
             assert_eq!(found(&fixture.index), before);
+        }
+
+        #[tokio::test]
+        async fn a_renumber_that_cannot_read_a_pack_waits_without_holding_other_work() {
+            let fixture = packed("search-renumber-offline").await;
+            let (db, index) = (&fixture.db, &fixture.index);
+            archive_for_test(db).await;
+            index.rebuild(db).await.unwrap();
+            let key = source_key(&SearchContentType::Event, &fixture.events.second_run);
+            let turn = || async {
+                index
+                    .document_metadata(std::slice::from_ref(&key))
+                    .await
+                    .unwrap()[&key]
+                    .turn
+            };
+            index
+                .metadata_db()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE search_documents SET turn = 1, uri_tail = '/1/1/builder/chat/turn/1'
+                      WHERE key = ?1",
+                    (key.clone(),),
+                )
+                .await
+                .unwrap();
+            let content_hash = db
+                .query_one("SELECT content_hash FROM history_tier", (), |row| {
+                    row.text(0)
+                })
+                .await
+                .unwrap();
+            db.execute(
+                "UPDATE history_tier SET content_hash = ?1",
+                ("f".repeat(64),),
+            )
+            .await
+            .unwrap();
+
+            let mut queue = String::from(
+                "UPDATE search_outbox SET status = 'applied';
+                 INSERT INTO search_outbox(id, source_table, source_id, content_type, op, status, created_at)
+                   VALUES ('renumber', 'job_turns', 'job-1', 'event', 'resync', 'pending', 1);",
+            );
+            for n in 1..DRAIN_BATCH {
+                queue.push_str(&format!(
+                    "INSERT INTO search_outbox(id, source_table, source_id, content_type, op, status, created_at)
+                       VALUES ('filler-{n}', 'events', 'absent-{n}', 'event', 'upsert', 'pending', 1);"
+                ));
+            }
+            queue.push_str(
+                "INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
+                   VALUES ('issue-next', 'p', 90, 'quokkarine beyond the batch', 1, 1);",
+            );
+            db.execute_script(&queue).await.unwrap();
+
+            index.apply_pending(db).await.unwrap();
+            assert!(index.search("quokkarine", None).unwrap().is_empty());
+            index.apply_pending(db).await.unwrap();
+            assert_eq!(index.search("quokkarine", None).unwrap().len(), 1);
+            assert!(
+                !search_work_due(db).await.unwrap(),
+                "a deferred renumber leaves the worker free to run the next backfill step"
+            );
+            assert_eq!(turn().await, Some(1));
+            let waiting = || async {
+                db.query_all(
+                    "SELECT id FROM search_outbox WHERE status = 'pending'",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap()
+            };
+            assert_eq!(waiting().await, ["renumber"]);
+
+            db.execute("UPDATE history_tier SET content_hash = ?1", (content_hash,))
+                .await
+                .unwrap();
+            db.execute(
+                "UPDATE search_outbox SET created_at = 1 WHERE id = 'renumber'",
+                (),
+            )
+            .await
+            .unwrap();
+            assert!(search_work_due(db).await.unwrap());
+            index.apply_pending(db).await.unwrap();
+            assert_eq!(turn().await, Some(2));
+            assert!(waiting().await.is_empty());
         }
     }
 

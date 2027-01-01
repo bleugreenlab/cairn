@@ -16,7 +16,8 @@ use super::DbResult;
 pub use kinds::lookup;
 pub use steps::*;
 pub use turn_numbers::{
-    job_turn_number_map, job_turn_numbers, JobTurnNumbers, JOB_SESSION_SPANS, JOB_TURNS,
+    job_session_spans, job_turn_number_map, job_turn_numbers, jobs_turn_numbers, JobTurnNumbers,
+    JOB_TURNS,
 };
 
 pub const EDGE_STEPS: &[&KeyStep] = &[

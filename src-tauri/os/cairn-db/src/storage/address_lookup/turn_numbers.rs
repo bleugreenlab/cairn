@@ -1,10 +1,18 @@
 use std::collections::HashMap;
 
-use super::super::{DbResult, RowExt, TrackedConnection};
+use turso::Value;
 
-pub const JOB_SESSION_SPANS: &str = "SELECT session_id, run_seq, \
-     (SELECT MAX(turn.sequence) FROM turns turn WHERE turn.session_id = runs.session_id) \
-     FROM runs WHERE job_id = ?1 AND session_id IS NOT NULL";
+use super::super::{DbResult, RowExt, TrackedConnection};
+use crate::sql::{placeholders, IN_LIST_CHUNK};
+
+pub fn job_session_spans(jobs: usize) -> String {
+    format!(
+        "SELECT job_id, session_id, run_seq, \
+         (SELECT MAX(turn.sequence) FROM turns turn WHERE turn.session_id = runs.session_id) \
+         FROM runs WHERE job_id IN ({}) AND session_id IS NOT NULL",
+        placeholders(jobs)
+    )
+}
 
 pub const JOB_TURNS: &str = "SELECT turn.id, turn.session_id, turn.sequence FROM turns turn \
      WHERE turn.session_id IN \
@@ -65,19 +73,43 @@ impl JobTurnNumbers {
 }
 
 pub async fn job_turn_numbers(conn: &TrackedConnection, job_id: &str) -> DbResult<JobTurnNumbers> {
-    let mut rows = conn.query(JOB_SESSION_SPANS, (job_id,)).await?;
-    let mut sessions: HashMap<String, (Option<i64>, i64)> = HashMap::new();
-    while let Some(row) = rows.next().await? {
-        let (run_seq, last) = (row.opt_i64(1)?, row.opt_i64(2)?.unwrap_or(0));
-        let entry = sessions.entry(row.text(0)?).or_insert((run_seq, last));
-        entry.0 = match (entry.0, run_seq) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+    let mut numbers = jobs_turn_numbers(conn, &[job_id.to_string()]).await?;
+    Ok(numbers.remove(job_id).unwrap_or_default())
+}
+
+pub async fn jobs_turn_numbers(
+    conn: &TrackedConnection,
+    job_ids: &[String],
+) -> DbResult<HashMap<String, JobTurnNumbers>> {
+    type Sessions = HashMap<String, (Option<i64>, i64)>;
+    let mut jobs: HashMap<String, Sessions> = HashMap::new();
+    for chunk in job_ids.chunks(IN_LIST_CHUNK) {
+        let params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+        let mut rows = conn.query(&job_session_spans(chunk.len()), params).await?;
+        while let Some(row) = rows.next().await? {
+            let (run_seq, last) = (row.opt_i64(2)?, row.opt_i64(3)?.unwrap_or(0));
+            let entry = jobs
+                .entry(row.text(0)?)
+                .or_default()
+                .entry(row.text(1)?)
+                .or_insert((run_seq, last));
+            entry.0 = match (entry.0, run_seq) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
     }
-    Ok(JobTurnNumbers::from_sessions(sessions.into_iter().map(
-        |(session, (first_run, last))| (session, first_run, last),
-    )))
+    Ok(jobs
+        .into_iter()
+        .map(|(job, sessions)| {
+            let numbers = JobTurnNumbers::from_sessions(
+                sessions
+                    .into_iter()
+                    .map(|(session, (first_run, last))| (session, first_run, last)),
+            );
+            (job, numbers)
+        })
+        .collect())
 }
 
 pub async fn job_turn_number_map(
@@ -177,8 +209,25 @@ mod tests {
         assert_eq!(numbers.locate(5), Some(("s2", 2)));
         assert_eq!(numbers.locate(6), None);
 
-        for sql in [JOB_SESSION_SPANS, JOB_TURNS] {
-            let plan = query_plan(&db, sql, vec!["job".into()]).await;
+        let both = db
+            .read(|conn| {
+                Box::pin(async move {
+                    jobs_turn_numbers(conn, &["job".into(), "other".into(), "absent".into()]).await
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both["job"], numbers);
+        assert_eq!(both["other"].number("s9", 1), Some(1));
+        assert_eq!(both["other"].number("s1", 1), None);
+
+        for (sql, binds) in [
+            (job_session_spans(1), vec!["job".into()]),
+            (job_session_spans(2), vec!["job".into(), "other".into()]),
+            (JOB_TURNS.to_string(), vec!["job".into()]),
+        ] {
+            let plan = query_plan(&db, &sql, binds).await;
             assert!(plan.contains("idx_runs_job_id"), "{sql}\n{plan}");
             assert!(plan.contains("idx_turns_session"), "{sql}\n{plan}");
             assert!(!plan.contains("SCAN"), "{sql}\n{plan}");

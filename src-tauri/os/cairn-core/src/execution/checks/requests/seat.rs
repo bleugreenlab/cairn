@@ -1,5 +1,7 @@
 use super::{CheckRequestRow, ManualCheckRevision};
-use crate::config::project_settings::CheckWhen;
+use crate::config::project_settings::{BatchCadenceContext, BranchCadence, CheckWhen};
+use crate::execution::checks::batch_context::batch_cadence_context;
+use crate::execution::checks::handoff::{BATCH, HANDOFF};
 use crate::execution::checks_status::{self};
 use crate::execution::lane_classification::classify_lane;
 use crate::orchestrator::Orchestrator;
@@ -61,7 +63,7 @@ seat_reasons! {
     NotANodeHead => ("not-a-node-head", "the revision does not name a node's head"),
     NodeNotHandedOff => ("node-not-handed-off", "the node has not handed off a pull request"),
     NodeResolved => ("node-resolved", "the node's issue is resolved"),
-    NotABranchReviewSuite => ("not-a-branch-review-suite", "the suite is not declared for write or review, nor a main suite bound to one operating system"),
+    NotABranchReviewSuite => ("not-a-branch-review-suite", "the suite is not declared for write, review or handoff, nor a batch suite this pull request runs, nor a main suite bound to one operating system"),
     NotApplicable => ("not-applicable", "the suite does not apply to the change"),
     VerdictOnHead => ("verdict-on-head", "the head already has a verdict or main owns the result"),
     AnswerInFlight => ("answer-in-flight", "an answer is already queued or running"),
@@ -221,7 +223,8 @@ async fn another_request_answers(
     commit: &str,
 ) -> Result<bool, String> {
     // WHY: Between waiting requests only the earlier counts, or each would defer to the other;
-    // one still waiting in the deferred seat is no answer to wait for.
+    // one still waiting in the deferred seat is no answer to wait for. A handoff or batch lane
+    // never defers, so it counts whenever it was filed.
     super::request_db(orch, &row.project_id)
         .await?
         .query_opt_i64(
@@ -230,7 +233,8 @@ async fn another_request_answers(
                   WHERE project_id=?1 AND suite=?2 AND commit_sha=?3 AND number<>?4
                     AND state IN {} AND cancel_requested_by IS NULL
                     AND (state IN ('granted','running')
-                         OR (number<?4 AND COALESCE(seat,'')<>'deferred'))
+                         OR ((number<?4 OR cadence IN (?5,?6))
+                             AND COALESCE(seat,'')<>'deferred'))
                   LIMIT 1",
                 super::OPEN_STATES
             ),
@@ -238,7 +242,9 @@ async fn another_request_answers(
                 row.project_id.as_str(),
                 row.suite.as_str(),
                 commit,
-                i64::try_from(row.number).unwrap_or(i64::MAX)
+                i64::try_from(row.number).unwrap_or(i64::MAX),
+                HANDOFF,
+                BATCH
             ],
         )
         .await
@@ -324,15 +330,20 @@ async fn reason_at_head(
     else {
         return ProjectionUnreadable;
     };
-    let os_bound_main = match checks.get(&row.suite) {
-        Some(check) if matches!(check.when, CheckWhen::Write | CheckWhen::Review) => false,
-        Some(check)
-            if check.when == CheckWhen::Main
-                && check.executor.as_ref().is_some_and(|on| on.os.is_some()) =>
-        {
-            true
-        }
-        _ => return NotABranchReviewSuite,
+    let Some(check) = checks.get(&row.suite) else {
+        return NotABranchReviewSuite;
+    };
+    let context = match check.when {
+        CheckWhen::Batch => batch_cadence_context(orch, job_id).await,
+        _ => BatchCadenceContext::default(),
+    };
+    let os_bound_main =
+        check.when == CheckWhen::Main && check.executor.as_ref().is_some_and(|on| on.os.is_some());
+    let answered_by_request = match check.when.on_branch(context) {
+        BranchCadence::Write | BranchCadence::Review => false,
+        BranchCadence::Handoff | BranchCadence::Batch => true,
+        BranchCadence::OnRequest if os_bound_main => true,
+        BranchCadence::OnRequest => return NotABranchReviewSuite,
     };
     if os_bound_only && !os_bound_main {
         return NotANodeHead;
@@ -346,14 +357,14 @@ async fn reason_at_head(
     else {
         return ProjectionUnreadable;
     };
-    if os_bound_main && status.state == NodeCheckState::NotApplicable {
-        // WHY: A node's own status calls every unanswered main lane not applicable, and the diff
-        // was already found to apply above.
+    if answered_by_request && status.state == NodeCheckState::NotApplicable {
+        // WHY: A node's own status can call an unanswered main, handoff or batch lane not
+        // applicable, and the diff was already found to apply above.
         status.state = NodeCheckState::Pending;
     }
     let reason = lane_reason(status, row.request_id.as_deref());
-    if os_bound_main && reason == MissingVerdictOnHandedOffHead {
-        // WHY: A node's own status never shows a requested main lane in flight.
+    if answered_by_request && reason == MissingVerdictOnHandedOffHead {
+        // WHY: A node's own status does not show every request in flight for these suites.
         return match another_request_answers(orch, row, &head).await {
             Ok(false) => reason,
             Ok(true) => AnswerInFlight,

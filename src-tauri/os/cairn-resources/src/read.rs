@@ -6637,7 +6637,7 @@ mod tests {
         assert!(!all.body.contains("quoteonly") && !all.body.contains("legacy"));
         let annotated_uri = "cairn://p/p/1/1/builder/chat/turn/1";
         assert!(all.body.contains(annotated_uri), "{}", all.body);
-        let secondary_uri = "cairn://p/p/1/1/builder/chat/2/3";
+        let secondary_uri = "cairn://p/p/1/1/builder/chat/turn/8";
         assert!(all.body.contains(secondary_uri), "{}", all.body);
         let excerpt = all
             .body
