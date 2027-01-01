@@ -1,4 +1,4 @@
-use cairn_common::query::split_target_query;
+use cairn_common::query::{join_target_query, split_target_query};
 use cairn_common::uri_refusal::refusal_message;
 use cairn_uri::UriGrammar;
 
@@ -79,10 +79,10 @@ impl CairnMcpServer {
             ResolvedTarget::CairnUri(uri) | ResolvedTarget::FileUri(uri) => uri,
         };
 
-        Ok(match split.raw_query {
-            Some(query) if !query.is_empty() => format!("{resolved}?{query}"),
-            _ => resolved,
-        })
+        Ok(join_target_query(
+            &resolved,
+            split.raw_query.as_deref().unwrap_or_default(),
+        ))
     }
 }
 
@@ -116,6 +116,18 @@ mod tests {
             mcp.resolve_read_target("cairn:~/diff?limit=5").unwrap(),
             "cairn:~/diff?limit=5"
         );
+    }
+
+    #[test]
+    fn external_mcp_resource_addresses_pass_through_unchanged() {
+        let mcp = test_server();
+        for target in [
+            "cairn://mcp/linear/linear://issues?team=ENG&state=open",
+            "cairn://mcp/linear/issues?q=%zz&grep=x",
+            "cairn://mcp/linear?grep=issue",
+        ] {
+            assert_eq!(mcp.resolve_read_target(target).unwrap(), target);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use rmcp::handler::client::progress::ProgressDispatcher;
 use rmcp::model::ProgressNotificationParam;
 use rmcp::model::{
     CacheScope, CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
-    ClientRequest, ContentBlock, GetTaskParams, PaginatedRequestParams, ProtocolVersion,
+    ClientRequest, ContentBlock, ErrorCode, GetTaskParams, PaginatedRequestParams, ProtocolVersion,
     ReadResourceRequestParams, RequestMetaObject, ResourceContents, ServerResult, TaskPayload,
     UpdateTaskParams,
 };
@@ -33,8 +33,8 @@ use cairn_config::mcp_tools::McpToolDef;
 use cairn_core::config::mcp_servers::{FleetLaunchMark, McpServerConfig};
 use cairn_core::internal::gateway::{
     McpCallOutcome, McpConnectionState, McpConnectionStatus, McpGateway, McpLastRun,
-    McpProcessExit, McpProgress, McpProgressSink, McpResourceDef, McpTaskOutcome,
-    McpToolCallResult, DEFAULT_MCP_TIMEOUT,
+    McpProcessExit, McpProgress, McpProgressSink, McpResourceDef, McpResourceTemplateDef,
+    McpTaskOutcome, McpToolCallResult, DEFAULT_MCP_TIMEOUT,
 };
 use cairn_core::security::mcp_oauth as oauth;
 use cairn_core::security::mcp_oauth::store::Rejection;
@@ -1140,6 +1140,44 @@ fn resource_def(resource: &rmcp::model::Resource) -> McpResourceDef {
     .bounded()
 }
 
+fn resource_template_def(template: &rmcp::model::ResourceTemplate) -> McpResourceTemplateDef {
+    McpResourceTemplateDef {
+        uri_template: template.uri_template.clone(),
+        name: Some(template.name.clone()).filter(|name| !name.is_empty()),
+        title: template.title.clone(),
+        description: template.description.clone(),
+        mime_type: template.mime_type.clone(),
+        uri_truncated: false,
+    }
+    .bounded()
+}
+
+fn declares_resources(conn: &Conn) -> bool {
+    conn.peer_info()
+        .is_some_and(|peer| peer.capabilities.resources.is_some())
+}
+
+async fn list_optional<T>(
+    conn: &Conn,
+    server: &str,
+    method: &str,
+    listing: impl std::future::Future<Output = Result<Vec<T>, ServiceError>>,
+) -> Result<Vec<T>, String> {
+    let failure = match timeout(MCP_TIMEOUT, listing).await {
+        Ok(Ok(listed)) => return Ok(listed),
+        Ok(Err(ServiceError::McpError(error))) if error.code == ErrorCode::METHOD_NOT_FOUND => {
+            return Ok(Vec::new())
+        }
+        Ok(Err(error)) => format!("MCP server '{server}' {method} failed: {error}"),
+        Err(_) => format!("Timed out waiting for {method} from MCP server '{server}'"),
+    };
+    if declares_resources(conn) {
+        Err(failure)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn render_resource_contents(contents: &[ResourceContents]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for c in contents {
@@ -1344,11 +1382,35 @@ impl McpGateway for RmcpGateway {
         )
         .await?;
         let conn = guard.as_ref().unwrap();
-        let resources = match timeout(MCP_TIMEOUT, conn.list_all_resources()).await {
-            Ok(Ok(resources)) => resources,
-            _ => return Ok(Vec::new()),
-        };
+        let resources =
+            list_optional(conn, server, "resources/list", conn.list_all_resources()).await?;
         Ok(resources.iter().map(resource_def).collect())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        session_key: &str,
+        server: &str,
+        config: &BrokeredMcpConfig,
+    ) -> Result<Vec<McpResourceTemplateDef>, String> {
+        let guard = lock_connected(
+            &self.slot_for(session_key, server),
+            server,
+            self.open(server, config, Some(session_key)),
+        )
+        .await?;
+        let conn = guard.as_ref().unwrap();
+        if !declares_resources(conn) {
+            return Ok(Vec::new());
+        }
+        let templates = list_optional(
+            conn,
+            server,
+            "resources/templates/list",
+            conn.list_all_resource_templates(),
+        )
+        .await?;
+        Ok(templates.iter().map(resource_template_def).collect())
     }
 
     async fn read_resource(
@@ -2772,7 +2834,10 @@ function handle(msg){
         reject_initialize: bool,
         cancelled: Arc<tokio::sync::Notify>,
         streams_dropped: Arc<std::sync::atomic::AtomicUsize>,
+        resources: Option<ResourceResponder>,
     }
+
+    type ResourceResponder = Arc<dyn Fn(&serde_json::Value) -> Response + Send + Sync>;
 
     struct CountIfDropped(Arc<std::sync::atomic::AtomicUsize>, bool);
 
@@ -2951,7 +3016,11 @@ function handle(msg){
                 "id": message["id"],
                 "result": {
                     "protocolVersion": message["params"]["protocolVersion"],
-                    "capabilities": { "tools": {} },
+                    "capabilities": if state.resources.is_some() {
+                        serde_json::json!({ "tools": {}, "resources": {} })
+                    } else {
+                        serde_json::json!({ "tools": {} })
+                    },
                     "serverInfo": { "name": "mock-http", "version": "1.0.0" }
                 }
             }))
@@ -2968,6 +3037,10 @@ function handle(msg){
                 }
             }))
             .into_response(),
+            method if method.starts_with("resources/") => match &state.resources {
+                Some(respond) => respond(&message),
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
             _ => StatusCode::NOT_FOUND.into_response(),
         }
     }
@@ -2982,14 +3055,29 @@ function handle(msg){
 
     impl MockMcpServer {
         async fn start(discover: DiscoverResponder) -> Self {
-            Self::start_with(discover, false).await
+            Self::start_with(discover, false, None).await
+        }
+
+        async fn start_with_resources(
+            respond: impl Fn(&serde_json::Value) -> Response + Send + Sync + 'static,
+        ) -> Self {
+            Self::start_with(
+                discover_rejects(-32602, "Invalid request parameters"),
+                false,
+                Some(Arc::new(respond)),
+            )
+            .await
         }
 
         async fn start_rejecting_initialize(discover: DiscoverResponder) -> Self {
-            Self::start_with(discover, true).await
+            Self::start_with(discover, true, None).await
         }
 
-        async fn start_with(discover: DiscoverResponder, reject_initialize: bool) -> Self {
+        async fn start_with(
+            discover: DiscoverResponder,
+            reject_initialize: bool,
+            resources: Option<ResourceResponder>,
+        ) -> Self {
             let requests: Recorder = Arc::new(AsyncMutex::new(Vec::new()));
             let streams_dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let app = Router::new()
@@ -3000,6 +3088,7 @@ function handle(msg){
                     reject_initialize,
                     cancelled: Arc::new(tokio::sync::Notify::new()),
                     streams_dropped: streams_dropped.clone(),
+                    resources,
                 });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -3094,6 +3183,127 @@ function handle(msg){
             error,
             "Timed out calling 'mock/slow' after 300ms; the server was told to cancel it"
         );
+    }
+
+    #[tokio::test]
+    async fn resource_templates_page_and_a_parameterized_uri_reaches_the_wire_intact() {
+        const URI: &str = "linear://issues?team=ENG&state=open&q=a%2Fb+c";
+        let server = MockMcpServer::start_with_resources(|message| {
+            let result = match message["method"].as_str().unwrap() {
+                "resources/templates/list" if message["params"]["cursor"].is_null() => {
+                    serde_json::json!({
+                        "resourceTemplates": [{
+                            "uriTemplate": "linear://issue/{id}",
+                            "name": "Issue",
+                            "description": "One issue",
+                            "mimeType": "application/json"
+                        }],
+                        "nextCursor": "two"
+                    })
+                }
+                "resources/templates/list" => serde_json::json!({
+                    "resourceTemplates": [{
+                        "uriTemplate": "linear://issues{?team,state}",
+                        "name": "Issues"
+                    }]
+                }),
+                "resources/read" => serde_json::json!({
+                    "contents": [{ "uri": message["params"]["uri"], "text": "body" }]
+                }),
+                _ => serde_json::json!({ "resources": [] }),
+            };
+            Json(serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }))
+                .into_response()
+        })
+        .await;
+        let gateway = own_account_gateway();
+        let config = server.config();
+
+        let templates = gateway
+            .list_resource_templates("templates", "linear", &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            templates,
+            [
+                McpResourceTemplateDef {
+                    uri_template: "linear://issue/{id}".into(),
+                    name: Some("Issue".into()),
+                    description: Some("One issue".into()),
+                    mime_type: Some("application/json".into()),
+                    ..Default::default()
+                },
+                McpResourceTemplateDef {
+                    uri_template: "linear://issues{?team,state}".into(),
+                    name: Some("Issues".into()),
+                    ..Default::default()
+                },
+            ]
+        );
+
+        let body = gateway
+            .read_resource("templates", "linear", &config, URI)
+            .await
+            .unwrap();
+        assert_eq!(body, "body");
+        let read = server
+            .recorded()
+            .await
+            .into_iter()
+            .find(|request| request.method == "resources/read")
+            .unwrap();
+        assert_eq!(read.body["params"]["uri"], URI);
+
+        gateway.close_session("templates").await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_resource_listing_is_empty_and_a_failed_one_is_an_error() {
+        let gateway = own_account_gateway();
+
+        let tool_only =
+            MockMcpServer::start(discover_rejects(-32602, "Invalid request parameters")).await;
+        let config = tool_only.config();
+        assert_eq!(
+            gateway
+                .list_resource_templates("none", "mock", &config)
+                .await,
+            Ok(vec![])
+        );
+        assert!(!tool_only
+            .methods()
+            .await
+            .contains(&"resources/templates/list".to_string()));
+        assert_eq!(
+            gateway.list_resources("none", "mock", &config).await,
+            Ok(vec![])
+        );
+        gateway.close_session("none").await;
+        tool_only.stop().await;
+
+        for (session, code, failed) in [("missing", -32601, false), ("broken", -32603, true)] {
+            let server = MockMcpServer::start_with_resources(move |message| {
+                json_rpc_error(&message["id"], code, "no listing", None)
+            })
+            .await;
+            let config = server.config();
+            let templates = gateway
+                .list_resource_templates(session, "mock", &config)
+                .await;
+            let resources = gateway.list_resources(session, "mock", &config).await;
+            if failed {
+                let error = templates.unwrap_err();
+                assert!(error.contains("resources/templates/list failed"), "{error}");
+                let error = resources.unwrap_err();
+                assert!(error.contains("resources/list failed"), "{error}");
+            } else {
+                assert_eq!(templates, Ok(vec![]));
+                assert_eq!(resources, Ok(vec![]));
+            }
+            gateway.close_session(session).await;
+            server.stop().await;
+        }
     }
 
     #[tokio::test]

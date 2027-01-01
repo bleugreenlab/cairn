@@ -30,12 +30,10 @@ impl McpProgress {
         let shown = |value: f64| (value.is_finite() && value >= 0.0).then_some(value);
         let message = message
             .map(|raw| {
-                let cleaned: String = raw
-                    .chars()
-                    .map(|c| if is_unshowable(c) { ' ' } else { c })
-                    .collect();
-                let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-                capped(line, MAX_PROGRESS_MESSAGE_CHARS)
+                capped(
+                    cairn_common::mcp_address::single_line(raw),
+                    MAX_PROGRESS_MESSAGE_CHARS,
+                )
             })
             .filter(|line| !line.is_empty());
         Self {
@@ -68,11 +66,6 @@ impl McpProgress {
             (None, None) => None,
         }
     }
-}
-
-fn is_unshowable(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 fn capped(text: String, max: usize) -> String {
@@ -158,6 +151,21 @@ pub struct McpResourceDef {
     pub uri_truncated: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceTemplateDef {
+    pub uri_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uri_truncated: bool,
+}
+
 #[doc(hidden)]
 pub const MAX_RESOURCE_URI_CHARS: usize = 8192;
 #[doc(hidden)]
@@ -188,16 +196,43 @@ fn push_field(out: &mut String, label: &str, value: Option<&str>) {
     }
 }
 
+fn clamp_uri(uri: &mut String, truncated: &mut bool) {
+    if uri.chars().count() > MAX_RESOURCE_URI_CHARS {
+        clamp(uri, MAX_RESOURCE_URI_CHARS);
+        *truncated = true;
+    }
+}
+
+impl McpResourceTemplateDef {
+    pub fn bounded(mut self) -> Self {
+        clamp_uri(&mut self.uri_template, &mut self.uri_truncated);
+        clamp_opt(&mut self.name, MAX_RESOURCE_LABEL_CHARS);
+        clamp_opt(&mut self.title, MAX_RESOURCE_LABEL_CHARS);
+        clamp_opt(&mut self.mime_type, MAX_RESOURCE_LABEL_CHARS);
+        clamp_opt(&mut self.description, MAX_RESOURCE_DESCRIPTION_CHARS);
+        self
+    }
+
+    pub fn read_address(&self, server: &str) -> Option<String> {
+        (!self.uri_truncated)
+            .then(|| cairn_common::mcp_address::template_read_address(server, &self.uri_template))
+            .flatten()
+    }
+}
+
 impl McpResourceDef {
     pub fn is_retrievable(&self) -> bool {
         !self.uri_truncated
     }
 
+    pub fn read_address(&self, server: &str) -> Option<String> {
+        self.is_retrievable()
+            .then(|| cairn_common::mcp_address::read_address(server, &self.uri))
+            .flatten()
+    }
+
     pub fn bounded(mut self) -> Self {
-        if self.uri.chars().count() > MAX_RESOURCE_URI_CHARS {
-            clamp(&mut self.uri, MAX_RESOURCE_URI_CHARS);
-            self.uri_truncated = true;
-        }
+        clamp_uri(&mut self.uri, &mut self.uri_truncated);
         clamp_opt(&mut self.name, MAX_RESOURCE_LABEL_CHARS);
         clamp_opt(&mut self.title, MAX_RESOURCE_LABEL_CHARS);
         clamp_opt(&mut self.mime_type, MAX_RESOURCE_LABEL_CHARS);
@@ -232,19 +267,16 @@ pub fn append_link_affordance(mut body: String, links: &[McpResourceDef], server
     if links.is_empty() {
         return body;
     }
-    let addressable: Vec<&McpResourceDef> =
-        links.iter().filter(|link| link.is_retrievable()).collect();
+    let addressable: Vec<String> = links
+        .iter()
+        .filter_map(|link| link.read_address(server))
+        .collect();
     let withheld = links.len() - addressable.len();
     if !body.is_empty() {
         body.push('\n');
     }
     body.push_str("\nLinked resources (references only — nothing was fetched):");
-    for link in addressable.iter().take(MAX_LINK_ADDRESSES) {
-        let uri = cairn_uri::CairnResource::Mcp {
-            server: Some(server.to_string()),
-            resource: Some(link.uri.clone()),
-        }
-        .to_uri();
+    for uri in addressable.iter().take(MAX_LINK_ADDRESSES) {
         body.push_str(&format!("\n  - read: {uri}"));
     }
     if let Some(rest) = addressable
@@ -258,7 +290,7 @@ pub fn append_link_affordance(mut body: String, links: &[McpResourceDef], server
     }
     if withheld > 0 {
         body.push_str(&format!(
-            "\n  {withheld} named above had an address too long to carry and cannot be retrieved."
+            "\n  {withheld} named above had an address Cairn cannot carry and cannot be retrieved."
         ));
     }
     body
@@ -354,6 +386,16 @@ pub trait McpGateway: Send + Sync {
         server: &str,
         config: &BrokeredMcpConfig,
     ) -> Result<Vec<McpResourceDef>, String>;
+
+    async fn list_resource_templates(
+        &self,
+        session_key: &str,
+        server: &str,
+        config: &BrokeredMcpConfig,
+    ) -> Result<Vec<McpResourceTemplateDef>, String> {
+        let _ = (session_key, server, config);
+        Ok(Vec::new())
+    }
 
     async fn read_resource(
         &self,

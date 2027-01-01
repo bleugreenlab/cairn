@@ -1,4 +1,4 @@
-use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
+use cairn_common::query::{encode_query_params, join_target_query, split_target_query, QueryParam};
 use cairn_common::token_meter::{Cut, TokenMeter};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -241,7 +241,7 @@ fn target_with_query_param(uri: &str, key: &str, value: usize) -> String {
         key: key.to_string(),
         value: value.to_string(),
     });
-    format!("{}?{}", split.identity, encode_query_params(&params))
+    join_target_query(&split.identity, &encode_query_params(&params))
 }
 
 fn target_without_query_param(uri: &str, key: &str) -> String {
@@ -254,11 +254,7 @@ fn target_without_query_param(uri: &str, key: &str) -> String {
         .into_iter()
         .filter(|param| param.key != key)
         .collect();
-    if params.is_empty() {
-        split.identity
-    } else {
-        format!("{}?{}", split.identity, encode_query_params(&params))
-    }
+    join_target_query(&split.identity, &encode_query_params(&params))
 }
 
 fn target_query_usize(uri: &str, key: &str) -> Option<usize> {

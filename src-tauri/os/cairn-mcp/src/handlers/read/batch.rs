@@ -1,6 +1,6 @@
 use cairn_common::protocol::RefusalClass;
 use cairn_common::query::{bare_path_file_target, BARE_PATH};
-use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
+use cairn_common::query::{encode_query_params, join_target_query, split_target_query, QueryParam};
 use cairn_common::read::{NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_core::internal::callback::read_policy::{is_cairn_resource_target, target_refusal};
 use cairn_uri::{parse_uri, CairnResource};
@@ -889,11 +889,7 @@ fn strip_query_keys(target: &str, keys: &[&str]) -> String {
         .into_iter()
         .filter(|param| !keys.contains(&param.key.as_str()))
         .collect();
-    if remaining.is_empty() {
-        split.identity
-    } else {
-        format!("{}?{}", split.identity, encode_query_params(&remaining))
-    }
+    join_target_query(&split.identity, &encode_query_params(&remaining))
 }
 
 fn take_affordance_form(target: &str) -> Result<(String, bool), String> {
@@ -1428,11 +1424,7 @@ fn split_line_scope(target: &str, include_limit: bool) -> (String, Option<i64>, 
         .into_iter()
         .filter(|param| param.key != "offset" && (!include_limit || param.key != "limit"))
         .collect();
-    let clean = if remaining.is_empty() {
-        split.identity
-    } else {
-        format!("{}?{}", split.identity, encode_query_params(&remaining))
-    };
+    let clean = join_target_query(&split.identity, &encode_query_params(&remaining));
     (clean, offset, limit)
 }
 

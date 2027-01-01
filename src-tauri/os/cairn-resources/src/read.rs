@@ -1471,27 +1471,58 @@ async fn resolve_read_target(
     })
 }
 
+async fn produce_mcp_resource(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    uri: &str,
+) -> RenderedResource {
+    let invalid = |error: &str| {
+        RenderedResource::failed(format!("Invalid resource URI: {uri} ({error})"), None)
+    };
+    let split = match split_target_query(uri) {
+        Ok(split) => split,
+        Err(error) => return invalid(&error),
+    };
+    let Some(address) = parse_uri(&split.identity) else {
+        return invalid("it names no MCP server");
+    };
+    let CairnResource::Mcp { server, resource } = address.clone() else {
+        return invalid("it names no MCP server");
+    };
+    for key in ["offset", "limit", "char_offset"] {
+        if let Some(value) = find_query_value(&split.params, key) {
+            if value.parse::<i64>().is_err() {
+                return invalid(&format!(
+                    "`{key}` chooses lines of the result and takes a whole number, not `{value}`; \
+                     to send the server a parameter named `{key}`, write its first letter as a percent escape"
+                ));
+            }
+        }
+    }
+    let body =
+        cairn_mcp::handlers::mcp_resources::handle_mcp_read(orch, request, server, resource).await;
+    match body.and_then(|body| window_captured_text(request, &split.params, body)) {
+        Ok(mut rendered) => {
+            if rendered.natural_unit == NaturalUnit::Line {
+                rendered.body_format = BodyFormat::Markdown;
+            }
+            rendered
+        }
+        Err(error) => RenderedResource::failed(
+            error,
+            affordance_spec_for_kind(address.kind(), Some(&address))
+                .map(|spec| affordance_from_spec(spec, &address.to_uri())),
+        ),
+    }
+}
+
 pub async fn produce_cairn_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     uri: &str,
 ) -> RenderedResource {
-    // WHY: an MCP gateway tail may carry its own '?' query, which
-    // split_target_query would otherwise take as Cairn params.
-    if let Some(CairnResource::Mcp { server, resource }) = parse_uri(uri) {
-        let address = CairnResource::Mcp {
-            server: server.clone(),
-            resource: resource.clone(),
-        };
-        let affordance = affordance_spec_for_kind(address.kind(), Some(&address))
-            .map(|spec| affordance_from_spec(spec, &address.to_uri()));
-        let content =
-            cairn_mcp::handlers::mcp_resources::handle_mcp_read(orch, request, server, resource)
-                .await;
-        return match content {
-            Ok(body) => RenderedResource::line(BodyFormat::Markdown, body, None, None, None),
-            Err(error) => RenderedResource::failed(error, affordance),
-        };
+    if matches!(parse_uri(uri), Some(CairnResource::Mcp { .. })) {
+        return produce_mcp_resource(orch, request, uri).await;
     }
 
     let mut split = match split_target_query(uri) {

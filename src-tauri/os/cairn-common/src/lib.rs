@@ -68,6 +68,7 @@ pub mod mac_key;
 pub mod mac_key_verification;
 pub mod machine;
 pub mod maintenance;
+pub mod mcp_address;
 pub mod mcp_readiness;
 pub mod memory;
 pub mod net;

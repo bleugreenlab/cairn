@@ -303,7 +303,9 @@ pub fn mutation_example(resource: &CairnResource, spec: &MutationSpec) -> String
 const SELF_FULL_PARAM: &str = "affordance=full";
 
 pub fn self_full_ref(address: &str) -> String {
-    use cairn_common::query::{encode_query_params, split_target_query, READ_MODIFIERS};
+    use cairn_common::query::{
+        encode_query_params, join_target_query, split_target_query, READ_MODIFIERS,
+    };
     let Ok(split) = split_target_query(address) else {
         let identity = address.split('?').next().unwrap_or(address);
         return format!("{identity}?{SELF_FULL_PARAM}");
@@ -315,15 +317,12 @@ pub fn self_full_ref(address: &str) -> String {
             param.key != "affordance" && !READ_MODIFIERS.iter().any(|(key, _, _)| *key == param.key)
         })
         .collect();
-    if kept.is_empty() {
-        format!("{}?{SELF_FULL_PARAM}", split.identity)
+    let query = if kept.is_empty() {
+        SELF_FULL_PARAM.to_string()
     } else {
-        format!(
-            "{}?{}&{SELF_FULL_PARAM}",
-            split.identity,
-            encode_query_params(&kept)
-        )
-    }
+        format!("{}&{SELF_FULL_PARAM}", encode_query_params(&kept))
+    };
+    join_target_query(&split.identity, &query)
 }
 
 pub fn affordance_from_spec(spec: AffordanceSpec, address: &str) -> Affordance {

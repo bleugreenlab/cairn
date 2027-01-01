@@ -3,7 +3,8 @@ use crate::common;
 use crate::mcp_run_execution_fixtures::{git, request, setup_without_executor};
 use cairn_config::mcp_tools::McpToolCatalog;
 use cairn_core::internal::gateway::{
-    McpCallOutcome, McpGateway, McpProgressSink, McpResourceDef, McpToolCallResult,
+    McpCallOutcome, McpGateway, McpProgressSink, McpResourceDef, McpResourceTemplateDef,
+    McpToolCallResult,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::security::BrokeredMcpConfig;
@@ -15,7 +16,7 @@ const RUN: &str = "mcp-config-run";
 const MALFORMED: &str = "mcpServers:\n  shared: {command: project-command}\nchecks: [\n";
 
 #[derive(Default)]
-struct Recorder(Mutex<Vec<(&'static str, String)>>);
+struct Recorder(Mutex<Vec<(&'static str, String)>>, Mutex<Vec<String>>);
 
 impl Recorder {
     fn note(&self, operation: &'static str, credential_key: &str) {
@@ -27,6 +28,10 @@ impl Recorder {
 
     fn take(&self) -> Vec<(&'static str, String)> {
         std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    fn take_uris(&self) -> Vec<String> {
+        std::mem::take(&mut *self.1.lock().unwrap())
     }
 }
 
@@ -56,17 +61,46 @@ impl McpGateway for Recorder {
         _: &BrokeredMcpConfig,
     ) -> Result<Vec<McpResourceDef>, String> {
         self.note("resources", server);
-        Ok(Vec::new())
+        Ok([
+            "shared://doc/a:b",
+            "https://x.example/doc",
+            "docs/readme",
+            "shared://issues?%6cimit=10#s?limit=2",
+        ]
+        .map(|uri| McpResourceDef {
+            uri: uri.into(),
+            ..Default::default()
+        })
+        .into())
+    }
+    async fn list_resource_templates(
+        &self,
+        _: &str,
+        _: &str,
+        _: &BrokeredMcpConfig,
+    ) -> Result<Vec<McpResourceTemplateDef>, String> {
+        Ok([
+            "shared://issues{?team,limit}",
+            "shared://{id}",
+            "file:///{path}",
+        ]
+        .map(|uri| McpResourceTemplateDef {
+            uri_template: uri.into(),
+            name: Some("Template".into()),
+            ..Default::default()
+        })
+        .into())
     }
     async fn read_resource(
         &self,
         _: &str,
         server: &str,
         _: &BrokeredMcpConfig,
-        _: &str,
+        uri: &str,
     ) -> Result<String, String> {
         self.note("read", server);
-        Ok("resource body".into())
+        self.1.lock().unwrap().push(uri.to_string());
+        Ok("alpha line\nbravo line\ncharlie line".into())
     }
     async fn call_tool_once(
         &self,
@@ -133,6 +167,14 @@ impl Fixture {
 
     async fn read(&self, uri: &str) -> String {
         read_resource_as_run(&self.orch, uri, Some(RUN)).await
+    }
+
+    async fn read_batch(&self, paths: &[&str]) -> String {
+        cairn_mcp::handlers::read::handle_read_batch(
+            &self.orch,
+            &request(&self.cwd, Some(RUN), json!({ "paths": paths })),
+        )
+        .await
     }
 
     async fn call(&self, server: &str) -> String {
@@ -220,4 +262,102 @@ async fn an_unreadable_config_refuses_every_external_mcp_name_only_once_trusted(
     fixture.configure("mcpServers:\n  shared: {command: project-command}\n");
     fixture.assert_reaches("shared", Some(&fixture.repo)).await;
     fixture.assert_reaches("wsonly", None).await;
+}
+
+#[tokio::test]
+async fn a_resource_query_reaches_the_server_and_read_modifiers_scope_its_body() {
+    let fixture = Fixture::new().await;
+    const SENT: &str = "shared://issues?team=ENG&state=open&q=a%2Fb+c&status";
+    for tail in [
+        "issues?team=ENG&state=open&q=a%2Fb+c&status",
+        "shared://issues?team=ENG&state=open&q=a%2Fb+c&status",
+    ] {
+        for (modifier, shown) in [
+            ("", [true, true, true]),
+            ("&grep=bravo", [false, true, false]),
+            ("&offset=1", [false, true, true]),
+            ("&offset=1&limit=1", [false, true, false]),
+        ] {
+            let target = format!("cairn://mcp/shared/{tail}{modifier}");
+            let answer = fixture
+                .read_batch(&[&target, "cairn://mcp/shared/other?%6Cimit=3"])
+                .await;
+            assert_eq!(
+                fixture.gateway.take_uris(),
+                [SENT, "shared://other?limit=3"],
+                "{target}"
+            );
+            let first = answer.split("cairn://mcp/shared/other").next().unwrap();
+            assert_eq!(
+                ["alpha line", "bravo line", "charlie line"].map(|line| first.contains(line)),
+                shown,
+                "{target}: {answer}"
+            );
+        }
+
+        let page = fixture
+            .read_batch(&[&format!("cairn://mcp/shared/{tail}&limit=1")])
+            .await;
+        let next = page
+            .split("continue: ")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_else(|| panic!("no continuation: {page}"));
+        assert_eq!(next, format!("cairn://mcp/shared/{tail}&offset=1&limit=1"));
+        let second = fixture.read_batch(&[next]).await;
+        assert!(second.contains("bravo line"), "{second}");
+        assert!(!second.contains("alpha line"), "{second}");
+        assert_eq!(fixture.gateway.take_uris(), [SENT, SENT]);
+    }
+
+    let page = fixture
+        .read_batch(&["cairn://mcp/shared/issues?team=ENG&limit=1#part?limit=10"])
+        .await;
+    let next = "cairn://mcp/shared/issues?team=ENG&offset=1&limit=1#part?limit=10";
+    assert!(page.contains(&format!("continue: {next}]")), "{page}");
+    let second = fixture.read_batch(&[next]).await;
+    assert!(second.contains("bravo line"), "{second}");
+    assert!(!second.contains("alpha line"), "{second}");
+    assert_eq!(
+        fixture.gateway.take_uris(),
+        ["shared://issues?team=ENG#part?limit=10"; 2]
+    );
+
+    let listed = fixture.read("cairn://mcp/shared").await;
+    let encoded = "cairn://mcp/shared/issues?%256cimit=10#s?limit=2";
+    assert!(listed.contains(&format!("read: {encoded}\n")), "{listed}");
+    fixture.read_batch(&[encoded]).await;
+    assert_eq!(
+        fixture.gateway.take_uris(),
+        ["shared://issues?%6cimit=10#s?limit=2"]
+    );
+
+    let refused = fixture
+        .read_batch(&["cairn://mcp/shared/issues?limit=many"])
+        .await;
+    assert!(refused.contains("takes a whole number"), "{refused}");
+    assert_eq!(fixture.gateway.take_uris(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_server_read_lists_resources_and_templates_by_their_shortest_exact_address() {
+    let fixture = Fixture::new().await;
+    let answer = fixture.read("cairn://mcp/shared").await;
+    for line in [
+        "  - shared://doc/a:b\n    read: cairn://mcp/shared/doc/a:b\n",
+        "  - https://x.example/doc\n    read: cairn://mcp/shared/https://x.example/doc\n",
+        "  - docs/readme\n    (no read address",
+        "  - shared://issues{?team,limit} Template\n    read: cairn://mcp/shared/issues{?team,limit}\n",
+        "  - shared://{id} Template\n    read: cairn://mcp/shared/shared://{id}\n",
+        "  - file:///{path} Template\n    read: cairn://mcp/shared/file:///{path}\n",
+        "`%6Cimit=10`",
+    ] {
+        assert!(answer.contains(line), "{line}\n---\n{answer}");
+    }
+
+    let filtered = fixture
+        .read_batch(&["cairn://mcp/shared?grep=shared://doc"])
+        .await;
+    assert!(filtered.contains("shared://doc/a:b"), "{filtered}");
+    assert!(!filtered.contains("x.example"), "{filtered}");
 }

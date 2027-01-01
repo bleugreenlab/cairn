@@ -8,7 +8,17 @@ pub struct SplitTargetQuery {
     pub params: Vec<QueryParam>,
 }
 
+pub fn join_target_query(identity: &str, query: &str) -> String {
+    if query.is_empty() {
+        return identity.to_string();
+    }
+    crate::mcp_address::join(identity, query).unwrap_or_else(|| format!("{identity}?{query}"))
+}
+
 pub fn split_target_query(target: &str) -> Result<SplitTargetQuery, String> {
+    if let Some(split) = crate::mcp_address::split(target) {
+        return split;
+    }
     let (identity, raw_query) = match target.split_once('?') {
         Some((identity, query)) => (identity, Some(query)),
         None => (target, None),
@@ -437,7 +447,7 @@ pub fn windowed_grep_adjustment_for(
     Some(windowed_grep_adjustment(offset, limit))
 }
 
-fn escape_malformed_percents(text: &str) -> String {
+pub(crate) fn escape_malformed_percents(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut fixed = String::with_capacity(text.len() + 4);
     for (index, ch) in text.char_indices() {
@@ -458,6 +468,9 @@ pub fn normalize_read_target(
     target: &str,
 ) -> Result<(String, Vec<crate::adjustment::Adjustment>), String> {
     use crate::adjustment::Adjustment;
+    if crate::mcp_address::resource_tail(target).is_some() {
+        return Ok((target.to_string(), Vec::new()));
+    }
     let mut adjustments = Vec::new();
     let (identity, raw_query) = match target.split_once('?') {
         Some((identity, query)) => (identity.to_string(), Some(query.to_string())),

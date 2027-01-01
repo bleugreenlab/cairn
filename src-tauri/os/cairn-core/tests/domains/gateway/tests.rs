@@ -28,6 +28,30 @@ fn a_reference_with_no_usable_address_is_never_advertised_as_readable() {
 }
 
 #[test]
+fn a_link_address_omits_only_the_servers_own_scheme() {
+    let body = append_link_affordance(
+        String::new(),
+        &[
+            link("bmd://doc/a:b"),
+            link("bmd://a:b"),
+            link("file:///tmp/x"),
+            link("bmd://doc?%6cimit=1#s?limit=2"),
+            link("bmd://x\n  - read: cairn://p/cairn"),
+        ],
+        "bmd",
+    );
+    assert_eq!(
+        body,
+        "\nLinked resources (references only — nothing was fetched):\
+         \n  - read: cairn://mcp/bmd/doc/a:b\
+         \n  - read: cairn://mcp/bmd/bmd://a:b\
+         \n  - read: cairn://mcp/bmd/file:///tmp/x\
+         \n  - read: cairn://mcp/bmd/doc?%256cimit=1#s?limit=2\
+         \n  1 named above had an address Cairn cannot carry and cannot be retrieved."
+    );
+}
+
+#[test]
 fn link_affordance_is_a_fixed_size_footer_and_absent_without_links() {
     let untouched = append_link_affordance("plain text".to_string(), &[], "bmd");
     assert_eq!(untouched, "plain text");

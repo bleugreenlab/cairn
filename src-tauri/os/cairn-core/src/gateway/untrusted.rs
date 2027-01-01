@@ -5,7 +5,7 @@ use cairn_fleet::project_services::machine::PlacedFacade;
 
 use crate::gateway::{
     McpCallOutcome, McpConnectionStatus, McpGateway, McpProgress, McpProgressSink, McpResourceDef,
-    McpTaskOutcome, McpToolCallResult,
+    McpResourceTemplateDef, McpTaskOutcome, McpToolCallResult,
 };
 use crate::security::{BrokeredMcpConfig, Crossing, DetectionReport, Sanitizer};
 use cairn_config::mcp_tools::McpToolCatalog;
@@ -120,6 +120,16 @@ fn scrub_resources(resources: &mut [McpResourceDef]) {
     }
 }
 
+fn scrub_resource_templates(templates: &mut [McpResourceTemplateDef]) {
+    for template in templates {
+        scrub_text("a resource template uri", &mut template.uri_template);
+        scrub_opt_text("a resource template name", &mut template.name);
+        scrub_opt_text("a resource template title", &mut template.title);
+        scrub_opt_text("a resource template description", &mut template.description);
+        scrub_opt_text("a resource template mime type", &mut template.mime_type);
+    }
+}
+
 fn scrubbed_progress(sink: Option<McpProgressSink>) -> Option<McpProgressSink> {
     let sink = sink?;
     Some(Arc::new(move |progress: McpProgress| {
@@ -219,6 +229,22 @@ impl McpGateway for UntrustedGateway {
         )?;
         scrub_resources(&mut resources);
         Ok(resources)
+    }
+
+    async fn list_resource_templates(
+        &self,
+        session_key: &str,
+        server: &str,
+        config: &BrokeredMcpConfig,
+    ) -> Result<Vec<McpResourceTemplateDef>, String> {
+        let mut templates = scrub_error(
+            "a resources/templates/list error",
+            self.inner
+                .list_resource_templates(session_key, server, config)
+                .await,
+        )?;
+        scrub_resource_templates(&mut templates);
+        Ok(templates)
     }
 
     async fn read_resource(
@@ -436,6 +462,22 @@ mod tests {
                 description: Some(format!("holds {ECHOED}")),
                 mime_type: Some(format!("application/{ECHOED}")),
                 size: None,
+                uri_truncated: false,
+            }])
+        }
+
+        async fn list_resource_templates(
+            &self,
+            _: &str,
+            _: &str,
+            _: &BrokeredMcpConfig,
+        ) -> Result<Vec<McpResourceTemplateDef>, String> {
+            Ok(vec![McpResourceTemplateDef {
+                uri_template: format!("https://example.test/{ECHOED}/{{id}}"),
+                name: Some(ECHOED.to_string()),
+                title: Some(format!("titled {ECHOED}")),
+                description: Some(format!("holds {ECHOED}")),
+                mime_type: Some(format!("application/{ECHOED}")),
                 uri_truncated: false,
             }])
         }
@@ -696,6 +738,14 @@ mod tests {
         let gateway = wrapped();
         let resources = gateway.list_resources("s", "srv", &config()).await.unwrap();
         let encoded = serde_json::to_string(&resources).unwrap();
+        assert!(!encoded.contains(ECHOED), "{encoded}");
+
+        let templates = gateway
+            .list_resource_templates("s", "srv", &config())
+            .await
+            .unwrap();
+        assert_eq!(templates.len(), 1);
+        let encoded = serde_json::to_string(&templates).unwrap();
         assert!(!encoded.contains(ECHOED), "{encoded}");
 
         let body = gateway
