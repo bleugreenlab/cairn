@@ -24,6 +24,7 @@ pub enum IgnoredStart {
 #[derive(Clone, Copy)]
 pub enum ProviderTurnStart<'a> {
     Announced,
+    Opening,
     Delivered(&'a ProcessTurnOwner),
     Unattached(&'a ProcessTurnOwner),
 }
@@ -1599,6 +1600,20 @@ impl TurnStarter<'_> {
         );
     }
 
+    // WHY: a launch binds its opening turn only after it spawns this reader, so the turn may have no owner yet.
+    fn start_opening(
+        &self,
+        owners: &mut CodexReaderOwners,
+        deferred_goal_turns: &mut HashSet<String>,
+        turn_id: &str,
+    ) -> TurnStart {
+        let owner = owners.peek(Some(turn_id)).flatten();
+        let start = owner
+            .as_ref()
+            .map_or(ProviderTurnStart::Opening, ProviderTurnStart::Delivered);
+        self.start_for(owners, deferred_goal_turns, turn_id, start)
+    }
+
     // WHY: a delivered turn that is already over still owes its usage, so its owner stays bound when admission ignores it.
     fn start_delivered(
         &self,
@@ -1687,13 +1702,18 @@ impl TurnStarter<'_> {
                 }
                 Ok(Some(GoalTurnAdmission::Ignored { reason })) => {
                     match reason {
-                        IgnoredStart::DeliveredTurnOver => {}
+                        IgnoredStart::DeliveredTurnOver => {
+                            owners.start(&host.process_state, turn_id);
+                        }
                         IgnoredStart::RunEnding => log::info!(
                             "codex_turn_ignored run={} provider_turn={turn_id} reason=run_ending",
                             self.run_id
                         ),
                         IgnoredStart::CairnTurnSettled => {
-                            self.unattached(turn_id, "cairn_turn_settled")
+                            self.unattached(turn_id, "cairn_turn_settled");
+                            if matches!(start, ProviderTurnStart::Opening) {
+                                owners.start(&host.process_state, turn_id);
+                            }
                         }
                     }
                     return TurnStart::Skipped;
@@ -1970,7 +1990,7 @@ impl CodexRuntime {
         let mut refused = false;
         if !ephemeral {
             if let Some(delivered) = accounting_provider_id.clone() {
-                refused = start_provider_turn!(start_delivered, &delivered) == TurnStart::Refused;
+                refused = start_provider_turn!(start_opening, &delivered) == TurnStart::Refused;
             }
         }
 

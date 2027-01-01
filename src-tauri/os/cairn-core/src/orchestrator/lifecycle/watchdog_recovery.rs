@@ -51,6 +51,7 @@ pub mod test_hooks {
         BeforeFailedTurnSettles,
         BeforeIdleProcessStops,
         BeforeOpeningTurnBinds,
+        BeforeCodexTurnAdmits,
         BeforePriorPromptWait,
         BeforeReaderStoresRow,
         PooledLoss(&'static str),

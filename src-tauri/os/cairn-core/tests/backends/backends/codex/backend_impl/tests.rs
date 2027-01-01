@@ -641,11 +641,14 @@ async fn start_pooled(
     })
     .await
     .unwrap();
+    if kind == cairn_core::internal::backends::codex::pool::AttachmentKind::Session {
+        launch_turn_attached(orch).await;
+    }
 }
 
-// WHY: the reader attaches the launch turn by itself, and clearing the turn while it does leaves a
-// state it rightly refuses.
-async fn make_idle(orch: &Orchestrator) {
+// WHY: the reader attaches the launch turn on its own thread, which writes the job's head. The lease
+// is its last write, so a test that moves or settles that turn any sooner races it.
+async fn launch_turn_attached(orch: &Orchestrator) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while orch
         .db
@@ -665,6 +668,10 @@ async fn make_idle(orch: &Orchestrator) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+async fn make_idle(orch: &Orchestrator) {
+    launch_turn_attached(orch).await;
     orch.process_state.set_current_turn_id("run-pool", None);
 }
 
@@ -1019,6 +1026,7 @@ async fn a_suspended_codex_session_restarts_on_account_and_model_changes() {
         })
         .await
         .unwrap();
+        launch_turn_attached(&orch).await;
         assert_eq!(
             orch.process_state.pooled_attachment("run-pool").is_some(),
             change_account

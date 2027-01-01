@@ -791,6 +791,7 @@ pub enum CodexGoalTurnAdmission {
         fence: cairn_session::backends::codex::runtime::GoalTurnFence,
     },
     RunEnding,
+    DeliveredTurnOver,
 }
 
 // WHY: a kill records its exit reason under the launch lock, then releases it before the process and run are gone.
@@ -947,6 +948,30 @@ pub fn admit_codex_goal_turn(
     provider_turn_id: &str,
     current_turn_id: Option<&str>,
 ) -> Result<CodexGoalTurnAdmission, String> {
+    admit_codex_turn(
+        orch,
+        db,
+        run_id,
+        session_id,
+        job_id,
+        provider_turn_id,
+        current_turn_id,
+        false,
+    )
+}
+
+// WHY: a permission yields its turn without the launch lock, so only this write can tell whether a delivered turn is still running.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_codex_turn(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    run_id: &str,
+    session_id: &str,
+    job_id: &str,
+    provider_turn_id: &str,
+    current_turn_id: Option<&str>,
+    attach_only: bool,
+) -> Result<CodexGoalTurnAdmission, String> {
     let run_id = run_id.to_string();
     let session_id = session_id.to_string();
     let job_id = job_id.to_string();
@@ -1040,6 +1065,9 @@ pub fn admit_codex_goal_turn(
                         }
                         let state = row.text(3)?;
                         if state != "running" {
+                            if attach_only {
+                                return Ok(CodexGoalTurnAdmission::DeliveredTurnOver);
+                            }
                             if durable_wait_owns_turn_conn(conn, &job_id, &current_turn_id).await? {
                                 return Ok(CodexGoalTurnAdmission::Deferred {
                                     predecessor_turn_id: current_turn_id,
@@ -1092,6 +1120,9 @@ pub fn admit_codex_goal_turn(
                         let head = get_head_turn_conn(conn, &job_id)
                             .await?
                             .ok_or_else(|| db_internal("Codex goal continuation has no predecessor"))?;
+                        if attach_only && head.state.is_terminal() {
+                            return Ok(CodexGoalTurnAdmission::DeliveredTurnOver);
+                        }
                         if durable_wait_owns_turn_conn(conn, &job_id, &head.id).await? {
                             return Ok(CodexGoalTurnAdmission::Deferred {
                                 predecessor_turn_id: head.id,

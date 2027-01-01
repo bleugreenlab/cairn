@@ -183,7 +183,12 @@ pub fn admit_native_goal_turn_for(
     if current.is_none() && held_by_another(lost_turn.as_deref()) {
         return Ok(Some(DELIVERED_TURN_OVER));
     }
-    let admission = crate::execution::jobs::admit_codex_goal_turn(
+    #[cfg(any(test, feature = "test-utils"))]
+    crate::orchestrator::lifecycle::test_hooks::reach(
+        &orch.db.local,
+        crate::orchestrator::lifecycle::test_hooks::Seam::BeforeCodexTurnAdmits,
+    );
+    let admission = crate::execution::jobs::admit_codex_turn(
         orch,
         db.clone(),
         run_id,
@@ -191,6 +196,10 @@ pub fn admit_native_goal_turn_for(
         &job_id,
         provider_turn_id,
         current.as_deref().or(lost_turn.as_deref()),
+        matches!(
+            start,
+            ProviderTurnStart::Opening | ProviderTurnStart::Delivered(_)
+        ),
     )?;
     if let crate::execution::jobs::CodexGoalTurnAdmission::Admitted(turn_id) = &admission {
         let state = cairn_core_base::storage::run_db_blocking({
@@ -254,6 +263,7 @@ pub fn admit_native_goal_turn_for(
         crate::execution::jobs::CodexGoalTurnAdmission::RunEnding => GoalTurnAdmission::Ignored {
             reason: IgnoredStart::RunEnding,
         },
+        crate::execution::jobs::CodexGoalTurnAdmission::DeliveredTurnOver => DELIVERED_TURN_OVER,
     }))
 }
 

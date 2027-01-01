@@ -3255,6 +3255,108 @@ async fn a_delivered_turn_settled_while_admission_waits_for_the_launch_lock_is_i
     assert_eq!(count(&db, MARKERS).await, 0);
 }
 
+const YIELD_FOR_PERMISSION: &str =
+    "UPDATE turns SET state='yielded', yield_reason='permission', ended_at=2 WHERE id='t';";
+
+fn yield_as_admission_begins(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+) -> cairn_core::internal::orchestrator::lifecycle::test_hooks::HookGuard {
+    use cairn_core::internal::orchestrator::lifecycle::test_hooks::{self, Seam};
+    let (process, db) = (orch.process_state.clone(), db.clone());
+    test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeCodexTurnAdmits,
+        Arc::new(move || {
+            let db = db.clone();
+            cairn_core_base::storage::run_db_blocking(move || async move {
+                db.execute_script(YIELD_FOR_PERMISSION)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+            assert!(process.yield_for_host("r", "t"));
+        }),
+    )
+}
+
+async fn kept_its_one_turn(db: &LocalDb) {
+    assert_eq!(count(db, TURNS).await, 1);
+    assert_eq!(count(db, MARKERS).await, 0);
+    assert_eq!(
+        text(db, "SELECT current_turn_id FROM jobs WHERE id='j'")
+            .await
+            .as_deref(),
+        Some("t")
+    );
+    assert_eq!(count(db, COUNTED_USAGE).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivered_turn_that_yields_as_admission_begins_gets_no_second_turn() {
+    let (db, orch) = persistent_codex_turn("codex-delivered-yields", "").await;
+    orch.turn_end_tails.set_inline(true);
+    let _hook = yield_as_admission_begins(&orch, &db);
+    read_notifications(&orch, &db, usage_then_end());
+    kept_its_one_turn(&db).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opening_turn_that_yields_before_its_reader_attaches_gets_no_second_turn() {
+    for as_admission_begins in [false, true] {
+        opening_turn_yields(as_admission_begins).await;
+    }
+}
+
+async fn opening_turn_yields(as_admission_begins: bool) {
+    let (db, orch) = persistent_codex_turn("codex-opening-yields", "").await;
+    orch.turn_end_tails.set_inline(true);
+    let _hook = as_admission_begins.then(|| yield_as_admission_begins(&orch, &db));
+    assert!(orch.process_state.end_turn("r"));
+    let (held_tx, held) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let launch = {
+        let lock = orch.job_launch_lock("j");
+        std::thread::spawn(move || {
+            let _guard = lock.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    };
+    held.recv().unwrap();
+    let reader = {
+        let (orch, db) = (orch.clone(), db.clone());
+        std::thread::spawn(move || read_notifications(&orch, &db, usage_then_end()))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while count(
+        &db,
+        "SELECT COUNT(*) FROM events WHERE event_type='system:init'",
+    )
+    .await
+        == 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(orch.process_state.begin_turn("r", "t"));
+    if !as_admission_begins {
+        db.execute_script(YIELD_FOR_PERMISSION).await.unwrap();
+        assert!(orch.process_state.yield_for_host("r", "t"));
+    }
+    release.send(()).unwrap();
+    tokio::task::spawn_blocking(move || {
+        launch.join().unwrap();
+        reader.join().unwrap();
+    })
+    .await
+    .unwrap();
+    kept_its_one_turn(&db).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivered_turn_never_attaches_to_another_turn_its_process_holds() {
     let (db, orch) = persistent_codex_turn("codex-delivered-elsewhere", "").await;

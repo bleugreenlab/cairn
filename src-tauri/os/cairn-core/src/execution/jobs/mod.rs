@@ -160,7 +160,9 @@ pub(crate) use snapshots::{store_seed_event_with_turn, store_user_event_with_tur
 pub use speech::ResumeMessage;
 #[doc(hidden)]
 pub use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};
-pub(crate) use turns::{goal_admission_reads_job_status, goal_start_superseded_by_delivery};
+pub(crate) use turns::{
+    admit_codex_turn, goal_admission_reads_job_status, goal_start_superseded_by_delivery,
+};
 
 pub(crate) use snapshots::{
     ensure_host_agent_snapshot, install_prepared_host_conn, prepare_thread_host,
