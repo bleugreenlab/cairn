@@ -19,7 +19,7 @@ use cairn_models::session::events::SessionEvent;
 use cairn_models::types::catalog::{claude_reported_context_window, claude_session_window};
 use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageSnapshot, ProviderUsageWindow};
 use cairn_models::wire::claude_stream::{
-    extract_tool_start, init::missing_core_verbs, message_start_usage,
+    cumulative_safety_stops, extract_tool_start, init::missing_core_verbs, message_start_usage,
     parse_thinking_tokens_estimate, result_is_rate_limited, stderr_failure,
     terminal_claude_refusal, terminal_provider_depletion, ClaudeEvent, ControlResponseInner,
     DeltaContent, Init, PendingRefusal, ProviderDepletion, RateLimitInfo, StderrFailure,
@@ -1496,6 +1496,8 @@ impl ClaudeRuntime {
         // WHY: the CLI reports credit exhaustion as an assistant error before a generic result.
         let mut pending_depletion: Option<ProviderDepletion> = None;
         let mut pending_refusal = PendingRefusal::default();
+        let mut turn_saw_refusal = false;
+        let mut safety_stops = 0;
         let mut depletion_handled = false;
         let mut turn_block_recorded = false;
         let mut blocking_reset = None;
@@ -1561,6 +1563,7 @@ impl ClaudeRuntime {
                         pending_depletion = Some(depletion);
                     }
                     pending_refusal.observe(&event);
+                    turn_saw_refusal |= pending_refusal.held().is_some();
                     if let Some(switch) = event.model_refusal_fallback() {
                         log::warn!(
                             "Claude Code switched run {run_id} from {} to {} after a refusal",
@@ -2321,6 +2324,39 @@ impl ClaudeRuntime {
                         }
                     }
 
+                    // WHY: the retry's answer can be a surrender in prose that ends the turn cleanly,
+                    // and nothing on the wire tells that from a recovery, so another provider has to
+                    // take the turn before the retry answers.
+                    if event.is_refusal_retry()
+                        && !terminal_tool_flag.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        finalize_streaming_message(
+                            host,
+                            &run_db,
+                            run_id,
+                            session_id.as_deref(),
+                            &mut streaming_state,
+                            pending_final_assistant_event.take(),
+                            TokenCounts::from_optional_usage(pending_delta_usage.as_ref()),
+                        );
+                        let refused_turn = host.process_state.get_current_turn_id(run_id);
+                        if pending_refusal
+                            .held()
+                            .is_some_and(|refusal| host.host.provider_refusal(refusal))
+                        {
+                            if let Some(turn_id) = refused_turn {
+                                settle_claude_watchdog_turn(
+                                    run_db.clone(),
+                                    &progress_watchdog,
+                                    &durable_watchdog,
+                                    &turn_id,
+                                    "provider_refusal",
+                                );
+                            }
+                            break;
+                        }
+                    }
+
                     if let ClaudeEvent::Result {
                         is_error,
                         result,
@@ -2328,6 +2364,15 @@ impl ClaudeRuntime {
                         ..
                     } = &event
                     {
+                        if let Some(stops) = cumulative_safety_stops(data) {
+                            if stops > safety_stops && !turn_saw_refusal {
+                                log::warn!(
+                                    "Claude Code counted a safeguard stop in run {run_id} that no refusal event announced ({safety_stops} -> {stops})"
+                                );
+                            }
+                            safety_stops = stops;
+                        }
+                        turn_saw_refusal = false;
                         let depletion =
                             terminal_provider_depletion(*is_error, data, pending_depletion);
                         let terminal_rate_limit = depletion.is_some();
@@ -3452,12 +3497,16 @@ mod depletion_order_tests {
     async fn a_turn_the_cli_recovered_on_a_fallback_model_completes_and_names_the_switch() {
         let (host, state) = run_refusal_fixture(
             include_str!("../../tests/fixtures/claude_refusal_fallback.jsonl"),
-            true,
+            false,
         )
         .await;
         assert_eq!(
             *host.calls.lock().unwrap(),
-            ["complete", "eof:handled=false:blocking=false"]
+            [
+                "provider_refusal:claude_stop_reason_refusal",
+                "complete",
+                "eof:handled=false:blocking=false"
+            ]
         );
         assert_eq!(
             state.reported_model_and_window("run-refusal").0.as_deref(),
@@ -3479,6 +3528,86 @@ mod depletion_order_tests {
                 .iter()
                 .any(|event| event.event_type == "user"),
             "the CLI's retry prompt must not read as the operator's words"
+        );
+    }
+
+    const SURRENDER: &str = include_str!("../../tests/fixtures/claude_refusal_surrender.jsonl");
+
+    fn stored_text(host: &RecordingHost) -> String {
+        let events = host.events.lock().unwrap();
+        let data: Vec<_> = events.iter().map(|event| event.data.as_str()).collect();
+        data.join("\n")
+    }
+
+    #[tokio::test]
+    async fn a_safeguard_stop_rolls_over_before_the_same_model_retry_can_answer() {
+        let (host, _) = run_refusal_fixture(SURRENDER, true).await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                "provider_refusal:claude_stop_reason_refusal",
+                "eof:handled=false:blocking=false"
+            ]
+        );
+        assert_eq!(
+            *host.refusals.lock().unwrap(),
+            ["Claude refused the request (reasoning_extraction): Declined as model distillation."]
+        );
+        assert_eq!(notices(&host).len(), 1);
+        let stored = stored_text(&host);
+        assert!(!stored.contains("won't retry it"), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_nobody_else_can_take_finishes_its_turn_under_a_visible_notice() {
+        let (host, _) = run_refusal_fixture(SURRENDER, false).await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                "provider_refusal:claude_stop_reason_refusal",
+                "complete",
+                "eof:handled=false:blocking=false"
+            ]
+        );
+        assert_eq!(
+            notices(&host)[0]["content"],
+            "Claude's safeguards stopped this response."
+        );
+        assert!(stored_text(&host).contains("won't retry it"));
+    }
+
+    #[tokio::test]
+    async fn a_switch_announced_without_a_retry_completes_even_when_a_failover_is_possible() {
+        let fixture: String = include_str!("../../tests/fixtures/claude_refusal_fallback.jsonl")
+            .lines()
+            .filter(|line| !line.contains("refusal_retry"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let (host, _) = run_refusal_fixture(&fixture, true).await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            ["complete", "eof:handled=false:blocking=false"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_turn_still_counting_an_earlier_stop_is_not_a_refusal() {
+        let fixture: String = [0, 1, 1]
+            .map(|stops| {
+                format!(
+                    r#"{{"type":"result","subtype":"success","session_id":"s1","is_error":false,"stop_reason":"end_turn","safety_stops":{stops},"result":"done"}}"#
+                ) + "\n"
+            })
+            .concat();
+        let (host, _) = run_refusal_fixture(&fixture, true).await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                "complete",
+                "complete",
+                "complete",
+                "eof:handled=false:blocking=false"
+            ]
         );
     }
 

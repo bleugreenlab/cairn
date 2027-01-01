@@ -23,7 +23,7 @@ impl ProviderRefusalKind {
             Self::CodexCyberPolicy => "cybersecurity policy refusal",
             Self::CodexPolicyViolation => "content/safety policy refusal",
             Self::CodexDaybreakHardwareKey => "Daybreak Blue hardware-key authorization refusal",
-            Self::ClaudeStopReasonRefusal => "model stop_reason refusal",
+            Self::ClaudeStopReasonRefusal => "safeguard stop, stop_reason: refusal",
             Self::ClaudePolicySafeguard => "content-filtering/safeguard refusal",
         }
     }

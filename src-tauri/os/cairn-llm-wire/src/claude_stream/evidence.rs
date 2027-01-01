@@ -14,6 +14,12 @@ pub fn result_is_rate_limited(data: &Value) -> bool {
     data.get("api_error_status").and_then(Value::as_u64) == Some(429)
 }
 
+// WHY: the CLI counts these over its whole process, so a clean turn after a stopped one still
+// reports the earlier stop and only a rise between two results says anything about a turn.
+pub fn cumulative_safety_stops(data: &Value) -> Option<u64> {
+    data.get("safety_stops").and_then(Value::as_u64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderDepletion {
     RollingWindow { resets_at: Option<i64> },

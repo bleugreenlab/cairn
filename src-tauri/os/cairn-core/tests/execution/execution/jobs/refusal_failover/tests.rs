@@ -4,7 +4,8 @@ use cairn_config::allotment::{
 use cairn_core::execution::jobs::persistence::{load_job, load_session_optional};
 use cairn_core::execution::jobs::refusal_failover::*;
 use cairn_core::execution::jobs::*;
-use cairn_core::internal::agent_process::process::RunHandle;
+use cairn_core::internal::agent_process::process::{ProcessTurnOwner, RunHandle};
+use cairn_core::internal::orchestrator::lifecycle::ProcessAfterTurn;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::UpdateSettings;
 use cairn_core_base::storage::LocalDb;
@@ -85,6 +86,22 @@ async fn seeded_orchestrator(
     }
     let db = orch.db.local.clone();
     (orch, db)
+}
+
+fn refused_codex_turn<'a>(
+    run_id: &'a str,
+    session_id: Option<&'a str>,
+    owner: &'a ProcessTurnOwner,
+    refusal: &'a ProviderRefusal,
+) -> RefusedTurn<'a> {
+    RefusedTurn {
+        run_id,
+        session_id,
+        provider: "codex",
+        owner,
+        refusal,
+        process: ProcessAfterTurn::Kept,
+    }
 }
 
 struct SeedJob<'a> {
@@ -195,11 +212,7 @@ async fn autonomous_issue_job_fails_over_with_notice_and_digest_preserving_tool_
     let PrepareOutcome::Ready(prepared) = prepare_provider_refusal_failover(
         &orch,
         &db,
-        "r-j-issue",
-        Some("s-j-issue"),
-        "codex",
-        &owner,
-        &refusal,
+        refused_codex_turn("r-j-issue", Some("s-j-issue"), &owner, &refusal),
     ) else {
         panic!("autonomous issue job must prepare cross-provider failover");
     };
@@ -314,11 +327,7 @@ async fn interactive_thread_does_not_fail_over_while_delegated_task_from_thread_
     assert!(!handle_provider_refusal(
         &orch,
         &db,
-        "r-j-thread",
-        Some("s-j-thread"),
-        "codex",
-        &thread_owner,
-        &refusal,
+        refused_codex_turn("r-j-thread", Some("s-j-thread"), &thread_owner, &refusal)
     ));
     assert_eq!(
         db.query_opt_text("SELECT model FROM jobs WHERE id='j-thread'", ())
@@ -339,11 +348,7 @@ async fn interactive_thread_does_not_fail_over_while_delegated_task_from_thread_
     let PrepareOutcome::Ready(prepared) = prepare_provider_refusal_failover(
         &orch,
         &db,
-        "r-j-task",
-        Some("s-j-task"),
-        "codex",
-        &task_owner,
-        &refusal,
+        refused_codex_turn("r-j-task", Some("s-j-task"), &task_owner, &refusal),
     ) else {
         panic!("delegated task spawned by a thread must be eligible for failover");
     };
@@ -479,6 +484,28 @@ async fn single_provider_allotment_stops_cleanly_without_failover() {
     let plan =
         plan_provider_refusal_failover(&orch, &db, "r-j-single", "codex", "t-j-single").unwrap();
     assert!(plan.is_none());
+
+    let identity = orch
+        .process_state
+        .capture_process_identity("r-j-single")
+        .unwrap();
+    let owner = orch
+        .process_state
+        .capture_turn_owner_for_identity(&identity)
+        .unwrap();
+    let refusal = ProviderRefusal::new(ProviderRefusalKind::CodexCyberPolicy, "flagged");
+    assert!(!handle_provider_refusal(
+        &orch,
+        &db,
+        RefusedTurn {
+            process: ProcessAfterTurn::Stopped,
+            ..refused_codex_turn("r-j-single", Some("s-j-single"), &owner, &refusal)
+        },
+    ));
+    assert!(
+        orch.process_state.is_turn_owner_current(&owner),
+        "with nowhere to go, the provider keeps its process and its turn"
+    );
 }
 
 struct NoSpawnHost;
@@ -599,11 +626,7 @@ async fn continue_provider_refusal_failover_adopts_retry_turn_records_boundary_a
     let PrepareOutcome::Ready(prepared) = prepare_provider_refusal_failover(
         &orch,
         &db,
-        "r-j-launch",
-        Some("s-j-launch"),
-        "codex",
-        &owner,
-        &refusal,
+        refused_codex_turn("r-j-launch", Some("s-j-launch"), &owner, &refusal),
     ) else {
         panic!("autonomous issue job must prepare cross-provider failover");
     };
@@ -759,11 +782,7 @@ async fn abandoning_refusal_failover_settles_delegated_child_without_stranding()
     let PrepareOutcome::Ready(prepared) = prepare_provider_refusal_failover(
         &orch,
         &db,
-        "r-j-child",
-        Some("s-j-child"),
-        "codex",
-        &owner,
-        &refusal,
+        refused_codex_turn("r-j-child", Some("s-j-child"), &owner, &refusal),
     ) else {
         panic!("delegated child must prepare failover");
     };
@@ -825,4 +844,313 @@ async fn abandoning_refusal_failover_settles_delegated_child_without_stranding()
             .unwrap()
             .expect("abandon must record an error event");
     assert!(error_event.contains("Cross-provider rollover failed to launch"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_refusal_mid_request_ends_the_process_and_its_exit_leaves_the_retry_alone() {
+    let (orch, db) =
+        seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
+    for (job_id, parent_job_id) in [("j-mid", None), ("j-mid-task", Some("j-mid-parent"))] {
+        seed_job_with_run(
+            &orch,
+            &db,
+            SeedJob {
+                job_id,
+                issue_id: Some("i-mid"),
+                thread_id: None,
+                parent_job_id,
+                backend: "claude",
+                model: "opus",
+            },
+        )
+        .await;
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('e-open-' || ?1,'r-' || ?1,'s-' || ?1,'t-' || ?1,101,10,'assistant',?2,10)",
+            (
+                job_id,
+                serde_json::json!({
+                    "eventType": "assistant",
+                    "isError": false,
+                    "toolUses": [{"id": format!("toolu-{job_id}"), "name": "mcp__cairn__run",
+                        "input": {"commands": [{"command": "make upload"}]}}]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        let run_id = format!("r-{job_id}");
+        let session_id = format!("s-{job_id}");
+        let identity = orch
+            .process_state
+            .capture_process_identity(&run_id)
+            .unwrap();
+        let owner = orch
+            .process_state
+            .capture_turn_owner_for_identity(&identity)
+            .unwrap();
+        let refusal = ProviderRefusal::new(
+            ProviderRefusalKind::ClaudeStopReasonRefusal,
+            "Claude refused the request (reasoning_extraction)",
+        );
+        let refused = RefusedTurn {
+            run_id: &run_id,
+            session_id: Some(&session_id),
+            provider: "Claude",
+            owner: &owner,
+            refusal: &refusal,
+            process: ProcessAfterTurn::Stopped,
+        };
+        let PrepareOutcome::Ready(prepared) =
+            prepare_provider_refusal_failover(&orch, &db, refused)
+        else {
+            panic!("a refused Claude job must prepare a failover");
+        };
+        assert_ne!(prepared.plan.next_selection.chosen.backend, "claude");
+        assert!(
+            orch.process_state.get_occupancy(&run_id).is_none(),
+            "the CLI must not keep retrying a turn another provider has taken"
+        );
+        let job = load_job(db.clone(), job_id.into(), "missing")
+            .await
+            .unwrap();
+        let session = load_session_optional(db.clone(), session_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let digest = lifecycle::force_session_reseed(
+            &orch,
+            &db,
+            &job,
+            &session,
+            Some(prepared.plan.next_selection.chosen.backend.as_str()),
+            cairn_core::sessions::queries::RotationReason::BackendChange,
+            None,
+        )
+        .unwrap()
+        .seed_content;
+        assert!(
+            digest.contains("Cairn stopped the agent process serving this call"),
+            "the next provider must learn that an open call lost its answer: {digest}"
+        );
+
+        cairn_core::internal::orchestrator::lifecycle::finalize_run(
+            &orch,
+            &run_id,
+            cairn_core::models::RunStatus::Exited,
+        );
+        let turns = db
+            .query_opt_text(
+                "SELECT group_concat(state || ':' || start_reason, ',')
+                   FROM (SELECT state, start_reason FROM turns WHERE job_id = ?1 ORDER BY sequence)",
+                (job_id,),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns.as_deref(), Some("failed:initial,pending:retry"));
+        assert_eq!(
+            db.query_opt_text("SELECT current_turn_id FROM jobs WHERE id = ?1", (job_id,))
+                .await
+                .unwrap(),
+            Some(prepared.retry_turn_id.clone())
+        );
+        let status = db
+            .query_opt_text("SELECT status FROM jobs WHERE id = ?1", (job_id,))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !["complete", "failed", "cancelled"].contains(&status.as_str()),
+            "{job_id} ended as {status}"
+        );
+        assert!(
+            !handle_provider_refusal(&orch, &db, refused),
+            "a late frame from the stopped process must not start a second failover"
+        );
+    }
+}
+
+struct Unkillable;
+
+impl cairn_platform::services::process::ChildProcess for Unkillable {
+    fn id(&self) -> u32 {
+        0
+    }
+    fn take_stdout(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+        None
+    }
+    fn take_stderr(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+        None
+    }
+    fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
+        None
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        Ok(None)
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_cannot_be_stopped_keeps_its_turn_and_no_successor_starts() {
+    for exit_unconfirmed in [false, true] {
+        assert_unstoppable_process_keeps_its_turn(exit_unconfirmed).await;
+    }
+}
+
+async fn assert_unstoppable_process_keeps_its_turn(exit_unconfirmed: bool) {
+    let (orch, db) =
+        seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
+    seed_job_with_run(
+        &orch,
+        &db,
+        SeedJob {
+            job_id: "j-stuck",
+            issue_id: Some("i-stuck"),
+            thread_id: None,
+            parent_job_id: None,
+            backend: "claude",
+            model: "opus",
+        },
+    )
+    .await;
+    if exit_unconfirmed {
+        let processes = orch.process_state.processes.lock().unwrap();
+        let handle = processes.get("r-j-stuck").unwrap();
+        *handle.child.lock().unwrap() = Some(Box::new(Unkillable));
+    } else {
+        orch.resolution_responses
+            .lock()
+            .unwrap()
+            .insert("r-j-stuck".to_string(), None);
+    }
+    let identity = orch
+        .process_state
+        .capture_process_identity("r-j-stuck")
+        .unwrap();
+    let owner = orch
+        .process_state
+        .capture_turn_owner_for_identity(&identity)
+        .unwrap();
+    let refusal = ProviderRefusal::new(ProviderRefusalKind::ClaudeStopReasonRefusal, "refused");
+    assert!(!handle_provider_refusal(
+        &orch,
+        &db,
+        RefusedTurn {
+            run_id: "r-j-stuck",
+            session_id: Some("s-j-stuck"),
+            provider: "Claude",
+            owner: &owner,
+            refusal: &refusal,
+            process: ProcessAfterTurn::Stopped,
+        },
+    ));
+    assert!(orch.process_state.is_turn_owner_current(&owner));
+    assert_eq!(
+        db.query_opt_text(
+            "SELECT group_concat(state || ':' || start_reason, ',') FROM turns WHERE job_id = 'j-stuck'",
+            (),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("running:initial")
+    );
+    assert_eq!(
+        db.query_opt_text("SELECT model FROM jobs WHERE id = 'j-stuck'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("opus")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwritten_admission_release_does_not_stop_the_handoff_of_a_dead_process() {
+    let (orch, db) =
+        seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
+    seed_job_with_run(
+        &orch,
+        &db,
+        SeedJob {
+            job_id: "j-adm",
+            issue_id: Some("i-adm"),
+            thread_id: None,
+            parent_job_id: None,
+            backend: "claude",
+            model: "opus",
+        },
+    )
+    .await;
+    db.execute_script(
+        "INSERT INTO runtime_admission_requests(request_id, workspace_key, resource_lane, launch_key, claim_json, priority, enqueue_seq, state, lease_owner, lease_generation, lease_expires_at, created_at, updated_at)
+           VALUES ('request', 'workspace', 'claude', 'launch', '{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}', 0, 1, 'active', 'owner', 1, 9999999999, 1, 1);",
+    )
+    .await
+    .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_releases BEFORE UPDATE ON runtime_admission_requests
+         WHEN NEW.state = 'released'
+         BEGIN SELECT RAISE(ABORT, 'no releases'); END",
+    )
+    .await
+    .unwrap();
+    orch.process_state.prepare_admission_claim(
+        "r-j-adm".into(),
+        cairn_core::internal::agent_process::process::ProcessAdmissionClaim {
+            request_id: "request".into(),
+            workspace_key: "workspace".into(),
+            launch_key: "launch".into(),
+            owner: "owner".into(),
+            generation: 1,
+        },
+    );
+    let identity = orch
+        .process_state
+        .capture_process_identity("r-j-adm")
+        .unwrap();
+    let owner = orch
+        .process_state
+        .capture_turn_owner_for_identity(&identity)
+        .unwrap();
+    let refusal = ProviderRefusal::new(ProviderRefusalKind::ClaudeStopReasonRefusal, "refused");
+    let outcome = prepare_provider_refusal_failover(
+        &orch,
+        &db,
+        RefusedTurn {
+            run_id: "r-j-adm",
+            session_id: Some("s-j-adm"),
+            provider: "Claude",
+            owner: &owner,
+            refusal: &refusal,
+            process: ProcessAfterTurn::Stopped,
+        },
+    );
+    assert!(matches!(outcome, PrepareOutcome::Ready(_)));
+    assert!(orch.process_state.is_warm("r-j-adm"));
+    assert!(
+        orch.process_state.is_retiring("r-j-adm"),
+        "no resume may use the dead process that still holds the claim"
+    );
+
+    db.execute_batch("DROP TRIGGER refuse_releases")
+        .await
+        .unwrap();
+    assert!(
+        cairn_core::internal::orchestrator::lifecycle::release_and_stop_process(&orch, "r-j-adm")
+    );
+    assert!(orch.process_state.get_occupancy("r-j-adm").is_none());
+    assert_eq!(
+        db.query_opt_text(
+            "SELECT state FROM runtime_admission_requests WHERE request_id = 'request'",
+            (),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("released")
+    );
 }

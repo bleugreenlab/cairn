@@ -261,6 +261,7 @@ pub fn process_end_opening(exit_reason: &str) -> String {
         "issue_merged" => stopped_by_cairn("its issue was merged"),
         "issue_closed" => stopped_by_cairn("its issue was closed"),
         "provider_change" => stopped_by_cairn("a provider change"),
+        "provider_refusal" => stopped_by_cairn("its provider refused the request"),
         crate::runs::reap::STALE_RUN_EXIT_REASON => ended("it was no longer running"),
         depleted if depleted == crate::models::TurnEndReason::ProviderDepleted.to_string() => {
             stopped_by_cairn("its provider account is depleted")

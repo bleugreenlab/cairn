@@ -100,6 +100,17 @@ impl ClaudeEvent {
         }
     }
 
+    pub fn is_refusal_retry(&self) -> bool {
+        matches!(
+            self,
+            ClaudeEvent::User {
+                parent_tool_use_id: None,
+                refusal_retry: true,
+                ..
+            }
+        )
+    }
+
     fn refusal_signal(&self) -> Option<Signal> {
         match self {
             ClaudeEvent::Assistant {
@@ -172,6 +183,11 @@ pub struct PendingRefusal {
 impl PendingRefusal {
     pub fn observe(&mut self, event: &ClaudeEvent) {
         match event {
+            _ if event.is_refusal_retry() => {
+                self.switched = false;
+                self.signal
+                    .get_or_insert_with(|| Signal::stop(BARE_REFUSAL, Detail::Bare));
+            }
             ClaudeEvent::User {
                 parent_tool_use_id: None,
                 ..
@@ -201,6 +217,10 @@ impl PendingRefusal {
                 }
             }
         }
+    }
+
+    pub fn held(&self) -> Option<&ProviderRefusal> {
+        self.signal.as_ref().map(|signal| &signal.refusal)
     }
 
     pub fn take(&mut self) -> Option<ProviderRefusal> {

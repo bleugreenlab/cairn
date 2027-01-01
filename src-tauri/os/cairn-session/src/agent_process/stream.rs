@@ -247,14 +247,18 @@ impl TranscriptEvent {
         }
     }
 
-    fn refusal_notice(event: &ClaudeEvent, raw: &Value) -> Option<Self> {
-        if let ClaudeEvent::User { session_id, .. } = event {
+    fn refusal_notice(event: &ClaudeEvent) -> Option<Self> {
+        if let ClaudeEvent::User {
+            session_id,
+            refusal_retry,
+            ..
+        } = event
+        {
             // WHY: the CLI relays its own retry prompt as a user line; the operator never wrote it.
-            return (raw.get("refusal_retry") == Some(&Value::Bool(true))).then(|| {
+            return refusal_retry.then(|| {
                 Self::system_notice(
                     session_id,
-                    "Claude's safeguards stopped this response. Claude Code is retrying once on the same model."
-                        .to_string(),
+                    "Claude's safeguards stopped this response.".to_string(),
                     json!({"kind": "model_refusal_retry", "sender_name": "system"}),
                 )
             });
@@ -284,7 +288,7 @@ impl TranscriptEvent {
     }
 
     fn from_claude_event_unchecked(event: &ClaudeEvent, raw: Value) -> Self {
-        if let Some(notice) = Self::refusal_notice(event, &raw) {
+        if let Some(notice) = Self::refusal_notice(event) {
             return notice;
         }
         match event {

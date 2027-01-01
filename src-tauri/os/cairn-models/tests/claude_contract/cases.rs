@@ -514,6 +514,45 @@ pub fn a_flagged_turn_ends_refused_without_switching_models(env: &ContractEnv) -
     )
 }
 
+pub fn a_refused_request_is_announced_before_its_retry_answers(env: &ContractEnv) -> CaseResult {
+    let c = Check("a_refused_request_is_announced_before_its_retry_answers");
+    env.fake.queue([
+        Mode::Refusal {
+            category: "frontier_llm",
+            explanation: REFUSAL_EXPLANATION,
+        },
+        Mode::Text,
+        Mode::Text,
+    ]);
+    let mut session = launch(c, env, Launch::new().model(Model::OPUS))?;
+    let retried = session.run_turn(c, "Say hello.")?;
+    let mut pending = PendingRefusal::default();
+    let mut held = None;
+    for event in session.events() {
+        pending.observe(event);
+        if event.is_refusal_retry() {
+            held = pending.held().cloned();
+            break;
+        }
+        c.that(!matches!(event, ClaudeEvent::Result { .. }), || {
+            format!("the turn ended with no retry line\n{}", session.report())
+        })?;
+    }
+    let held = c.some(held, "a refusal held at the retry line")?;
+    c.that(held.message.contains(REFUSAL_EXPLANATION), || {
+        format!("the refusal held at the retry line read as {held:?}")
+    })?;
+    let retried_stops = retried.raw["safety_stops"].as_u64();
+    c.that(retried_stops == Some(1), || {
+        format!("the stopped turn counted {retried_stops:?} safety stops")
+    })?;
+    let clean = session.run_turn(c, "Say hello again.")?;
+    let clean_stops = clean.raw["safety_stops"].as_u64();
+    c.that(clean_stops == Some(1), || {
+        format!("safety_stops is no longer cumulative: the clean turn counted {clean_stops:?}")
+    })
+}
+
 pub fn a_model_switch_reads_as_a_recovered_turn(env: &ContractEnv) -> CaseResult {
     let c = Check("a_model_switch_reads_as_a_recovered_turn");
     let (session, models) = flagged_turn(c, env)?;

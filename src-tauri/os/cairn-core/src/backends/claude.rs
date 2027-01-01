@@ -1778,11 +1778,16 @@ impl ClaudeHost for ClaudeReaderHost {
         crate::execution::jobs::handle_provider_refusal(
             &self.orch,
             &self.run_db,
-            &self.run_id,
-            self.session_id.as_deref(),
-            CLAUDE_BACKEND_NAME,
-            &owner,
-            refusal,
+            crate::execution::jobs::RefusedTurn {
+                run_id: &self.run_id,
+                session_id: self.session_id.as_deref(),
+                provider: CLAUDE_BACKEND_NAME,
+                owner: &owner,
+                refusal,
+                // WHY: Claude Code retries a refused request by itself, so a process left alive can
+                // still run tools for the turn another provider has taken.
+                process: crate::orchestrator::lifecycle::ProcessAfterTurn::Stopped,
+            },
         )
     }
     fn context_snapshot(&self, snapshot: ContextTokenState) {

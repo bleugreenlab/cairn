@@ -17,6 +17,8 @@ pub enum ClaudeEvent {
         message: ClaudeMessage,
         #[serde(default)]
         parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        refusal_retry: bool,
     },
     Assistant {
         uuid: String,

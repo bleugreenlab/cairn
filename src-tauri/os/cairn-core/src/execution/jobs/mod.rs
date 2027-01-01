@@ -55,7 +55,7 @@ pub mod private_lane;
 pub mod refusal_failover;
 #[cfg(not(any(test, feature = "test-utils")))]
 mod refusal_failover;
-pub(crate) use refusal_failover::handle_provider_refusal;
+pub(crate) use refusal_failover::{handle_provider_refusal, RefusedTurn};
 #[doc(hidden)]
 pub mod replacement;
 #[doc(hidden)]

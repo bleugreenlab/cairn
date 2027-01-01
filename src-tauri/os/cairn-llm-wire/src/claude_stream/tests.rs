@@ -1060,6 +1060,40 @@ fn a_later_answer_forgets_the_refusal_but_partial_text_before_one_does_not() {
     assert!(pending_after(&[answer("Partial"), refused()]).is_some());
 }
 
+fn user_line(refusal_retry: bool, parent: Option<&str>) -> ClaudeEvent {
+    refusal_event(serde_json::json!({
+        "type": "user", "uuid": "u1", "session_id": "s1", "parent_tool_use_id": parent,
+        "refusal_retry": refusal_retry, "message": {"role": "user", "content": "text"}
+    }))
+}
+
+#[test]
+fn the_clis_same_model_retry_keeps_the_refusal_until_something_answers() {
+    let refused = || refused_delta(serde_json::json!({"category": "cyber"}));
+    let retry = || user_line(true, None);
+    assert!(retry().is_refusal_retry());
+    assert!(!user_line(false, None).is_refusal_retry());
+    assert!(!user_line(true, Some("toolu_1")).is_refusal_retry());
+
+    assert_eq!(
+        pending_after(&[refused(), retry()]).as_deref(),
+        Some("Claude refused the request (cyber)")
+    );
+    assert_eq!(
+        pending_after(&[retry()]).as_deref(),
+        Some("Claude ended the turn with stop_reason: refusal"),
+        "the retry line alone says a response was stopped"
+    );
+    assert_eq!(
+        pending_after(&[retry(), refused()]).as_deref(),
+        Some("Claude refused the request (cyber)"),
+        "a reason that arrives late still replaces the bare one"
+    );
+    for cleared_by in [user_line(false, None), fallback(), answer("Recovered")] {
+        assert_eq!(pending_after(&[refused(), retry(), cleared_by]), None);
+    }
+}
+
 #[test]
 fn a_result_that_stopped_normally_outranks_a_pending_refusal() {
     let pending = || refused_delta(serde_json::Value::Null).provider_refusal();

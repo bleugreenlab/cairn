@@ -1094,11 +1094,14 @@ impl CodexHost for CodexReaderHost {
         crate::execution::jobs::handle_provider_refusal(
             &self.session.orch,
             &self.session.run_db,
-            &self.session.run_id,
-            self.session.session_id.as_deref(),
-            super::CODEX_BACKEND_NAME,
-            owner,
-            refusal,
+            crate::execution::jobs::RefusedTurn {
+                run_id: &self.session.run_id,
+                session_id: self.session.session_id.as_deref(),
+                provider: super::CODEX_BACKEND_NAME,
+                owner,
+                refusal,
+                process: crate::orchestrator::lifecycle::ProcessAfterTurn::Kept,
+            },
         )
     }
     fn complete(&self, completion: SessionTurnCompletion, mut context: CodexTurnContext) {

@@ -56,6 +56,7 @@ contract!(
     normal_turn_streams_and_completes,
     result_is_error_is_authoritative,
     a_flagged_turn_ends_refused_without_switching_models,
+    a_refused_request_is_announced_before_its_retry_answers,
     api_error_429_is_rolling_window,
     api_retry_401_then_pushed_token_rescues_turn,
     rate_limit_event_shape_parses,
@@ -101,6 +102,7 @@ negative! {
     negative_unsolicited_control_request: no_unhandled_cli_control_requests under UnsolicitedControlRequest;
     negative_egress: no_egress under Egress;
     negative_flagged_turn_switches_models: a_flagged_turn_ends_refused_without_switching_models under SettingsDropped;
+    negative_refusal_retry_renamed: a_refused_request_is_announced_before_its_retry_answers under RefusalRetryRenamed;
 }
 
 fn permission_negative(result: CaseResult, expected: &str) {

@@ -8,8 +8,10 @@ use super::*;
 use crate::agent_process::process::ProcessTurnOwner;
 use crate::execution::model_selection::SelectionRecord;
 use crate::models::{TurnEndReason, TurnState};
+use crate::orchestrator::lifecycle::ProcessAfterTurn;
 
 const PROVIDER_REFUSAL_FAILOVER_OWED_SECS: i64 = 120;
+const PROVIDER_REFUSAL_EXIT_REASON: &str = "provider_refusal";
 const MAX_REFUSAL_CHAIN_HOPS: usize = 32;
 
 pub(crate) fn is_eligible_for_refusal_failover(job: &DbJob) -> bool {
@@ -102,7 +104,7 @@ pub(crate) fn refusal_continuation_note(
     refusal: &ProviderRefusal,
 ) -> String {
     format!(
-        "The previous provider ({refused_provider}) refused this turn ({}). Continue from the conversation digest above without repeating tool calls that have already completed.",
+        "The previous provider ({refused_provider}) refused this turn ({}). Its response was cut off. A step in it with no recorded result may or may not have taken effect, so check before repeating it. Complete the interrupted request now, continuing from the conversation digest above without repeating tool calls that have already completed.",
         refusal.kind.summary()
     )
 }
@@ -325,15 +327,29 @@ pub enum PrepareOutcome {
     Ready(Box<PreparedRefusalFailover>),
 }
 
+#[derive(Clone, Copy)]
+pub struct RefusedTurn<'a> {
+    pub run_id: &'a str,
+    pub session_id: Option<&'a str>,
+    pub provider: &'a str,
+    pub owner: &'a ProcessTurnOwner,
+    pub refusal: &'a ProviderRefusal,
+    pub process: ProcessAfterTurn,
+}
+
 pub fn prepare_provider_refusal_failover(
     orch: &Orchestrator,
     run_db_ref: &Arc<LocalDb>,
-    run_id: &str,
-    session_id: Option<&str>,
-    refused_provider: &str,
-    owner: &ProcessTurnOwner,
-    refusal: &ProviderRefusal,
+    refused: RefusedTurn<'_>,
 ) -> PrepareOutcome {
+    let RefusedTurn {
+        run_id,
+        session_id,
+        provider: refused_provider,
+        owner,
+        refusal,
+        process,
+    } = refused;
     if owner.run_id() != run_id || !orch.process_state.is_turn_owner_current(owner) {
         return PrepareOutcome::NotEligible;
     }
@@ -356,24 +372,42 @@ pub fn prepare_provider_refusal_failover(
         }
     };
 
-    let released = crate::orchestrator::lifecycle::release_owned_completion(
-        orch,
-        owner.process_identity(),
-        Some(owner),
-        Some((TurnState::Failed, Some(TurnEndReason::ProviderFailure))),
-        crate::orchestrator::lifecycle::FailureOwner::AutomaticRetry(
-            cairn_db::stored_status::notifications::OwedRecovery {
-                by: cairn_db::stored_status::notifications::RecoveryOwner::ProviderRefusalFailover,
-                within_secs: PROVIDER_REFUSAL_FAILOVER_OWED_SECS,
-            },
-        ),
+    let failure_owner = crate::orchestrator::lifecycle::FailureOwner::AutomaticRetry(
+        cairn_db::stored_status::notifications::OwedRecovery {
+            by: cairn_db::stored_status::notifications::RecoveryOwner::ProviderRefusalFailover,
+            within_secs: PROVIDER_REFUSAL_FAILOVER_OWED_SECS,
+        },
     );
-    if !released {
-        return PrepareOutcome::NotEligible;
+    match process {
+        ProcessAfterTurn::Stopped => {
+            use crate::orchestrator::lifecycle::{stop_process_then_fail_turn, StoppedTurn};
+            match stop_process_then_fail_turn(
+                orch,
+                owner,
+                TurnEndReason::ProviderFailure,
+                failure_owner,
+                PROVIDER_REFUSAL_EXIT_REASON,
+            ) {
+                StoppedTurn::Failed => {}
+                StoppedTurn::KeptByProcess => return PrepareOutcome::NotEligible,
+                StoppedTurn::RunCrashed => return PrepareOutcome::SettledWithoutLaunch,
+            }
+        }
+        ProcessAfterTurn::Kept => {
+            if !crate::orchestrator::lifecycle::release_owned_completion(
+                orch,
+                owner.process_identity(),
+                Some(owner),
+                Some((TurnState::Failed, Some(TurnEndReason::ProviderFailure))),
+                failure_owner,
+            ) {
+                return PrepareOutcome::NotEligible;
+            }
+        }
     }
     let _ = orch.services.emitter.emit(
         "run-turn-completed",
-        serde_json::json!({"run_id": run_id, "is_warm": true}),
+        serde_json::json!({"run_id": run_id, "is_warm": orch.process_state.is_warm(run_id)}),
     );
 
     let delegated = plan.job.parent_job_id.is_some();
@@ -476,21 +510,15 @@ pub fn prepare_provider_refusal_failover(
 pub fn handle_provider_refusal(
     orch: &Orchestrator,
     run_db_ref: &Arc<LocalDb>,
-    run_id: &str,
-    session_id: Option<&str>,
-    refused_provider: &str,
-    owner: &ProcessTurnOwner,
-    refusal: &ProviderRefusal,
+    refused: RefusedTurn<'_>,
 ) -> bool {
-    let prepared = match prepare_provider_refusal_failover(
-        orch,
-        run_db_ref,
+    let RefusedTurn {
         run_id,
         session_id,
-        refused_provider,
-        owner,
         refusal,
-    ) {
+        ..
+    } = refused;
+    let prepared = match prepare_provider_refusal_failover(orch, run_db_ref, refused) {
         PrepareOutcome::NotEligible => return false,
         PrepareOutcome::SettledWithoutLaunch => return true,
         PrepareOutcome::Ready(prepared) => prepared,

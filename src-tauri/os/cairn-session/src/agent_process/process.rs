@@ -1934,6 +1934,32 @@ impl AgentProcessState {
         handle.is_some_and(Self::stop_removed_handle)
     }
 
+    // WHY: the process stays registered throughout, so one whose exit cannot be confirmed keeps its
+    // generation and its turn, and everything that tracks it still can.
+    pub fn end_process_confirmed(&self, identity: &ProcessIdentity) -> bool {
+        let child = {
+            let Ok(processes) = self.processes.lock() else {
+                return false;
+            };
+            if processes.generations.get(&identity.run_id) != Some(&identity.generation) {
+                return false;
+            }
+            let Some(handle) = processes.get(&identity.run_id) else {
+                return false;
+            };
+            handle.child.clone()
+        };
+        let Ok(mut child) = child.lock() else {
+            return false;
+        };
+        let Some(child) = child.as_mut() else {
+            return true;
+        };
+        graceful_stop(child.as_mut());
+        matches!(child.try_wait(), Ok(Some(_)))
+            || cairn_platform::services::process::kill_and_reap(child.as_mut(), KILL_REAP_BOUND)
+    }
+
     // WHY: the captured admission obligation must be durable before this rollback.
     pub fn stop_failed_launch(&self, identity: &ProcessIdentity, turn_id: &str) -> bool {
         let handle = {
@@ -2060,7 +2086,6 @@ impl Default for AgentProcessState {
 }
 
 // WHY: SIGKILL cannot be caught, so this bounds only the kernel's reap latency.
-#[cfg(unix)]
 const KILL_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
 
 // WHY: the SIGKILL fallback waits for the reap, so a caller confirming the exit
@@ -2191,6 +2216,49 @@ mod tests {
             sigterms_attempted_while_stopping(i32::MAX as u32),
             [i32::MAX]
         );
+    }
+
+    #[test]
+    fn a_process_ends_only_once_its_exit_is_confirmed_and_otherwise_keeps_its_turn() {
+        struct Child {
+            reaps: bool,
+            killed: bool,
+        }
+        impl ChildProcess for Child {
+            fn id(&self) -> u32 {
+                0
+            }
+            fn take_stdout(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+                None
+            }
+            fn take_stderr(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+                None
+            }
+            fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
+                None
+            }
+            fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                Ok((self.killed && self.reaps).then(std::process::ExitStatus::default))
+            }
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.killed = true;
+                Ok(())
+            }
+        }
+        for reaps in [true, false] {
+            let state = AgentProcessState::default();
+            let handle = RunHandle::test_handle(None, None);
+            *handle.child.lock().unwrap() = Some(Box::new(Child {
+                reaps,
+                killed: false,
+            }));
+            state.register_process("run-1".into(), handle).unwrap();
+            state.set_current_turn_id("run-1", Some("turn-1"));
+            let identity = state.capture_process_identity("run-1").unwrap();
+            let owner = state.capture_turn_owner_for_identity(&identity).unwrap();
+            assert_eq!(state.end_process_confirmed(&identity), reaps);
+            assert!(state.is_turn_owner_current(&owner));
+        }
     }
 
     #[test]

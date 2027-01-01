@@ -141,6 +141,82 @@ pub(crate) fn stop_process_if_idle(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoppedTurn {
+    KeptByProcess,
+    Failed,
+    RunCrashed,
+}
+
+// WHY: a CLI can keep working on a refused request by itself, so its process must be gone before
+// another provider takes the turn; when it cannot be stopped, it keeps the turn.
+pub(crate) fn stop_process_then_fail_turn(
+    orch: &Orchestrator,
+    owner: &ProcessTurnOwner,
+    reason: TurnEndReason,
+    failure_owner: FailureOwner,
+    exit_reason: &str,
+) -> StoppedTurn {
+    let run_id = owner.run_id();
+    let turn_id = owner.turn_id();
+    let launch_lock = job_id_for_run(orch, run_id).map(|job_id| orch.job_launch_lock(&job_id));
+    let launch_guard = launch_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    if host_shutdown_in_progress(orch, run_id)
+        || orch.has_terminal_completion_claim(run_id)
+        || !orch.process_state.is_turn_owner_current(owner)
+        || turn_state(orch, turn_id).as_deref() != Some("running")
+        || orch
+            .resolution_responses
+            .lock()
+            .unwrap()
+            .contains_key(run_id)
+    {
+        return StoppedTurn::KeptByProcess;
+    }
+    if !orch
+        .process_state
+        .end_process_confirmed(owner.process_identity())
+    {
+        log::error!("Process of run {run_id} did not confirm its exit and keeps turn {turn_id}");
+        return StoppedTurn::KeptByProcess;
+    }
+    if release_process_admission(orch, run_id) {
+        orch.process_state.stop_and_remove(run_id);
+    } else {
+        // WHY: the process is dead whether or not its admission release could be written. Its handle
+        // holds the claim, so it stays registered, idle and closed to resumes, until the reader's
+        // end or the next resume writes the release.
+        orch.process_state.mark_retiring(run_id);
+        orch.process_state.transition_to_warm_if_owned(owner);
+    }
+    let settle = || {
+        settle_turn_outcome(
+            orch,
+            turn_id,
+            TurnState::Failed,
+            Some(reason.clone()),
+            failure_owner,
+        )
+    };
+    let change = match settle().or_else(|_| settle()) {
+        Ok(change) => change,
+        Err(error) => {
+            drop(launch_guard);
+            log::error!("Cannot settle turn {turn_id} after stopping its process: {error}");
+            finalize_run(orch, run_id, RunStatus::Crashed);
+            return StoppedTurn::RunCrashed;
+        }
+    };
+    // WHY: answered under the launch lock, so no resume can build its digest before the answers.
+    super::settle_calls_cut_off_by_process_end(orch, run_id, turn_id, exit_reason);
+    drop(launch_guard);
+    tell_turn_settled(orch, run_id, turn_id);
+    let _ = orch.services.emitter.emit("db-change", change);
+    StoppedTurn::Failed
+}
+
 pub(super) fn release_running_turn(
     orch: &Orchestrator,
     owner: &ProcessTurnOwner,

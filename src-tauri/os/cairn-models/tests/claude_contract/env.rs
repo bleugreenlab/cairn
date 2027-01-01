@@ -127,6 +127,7 @@ pub enum Surface {
     UnsolicitedControlRequest,
     Egress,
     SettingsDropped,
+    RefusalRetryRenamed,
     AllowlistDropped,
     PermissionModeChanged,
 }
@@ -148,6 +149,7 @@ impl Surface {
             Self::UnsolicitedControlRequest => "unsolicited-control-request",
             Self::Egress => "egress",
             Self::SettingsDropped => "settings-dropped",
+            Self::RefusalRetryRenamed => "refusal-retry-renamed",
             Self::AllowlistDropped => "allowlist-dropped",
             Self::PermissionModeChanged => "permission-mode-changed",
         }

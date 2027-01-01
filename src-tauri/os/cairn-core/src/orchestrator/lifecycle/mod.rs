@@ -68,7 +68,7 @@ pub(crate) use dead_air::sweep_dead_air;
 pub use finalize::ProcessAfterTurn;
 pub(crate) use finalize::{
     end_session_after_refused_handoff, stop_process_if_idle, stop_process_launch_locked,
-    EndedHandoff, HANDOFF_RELEASE_WAIT,
+    stop_process_then_fail_turn, EndedHandoff, StoppedTurn, HANDOFF_RELEASE_WAIT,
 };
 pub use finalize::{fail_run, finalize_run, transition_to_warm_state, warm_provider_held_run};
 pub use finalize::{

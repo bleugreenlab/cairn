@@ -65,6 +65,9 @@ function stdout(line: string): string[] {
         }
       }
       break;
+    case "refusal-retry-renamed":
+      if (event.type === "user") rename(event, "refusal_retry", "refusalRetry");
+      break;
     case "tool-result-renamed":
       if (event.type === "user" && Array.isArray(event.message?.content)) {
         for (const block of event.message.content) {
