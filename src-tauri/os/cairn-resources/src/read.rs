@@ -4996,6 +4996,10 @@ async fn render_resource_body(
                 read_project_settings(orch, &project).await
             }
         }).await?,
+        CairnResource::ProjectSettingsSection { project, section } => off_frame(|| async move {
+            let json = resource_json_format(&params, "project settings section", &[])?;
+            super::settings::read_project_section(orch, &project, section, json).await
+        }).await?,
         CairnResource::ProjectPreferences { project } => off_frame(|| async move {
             if let Some(param) = params
                 .iter()

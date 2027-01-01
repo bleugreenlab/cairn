@@ -415,24 +415,37 @@ pub(crate) fn provider_named(provider: &str) -> Result<ConversationProvider, Str
     })
 }
 
+pub(crate) struct TransportStatus {
+    pub line: String,
+    pub problem: Option<String>,
+}
+
 pub(crate) async fn transport_status(
     orch: &Orchestrator,
     provider: ConversationProvider,
     destination: &crate::operator::Destination,
-) -> String {
+) -> TransportStatus {
     let status = runtime_status(orch, provider.id()).await;
-    let configuration = if !destination.enabled {
-        "disabled"
+    let unusable = if !destination.enabled {
+        Some("disabled")
     } else if destination.address.is_err() {
-        "no valid operator destination"
+        Some("no valid operator destination")
     } else {
-        "operator destination configured"
+        None
     };
+    let configuration = unusable.unwrap_or("operator destination configured");
     let health = health_line(status.state, status.detail.as_deref());
-    match status.last_send_error {
+    let problem = match (unusable, status.state) {
+        (Some(reason), _) => Some(format!("not ready: {reason}")),
+        (None, "bridgeUp") => None,
+        (None, "degraded") => Some(health.clone()),
+        (None, _) => Some(format!("not ready: {health}")),
+    };
+    let line = match status.last_send_error {
         Some(error) => format!("{configuration}; {health}; last send failed: {error}"),
         None => format!("{configuration}; {health}"),
-    }
+    };
+    TransportStatus { line, problem }
 }
 
 pub async fn render_channels(
@@ -453,7 +466,7 @@ pub async fn render_channels(
     );
     for provider in ConversationProvider::ALL {
         let destination = crate::operator::destination(orch, provider);
-        let status = transport_status(orch, provider, &destination).await;
+        let status = transport_status(orch, provider, &destination).await.line;
         out.push_str(&format!(
             "\n## {}\n\n- conversations: {}\n- operator: cairn://operator/{}\n- status: {status}\n",
             provider.display_name(),

@@ -1218,7 +1218,7 @@ pub(crate) const SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY: KeySpec = KeySpec:
 pub(crate) const SETTINGS_CHANNELS: KeySpec = KeySpec::new(
     "channels",
     KeyType::Object,
-    "draft {app?, imessage?, telegram?}; token changes use set/replace/delete intents, not token values",
+    "draft {imessage?, telegram?, preferredTransport?: imessage | telegram | null}; token changes use set/replace/delete intents, not token values",
 );
 pub(crate) const SETTINGS_UPDATES: KeySpec = KeySpec::new(
     "updates",

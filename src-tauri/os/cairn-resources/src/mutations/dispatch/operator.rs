@@ -258,6 +258,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_operator_page_names_the_transport_its_reader_should_use() {
+        use cairn_core::channels::preferred_transport::save_as_operator;
+        use cairn_core::channels::ConversationProvider::{IMessage, Telegram};
+        use cairn_core::internal::resource_support::paging::ReadLimits;
+
+        cairn_core::security::secret_store::open_for_test();
+        let orch = orchestrator().await;
+        let db = &orch.db.local;
+        db.execute_script(
+            "INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES ('q','w','Q','elsewhere','/tmp/q',1,1);
+             INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
+             VALUES ('preferred-elsewhere', 'q', 'general', 'active', 1, 1);
+             INSERT INTO thread_intent(thread_id, id) VALUES ('preferred-elsewhere', 1);",
+        )
+        .await
+        .unwrap();
+        let session = cairn_core::threads::ensure_thread_session(db, "preferred-elsewhere")
+            .await
+            .unwrap();
+        db.execute_script(format!(
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('r-elsewhere', 'q', '{session}', 'live', 1, 1);"
+        ))
+        .await
+        .unwrap();
+        let line = |run: Option<&'static str>| {
+            let orch = orch.clone();
+            async move {
+                let page = match run {
+                    Some(run) => {
+                        let reader = request(Some(run));
+                        let limits = ReadLimits::for_request(&reader);
+                        crate::operator::render_operator(&orch, &reader, &[], limits).await
+                    }
+                    None => crate::channels::operator_read(&orch, "cairn://operator").await,
+                }
+                .unwrap();
+                page.lines()
+                    .find(|line| line.starts_with("- preferred transport:"))
+                    .unwrap_or_else(|| panic!("{page}"))
+                    .to_string()
+            }
+        };
+        for reader in [None, Some("r-live")] {
+            assert_eq!(line(reader).await, "- preferred transport: none set");
+        }
+
+        save_as_operator(&orch, None, Some(IMessage)).await.unwrap();
+        save_as_operator(&orch, Some("p"), Some(Telegram))
+            .await
+            .unwrap();
+        let default =
+            "- preferred transport: iMessage · cairn://operator/imessage · workspace default";
+        let own = "- preferred transport: Telegram · cairn://operator/telegram · project override";
+        for (reader, expected) in [
+            (None, default),
+            (Some("r-elsewhere"), default),
+            (Some("r-live"), own),
+        ] {
+            assert_eq!(
+                line(reader).await,
+                format!("{expected} · not ready: dead: channel is not running")
+            );
+        }
+
+        for (telegram, problem) in [
+            ("enabled: false\n    chatId: '-100'", "disabled"),
+            ("enabled: true", "no valid operator destination"),
+        ] {
+            std::fs::write(
+                cairn_core::config::settings::get_settings_path(&orch.config_dir),
+                format!(
+                    "channels:\n  imessage:\n    enabled: true\n    to: '+15551234567'\n  telegram:\n    {telegram}\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                line(Some("r-live")).await,
+                format!("{own} · not ready: {problem}")
+            );
+            assert!(send(&orch, "cairn://operator/imessage", "still here")
+                .await
+                .unwrap()
+                .starts_with("Queued message "));
+        }
+    }
+
+    #[tokio::test]
     async fn direct_appends_queue_plain_text_without_purpose_settings() {
         let orch = orchestrator().await;
         let content = "x".repeat(500);

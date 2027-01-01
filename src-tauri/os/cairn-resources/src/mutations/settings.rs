@@ -55,6 +55,22 @@ const CONTROL_KEYS: &[&str] = &["expectedRevision"];
 
 pub(crate) const SECTION_KEYS: &[&str] = &["keybinds"];
 
+pub(super) async fn propose_draft(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    request: &cairn_core::internal::callback::types::McpCallbackRequest,
+    draft: &cairn_common::blocking_append::SettingsPatchDraft<'_>,
+    dry_run: bool,
+) -> Result<Option<cairn_common::requests::FiledOperatorRequest>, String> {
+    use cairn_core::operator_requests::settings_change::{propose, propose_for_project};
+    let (section, payload) = (draft.section, draft.payload);
+    match &draft.project {
+        Some(project) => {
+            propose_for_project(orch, request, project, section, payload, dry_run).await
+        }
+        None => propose(orch, request, section, payload, dry_run).await,
+    }
+}
+
 pub(super) fn whole_document_draft_section(key: &str) -> Option<cairn_uri::SettingsSection> {
     cairn_uri::SettingsSection::parse(key).filter(|section| {
         let adapter = cairn_common::requests::SectionAdapter::from(*section);

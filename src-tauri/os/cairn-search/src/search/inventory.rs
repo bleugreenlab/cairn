@@ -255,7 +255,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Mcp
         | ResourceKind::Settings
         | ResourceKind::SettingsSection
-        | ResourceKind::ProjectSettings => NotIndexed(LIVE_STATE),
+        | ResourceKind::ProjectSettings
+        | ResourceKind::ProjectSettingsSection => NotIndexed(LIVE_STATE),
         ResourceKind::ProjectMetric => NotIndexed(
             "Readings are numbers read live; what a metric measures is written in its issue and thread, which are indexed.",
         ),

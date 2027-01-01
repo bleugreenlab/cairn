@@ -530,6 +530,19 @@ fn parses_and_roundtrips_settings_family() {
         parse_uri("cairn://p/cairn/settings").map(|r| r.kind()),
         Some(ResourceKind::ProjectSettings)
     );
+
+    let section = parse_uri("cairn://p/CAIRN/settings/channels").unwrap();
+    assert_eq!(
+        section,
+        CairnResource::ProjectSettingsSection {
+            project: "cairn".to_string(),
+            section: crate::SettingsSection::Channels,
+        }
+    );
+    assert_eq!(section.to_uri(), "cairn://p/cairn/settings/channels");
+    assert_eq!(section.project(), Some("cairn"));
+    assert_eq!(section.issue_number(), None);
+    assert_eq!(parse_uri("cairn://p/cairn/settings/storage"), None);
 }
 
 #[test]

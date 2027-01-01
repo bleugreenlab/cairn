@@ -2023,6 +2023,7 @@ pub(super) async fn read_project_settings(
     } else {
         out.push_str("- upstream: not registered\n");
     }
+    out.push_str(&super::settings::preferred_transport_line(orch, &lookup).await?);
 
     let live = context.live_config(&orch.config_dir);
     if let Ok(live) = &live {

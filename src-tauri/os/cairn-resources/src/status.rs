@@ -325,6 +325,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::Settings
         | K::SettingsSection
         | K::ProjectSettings
+        | K::ProjectSettingsSection
         | K::ProjectPreferences => StatusSource::Unavailable(UnavailableReason::NotImplemented),
     }
 }

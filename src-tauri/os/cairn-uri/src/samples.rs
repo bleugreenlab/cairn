@@ -248,6 +248,7 @@ resource_samples! {
     Project { project: project() } => Parser,
     Projects {} => Parser,
     ProjectSettings { project: project() } => Parser,
+    ProjectSettingsSection { project: project(), section: crate::SettingsSection::PROJECT[0] } => Parser,
     ProjectPreferences { project: project() } => Parser,
     ProjectIssues { project: project() } => Parser,
     ProjectThreads { project: project() } => Parser,

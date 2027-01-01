@@ -86,6 +86,14 @@ impl SettingsSection {
         Self::UnfencedExecutors,
     ];
 
+    pub const PROJECT: [Self; 1] = [Self::Channels];
+
+    pub fn parse_project(segment: &str) -> Option<Self> {
+        Self::PROJECT
+            .into_iter()
+            .find(|section| section.as_str() == segment)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MaxThinkingTokens => "maxThinkingTokens",

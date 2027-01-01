@@ -20,24 +20,36 @@ pub fn settings_filing_waits(payload: &Value) -> Result<bool, String> {
     }
 }
 
+pub struct SettingsPatchDraft<'a> {
+    pub project: Option<String>,
+    pub section: cairn_uri::SettingsSection,
+    pub payload: &'a Value,
+}
+
 pub fn settings_patch_draft<'a>(
     resource: &CairnResource,
     payload: &'a Value,
-) -> Option<(cairn_uri::SettingsSection, &'a Value)> {
-    match resource {
-        CairnResource::SettingsSection { section }
-            if crate::requests::SectionAdapter::from(*section).files_draft() =>
-        {
-            Some((*section, payload))
+) -> Option<SettingsPatchDraft<'a>> {
+    let (project, section) = match resource {
+        CairnResource::SettingsSection { section } => (None, *section),
+        CairnResource::ProjectSettingsSection { project, section } => {
+            (Some(project.clone()), *section)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    crate::requests::SectionAdapter::from(section)
+        .files_draft()
+        .then_some(SettingsPatchDraft {
+            project,
+            section,
+            payload,
+        })
 }
 
 pub fn waiting_settings_patch(target: &str, payload: Option<&Value>) -> bool {
-    parse_uri(target)
+    parse_uri(&stand_in_canonical(target))
         .and_then(|resource| settings_patch_draft(&resource, payload?))
-        .is_some_and(|(_, draft)| settings_filing_waits(draft) == Ok(true))
+        .is_some_and(|draft| settings_filing_waits(draft.payload) == Ok(true))
 }
 
 pub fn blocking_append_kind(
@@ -141,6 +153,8 @@ mod tests {
         for (target, value) in [
             ("cairn://settings/storage", json!({})),
             ("cairn://settings/github", json!({"connect": true})),
+            ("cairn://p/cairn/settings/channels", json!({})),
+            ("cairn:@/settings/channels", json!({})),
         ] {
             for (extra, waits) in [(json!({}), true), (json!({"wait": false}), false)] {
                 let mut payload = extra;

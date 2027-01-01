@@ -73,14 +73,26 @@ pub(crate) async fn run_blocking_group(
             if changes[index].mode == cairn_common::contract::ChangeMode::Patch {
                 use cairn_core::operator_requests::{settings_change, wait};
 
-                let Some((section, draft)) =
-                    parse_uri(&changes[index].target).and_then(|resource| {
-                        cairn_common::blocking_append::settings_patch_draft(&resource, payload)
-                    })
-                else {
+                let Some(draft) = parse_uri(&changes[index].target).and_then(|resource| {
+                    cairn_common::blocking_append::settings_patch_draft(&resource, payload)
+                }) else {
                     return BlockingGroupOutcome::refuse_all(indices, "Expected a settings draft");
                 };
-                match settings_change::apply_with_grant(orch, request, section, draft, None).await {
+                let section = draft.section;
+                let granted = match draft.project {
+                    Some(_) => Ok(false),
+                    None => {
+                        settings_change::apply_with_grant(
+                            orch,
+                            request,
+                            section,
+                            draft.payload,
+                            None,
+                        )
+                        .await
+                    }
+                };
+                match granted {
                     Ok(false) => {}
                     Ok(true) => {
                         return BlockingGroupOutcome {
@@ -95,8 +107,7 @@ pub(crate) async fn run_blocking_group(
                     }
                     Err(error) => return BlockingGroupOutcome::refuse_all(indices, error),
                 }
-                let filed = match settings_change::propose(orch, request, section, draft, false)
-                    .await
+                let filed = match super::settings::propose_draft(orch, request, &draft, false).await
                 {
                     Ok(Some(filed)) => filed,
                     Ok(None) => return BlockingGroupOutcome::refuse_all(indices, "No draft filed"),

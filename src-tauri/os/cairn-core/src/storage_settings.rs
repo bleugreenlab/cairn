@@ -102,6 +102,8 @@ impl BackupProposal {
         };
         Ok(cairn_common::requests::SettingsChangeFacts {
             section: cairn_uri::SettingsSection::Storage,
+            project: None,
+            config_digest: None,
             value,
             diff: vec![],
             consequences: vec![],

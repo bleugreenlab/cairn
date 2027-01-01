@@ -2175,9 +2175,10 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
         current.private_dedicated_process_capacity = (value > 0).then_some(value);
     }
     if let Some(mut value) = input.channels {
-        // WHY: The cairn://channels patch owns defaultProject; a whole-block
-        // settings snapshot could otherwise restore its stale value.
+        // WHY: defaultProject and preferredTransport each have their own writer;
+        // a whole-block settings snapshot could otherwise restore a stale value.
         value.default_project = current.channels.default_project.take();
+        value.preferred_transport = current.channels.preferred_transport.take();
         value.legacy_default_thread = None;
         current.channels = value;
     }
@@ -2819,6 +2820,9 @@ mod tests {
         let channels = ChannelsConfig {
             default_project: Some("cairn".to_string()),
             legacy_default_thread: None,
+            preferred_transport: Some(
+                cairn_common::conversation_provider::ConversationProvider::IMessage,
+            ),
             imessage: IMessageChannelConfig {
                 enabled: true,
                 executor: Some("bglab-mac".to_string()),
@@ -3102,10 +3106,13 @@ mod tests {
     }
 
     #[test]
-    fn channel_default_project_survives_a_general_save_of_a_stale_snapshot() {
+    fn separately_owned_channel_fields_survive_a_general_save_of_a_stale_snapshot() {
+        use cairn_common::conversation_provider::ConversationProvider;
+
         let dir = tempfile::tempdir().unwrap();
         let mut settings = test_settings();
         settings.channels.default_project = Some("cairn".into());
+        settings.channels.preferred_transport = Some(ConversationProvider::Telegram);
         save_settings(dir.path(), &settings).unwrap();
 
         let mut snapshot = test_settings().channels;
@@ -3124,6 +3131,10 @@ mod tests {
         let channels = load_settings(dir.path()).channels;
         assert!(channels.imessage.enabled);
         assert_eq!(channels.default_project.as_deref(), Some("cairn"));
+        assert_eq!(
+            channels.preferred_transport,
+            Some(ConversationProvider::Telegram)
+        );
     }
 
     #[test]

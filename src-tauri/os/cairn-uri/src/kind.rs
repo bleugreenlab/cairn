@@ -272,6 +272,7 @@ pub enum ResourceKind {
     SettingsSection,
     Projects,
     ProjectSettings,
+    ProjectSettingsSection,
     ProjectPreferences,
 }
 
@@ -549,6 +550,7 @@ impl ResourceKind {
         ResourceKind::SettingsSection,
         ResourceKind::Projects,
         ResourceKind::ProjectSettings,
+        ResourceKind::ProjectSettingsSection,
         ResourceKind::ProjectPreferences,
     ];
 

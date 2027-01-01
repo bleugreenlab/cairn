@@ -8,6 +8,7 @@ use cairn_core::internal::resource_support::paging::ReadLimits;
 
 use crate::channels::{
     at_ms, bounded_limit, delivery_state, outbound_sender, provider_named, transport_status,
+    TransportStatus,
 };
 
 pub(crate) struct Destination {
@@ -81,6 +82,33 @@ fn presence_line(status: &OperatorPresenceStatus, now_ms: i64) -> String {
     line
 }
 
+async fn preferred_line(
+    orch: &Orchestrator,
+    home: Option<&str>,
+    transports: &[(ConversationProvider, Destination, TransportStatus)],
+) -> Result<String, String> {
+    let home = home.and_then(cairn_uri::parse_uri);
+    let project = home.as_ref().and_then(|home| home.project());
+    let Some((preferred, source)) =
+        cairn_core::channels::preferred_transport::effective(orch, project).await?
+    else {
+        return Ok("- preferred transport: none set".into());
+    };
+    let mut line = format!(
+        "- preferred transport: {} · cairn://operator/{preferred} · {}",
+        preferred.display_name(),
+        source.label()
+    );
+    let problem = transports
+        .iter()
+        .find(|(provider, ..)| *provider == preferred)
+        .and_then(|(_, _, status)| status.problem.as_deref());
+    if let Some(problem) = problem {
+        line.push_str(&format!(" · {problem}"));
+    }
+    Ok(line)
+}
+
 pub async fn render_operator(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -131,16 +159,22 @@ async fn render(
     let limit = bounded_limit(params, uri, limits, 20, 200)?;
     let home = sender_home(orch, request).await?;
     let mut out = String::from("# Operator\n\nAppend {content} to a transport address to send the operator a direct message.\n");
-    if let Some(presence) = presence {
-        out.push_str(&format!("\n{presence}\n"));
-    }
+    let mut transports = Vec::with_capacity(providers.len());
     for &provider in providers {
         let destination = destination(orch, provider);
         let status = transport_status(orch, provider, &destination).await;
+        transports.push((provider, destination, status));
+    }
+    if let Some(presence) = presence {
+        let preferred = preferred_line(orch, home.as_deref(), &transports).await?;
+        out.push_str(&format!("\n{presence}\n{preferred}\n"));
+    }
+    for (provider, destination, status) in transports {
         out.push_str(&format!(
-            "\n## {} · cairn://operator/{}\n\n- status: {status}\n",
+            "\n## {} · cairn://operator/{}\n\n- status: {}\n",
             provider.display_name(),
             provider.id(),
+            status.line,
         ));
         let Ok(address) = destination.address else {
             continue;

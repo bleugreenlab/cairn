@@ -320,6 +320,9 @@ pub fn lookup(kind: K) -> Lookup {
         K::ProjectPreferences => {
             Lookup::Computed("the preferences columns of the project's own row, by project key")
         }
+        K::ProjectSettingsSection => Lookup::Computed(
+            "the section's columns of the project's own row, by project key",
+        ),
         K::ProjectCodemap
         | K::ProjectMap
         | K::ProjectHome

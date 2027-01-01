@@ -1128,6 +1128,12 @@ async fn owned_settings_apply_the_revised_intent_at_its_reviewed_floor() {
             json!({"imessage":{"to":"+15551234568"}}),
         ),
         (
+            SettingsSection::Channels,
+            OperatorCredential,
+            json!({"preferredTransport":"imessage"}),
+            json!({"preferredTransport":"telegram"}),
+        ),
+        (
             SettingsSection::ServedApi,
             LocalUserVerification,
             json!({"bind":"127.0.0.1:45123"}),
@@ -1594,6 +1600,268 @@ async fn approving_an_unfenced_machine_covers_only_the_enrollment_that_was_propo
         "enrolled again between approval and the write"
     );
     assert!(listed().is_empty());
+}
+
+#[tokio::test]
+async fn a_project_transport_draft_changes_only_its_project_and_only_once_confirmed() {
+    use cairn_common::conversation_provider::ConversationProvider::{self, IMessage, Telegram};
+    use cairn_core::channels::preferred_transport::{save_as_operator, workspace_default};
+    use cairn_core_base::projects::preferred_transport as projects;
+
+    cairn_core::security::secret_store::open_for_test();
+    let orch = fixture().await;
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             SELECT 'other',workspace_id,'Other','other','/tmp/other',1,1 FROM projects WHERE id='project'",
+            (),
+        )
+        .await
+        .unwrap();
+    let saved = |id: &'static str| {
+        let db = orch.db.local.clone();
+        async move { projects::by_id(&db, id).await.unwrap().unwrap() }
+    };
+    let key = saved("project").await.project.key;
+    let propose = |value: Value| {
+        let (orch, key) = (orch.clone(), key.clone());
+        async move {
+            settings_change::propose_for_project(
+                &orch,
+                &callback("run"),
+                &key,
+                cairn_uri::SettingsSection::Channels,
+                &json!({"value": value, "wait": false}),
+                false,
+            )
+            .await
+            .map(|filed| filed.unwrap().request)
+        }
+    };
+    for refused in [
+        json!({"preferredTransport": "sms"}),
+        json!({"telegram": {"enabled": true}}),
+        json!({"preferredTransport": "telegram", "telegram": {"enabled": true}}),
+    ] {
+        assert!(propose(refused.clone()).await.is_err(), "{refused}");
+    }
+
+    let card = propose(json!({"preferredTransport": "telegram"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        card.target_identity,
+        format!("cairn://p/{key}/settings/channels")
+    );
+    assert_eq!(
+        card.verification_floor,
+        cairn_common::identity::VerificationLevel::OperatorCredential
+    );
+    let first_digest = settings_change::draft(card.target.as_deref())
+        .unwrap()
+        .from_digest;
+    assert_eq!(saved("project").await.preferred, None);
+
+    let revised = settings_change::revise(
+        &orch,
+        &card.id,
+        card.revision,
+        json!({"preferredTransport": "imessage"}),
+    )
+    .await
+    .unwrap();
+    let (principal, appearance) = operator();
+    let accepted = accepted(
+        accept(
+            &orch,
+            &card.id,
+            revised.revision,
+            revised.facts.unwrap().version,
+            &principal,
+            &appearance,
+        )
+        .await,
+    )
+    .unwrap();
+    dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+    let done = require_request(&orch, &card.id).await.unwrap();
+    assert_eq!(done.state, RequestState::Done, "{:?}", done.report);
+    assert_eq!(saved("project").await.preferred, Some(IMessage));
+    assert_eq!(saved("other").await.preferred, None);
+    assert_eq!(workspace_default(&orch), None);
+
+    let stale = settings_change::propose_for_project(
+        &orch,
+        &callback("run"),
+        &key,
+        cairn_uri::SettingsSection::Channels,
+        &json!({
+            "value": {"preferredTransport": "telegram"},
+            "fromDigest": first_digest,
+            "wait": false
+        }),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.contains("Settings changed"), "{stale}");
+
+    let open = propose(json!({"preferredTransport": null})).await.unwrap();
+    save_as_operator(&orch, Some("other"), Some(IMessage))
+        .await
+        .unwrap();
+    assert_eq!(
+        require_request(&orch, &open.id).await.unwrap().state,
+        RequestState::Open
+    );
+    save_as_operator(&orch, Some("project"), Some(Telegram))
+        .await
+        .unwrap();
+    let closed = require_request(&orch, &open.id).await.unwrap();
+    assert_installation_staled_settings_draft(&orch, &closed);
+    assert_eq!(saved("project").await.preferred, Some(Telegram));
+
+    let current = propose(json!({"preferredTransport": "imessage"}))
+        .await
+        .unwrap();
+    save_as_operator(&orch, Some("project"), Some(Telegram))
+        .await
+        .unwrap();
+    assert_eq!(
+        require_request(&orch, &current.id).await.unwrap().state,
+        RequestState::Open,
+        "a save that leaves the baseline current keeps its draft"
+    );
+
+    for next in [Some(Telegram), None::<ConversationProvider>] {
+        save_as_operator(&orch, None, next).await.unwrap();
+        assert_eq!(workspace_default(&orch), next);
+    }
+}
+
+#[tokio::test]
+async fn a_workspace_transport_save_closes_exactly_the_drafts_it_overtook() {
+    use cairn_common::conversation_provider::ConversationProvider::{IMessage, Telegram};
+    use cairn_core::channels::preferred_transport::{
+        close_overtaken_workspace_drafts, save_as_operator, workspace_default,
+    };
+
+    cairn_core::security::secret_store::open_for_test();
+    let orch = fixture().await;
+    let propose = |transport: &'static str| {
+        let orch = orch.clone();
+        async move {
+            settings_change::propose(
+                &orch,
+                &callback("run"),
+                cairn_uri::SettingsSection::Channels,
+                &json!({"value": {"preferredTransport": transport}, "wait": false}),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .request
+        }
+    };
+
+    let overtaken = propose("imessage").await;
+    {
+        let _locked = cairn_core::security::secret_store::break_for_test();
+        assert!(
+            settings_change::document_snapshot(&orch, cairn_uri::SettingsSection::Channels)
+                .is_err()
+        );
+        save_as_operator(&orch, None, Some(Telegram)).await.unwrap();
+    }
+    assert_eq!(workspace_default(&orch), Some(Telegram));
+    let closed = require_request(&orch, &overtaken.id).await.unwrap();
+    assert_installation_staled_settings_draft(&orch, &closed);
+
+    save_as_operator(&orch, None, Some(IMessage)).await.unwrap();
+    let current = propose("telegram").await;
+    close_overtaken_workspace_drafts(&orch, true).await.unwrap();
+    assert_eq!(
+        require_request(&orch, &current.id).await.unwrap().state,
+        RequestState::Open,
+        "an earlier save resuming its cleanup late keeps a draft on the current value"
+    );
+}
+
+#[tokio::test]
+async fn a_channel_card_filed_before_config_digests_confirms_and_closes_only_when_overtaken() {
+    use cairn_common::conversation_provider::ConversationProvider::{IMessage, Telegram};
+    use cairn_core::channels::preferred_transport::{save_as_operator, workspace_default};
+
+    cairn_core::security::secret_store::open_for_test();
+    let orch = fixture().await;
+    let earlier_card = || async {
+        let card = settings_change::propose(
+            &orch,
+            &callback("run"),
+            cairn_uri::SettingsSection::Channels,
+            &json!({"value": {"preferredTransport": "telegram"}, "wait": false}),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .request;
+        let mut draft = settings_change::draft(card.target.as_deref()).unwrap();
+        assert!(draft.config_digest.take().is_some());
+        orch.db
+            .local
+            .execute(
+                "UPDATE requests SET target=?2 WHERE id=?1",
+                (card.id.as_str(), serde_json::to_string(&draft).unwrap()),
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "DELETE FROM request_facts WHERE cohort_id=(SELECT cohort_id FROM requests WHERE id=?1)",
+                (card.id.as_str(),),
+            )
+            .await
+            .unwrap();
+        let card = require_request(&orch, &card.id).await.unwrap();
+        assert!(!card.target.as_deref().unwrap().contains("configDigest"));
+        card
+    };
+
+    let card = earlier_card().await;
+    save_as_operator(&orch, None, None).await.unwrap();
+    let card = require_request(&orch, &card.id).await.unwrap();
+    assert_eq!(card.state, RequestState::Open);
+    let (principal, appearance) = operator();
+    let accepted = accepted(
+        accept(
+            &orch,
+            &card.id,
+            card.revision,
+            card.facts.unwrap().version,
+            &principal,
+            &appearance,
+        )
+        .await,
+    )
+    .unwrap();
+    dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+    let done = require_request(&orch, &card.id).await.unwrap();
+    assert_eq!(done.state, RequestState::Done, "{:?}", done.report);
+    assert_eq!(workspace_default(&orch), Some(Telegram));
+
+    save_as_operator(&orch, None, None).await.unwrap();
+    let overtaken = earlier_card().await;
+    save_as_operator(&orch, None, Some(IMessage)).await.unwrap();
+    let closed = require_request(&orch, &overtaken.id).await.unwrap();
+    assert_installation_staled_settings_draft(&orch, &closed);
 }
 
 #[tokio::test]

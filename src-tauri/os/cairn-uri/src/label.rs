@@ -298,6 +298,9 @@ impl CairnResource {
                 in_project(project, format!("message {}", handle_label(id)))
             }
             Self::ProjectSettings { project } => in_project(project, "settings"),
+            Self::ProjectSettingsSection { project, section } => {
+                in_project(project, format!("settings / {section}"))
+            }
             Self::ProjectPreferences { project } => in_project(project, "preferences"),
             Self::ProjectIssues { project } => in_project(project, "issues"),
             Self::ProjectThreads { project } => in_project(project, "threads"),

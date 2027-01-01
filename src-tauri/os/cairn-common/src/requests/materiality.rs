@@ -551,6 +551,16 @@ fn settings_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
         &from.section,
         &to.section,
     );
+    // WHY: a device signature covers every entry walked here, so a workspace draft
+    // keeps the exact bytes it had before a draft could name a project.
+    if from.project.is_some() || to.project.is_some() {
+        w.typed(
+            FactField::SettingsTarget,
+            "document.project",
+            &from.project,
+            &to.project,
+        );
+    }
     w.typed(
         FactField::SettingsValue,
         "document.value",

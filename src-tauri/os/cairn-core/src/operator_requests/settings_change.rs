@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cairn_common::requests::{
-    RequestAcceptance, RequestAttemptOutcome, SectionAdapter, SettingsChangeFacts,
+    RequestAcceptance, RequestAttemptOutcome, SectionAdapter, SettingsChangeFacts, SettingsProject,
 };
 use cairn_uri::SettingsSection;
 use serde_json::{json, Value};
@@ -11,9 +11,12 @@ use crate::orchestrator::served_api::listener;
 
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::AcceptedRequestContext;
+use crate::channels::preferred_transport;
 use crate::internal::orchestrator::Orchestrator;
 use crate::orchestrator::identity::PublishFailure;
 use crate::storage_settings::{self, BackupProposal};
+
+mod project;
 
 pub(crate) async fn close_stale_document_drafts(orch: &Orchestrator) -> Result<(), String> {
     use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
@@ -42,7 +45,7 @@ pub(crate) async fn close_stale_document_drafts(orch: &Orchestrator) -> Result<(
         .collect();
     for section in sections {
         let (_, digest) = document_snapshot(orch, section)?;
-        let address = format!("cairn://settings/{}", section.as_str());
+        let address = cairn_common::requests::settings_address(None, section);
         close_stale_settings_drafts(orch, workspace, &address, &digest).await?;
     }
     super::delivery::kick();
@@ -395,6 +398,8 @@ impl DocumentProposal {
         };
         SettingsChangeFacts {
             section: self.section,
+            project: None,
+            config_digest: None,
             value: self.value,
             diff: self.diff,
             consequences: vec![],
@@ -1232,6 +1237,8 @@ fn account_proposed_facts(
     }
     Ok(SettingsChangeFacts {
         section: SettingsSection::Accounts,
+        project: None,
+        config_digest: None,
         value: serde_json::to_value(&proposal).map_err(|error| error.to_string())?,
         summary: format!("{} changes to provider accounts", diff.len()),
         diff,
@@ -1248,6 +1255,7 @@ fn account_proposed_facts(
 
 async fn proposed_facts(
     orch: &Orchestrator,
+    project: Option<&SettingsProject>,
     section: SettingsSection,
     value: Value,
     from_digest: Option<&str>,
@@ -1255,6 +1263,10 @@ async fn proposed_facts(
 ) -> Result<SettingsChangeFacts, String> {
     use crate::orchestrator::owned_workspace_settings::{self, WorkspacePreview};
     use cairn_common::requests::{SettingsValueChange, SettingsValueChangeKind};
+
+    if let Some(project) = project {
+        return project::facts(orch, project, section, value, from_digest, revision).await;
+    }
 
     let adapter = SectionAdapter::from(section);
     if adapter.is_owned()
@@ -1274,6 +1286,8 @@ async fn proposed_facts(
                  requires_luv,
                  summary: &str| SettingsChangeFacts {
         section,
+        project: None,
+        config_digest: None,
         value,
         from_digest,
         summary: summary.into(),
@@ -1390,15 +1404,18 @@ async fn proposed_facts(
         SectionAdapter::Channels => {
             let candidate =
                 crate::channels::settings::SettingsCandidate::load(orch, value, from_digest)?;
-            Ok(facts(
-                candidate.value,
-                candidate.from_digest,
-                rows(candidate.diff),
-                candidate.consequences,
-                candidate.secret_slots,
-                candidate.requires_luv,
-                "Update channel settings",
-            ))
+            Ok(SettingsChangeFacts {
+                config_digest: Some(candidate.config_digest),
+                ..facts(
+                    candidate.value,
+                    candidate.from_digest,
+                    rows(candidate.diff),
+                    candidate.consequences,
+                    candidate.secret_slots,
+                    candidate.requires_luv,
+                    "Update channel settings",
+                )
+            })
         }
         SectionAdapter::BuildServices => {
             let preview = owned_workspace_settings::preview_build(orch, &value, from_digest)?;
@@ -1479,6 +1496,7 @@ pub async fn preview_owned_patch(
     }
     proposed_facts(
         orch,
+        None,
         section,
         value,
         Some(digest),
@@ -1600,7 +1618,28 @@ pub async fn propose_against(
     dry_run: bool,
     from_digest: Option<&str>,
 ) -> Result<Option<cairn_common::requests::FiledOperatorRequest>, String> {
-    let input = prepare_draft(orch, request, section, payload, from_digest).await?;
+    let input = prepare_draft(orch, request, None, section, payload, from_digest).await?;
+    file_draft(orch, input, dry_run).await
+}
+
+pub async fn propose_for_project(
+    orch: &Orchestrator,
+    request: &cairn_common::protocol::CallbackRequest,
+    project: &str,
+    section: SettingsSection,
+    payload: &Value,
+    dry_run: bool,
+) -> Result<Option<cairn_common::requests::FiledOperatorRequest>, String> {
+    let project = preferred_transport::by_key(orch, project).await?.project;
+    let input = prepare_draft(orch, request, Some(&project), section, payload, None).await?;
+    file_draft(orch, input, dry_run).await
+}
+
+async fn file_draft(
+    orch: &Orchestrator,
+    input: cairn_db::storage::requests::NormalizedRequest,
+    dry_run: bool,
+) -> Result<Option<cairn_common::requests::FiledOperatorRequest>, String> {
     if dry_run {
         return Ok(None);
     }
@@ -1616,6 +1655,7 @@ pub async fn propose_against(
 async fn prepare_draft(
     orch: &Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
+    project: Option<&SettingsProject>,
     section: SettingsSection,
     payload: &Value,
     from_digest: Option<&str>,
@@ -1652,6 +1692,7 @@ async fn prepare_draft(
     let origin = super::origin(orch, request).await?;
     let facts = proposed_facts(
         orch,
+        project,
         section,
         value,
         from_digest,
@@ -1688,7 +1729,7 @@ async fn prepare_draft(
         workspace_id: crate::authorization::WORKSPACE_ID.into(),
         kind: RequestKind::SettingsChange,
         target: Some(target),
-        target_identity: format!("cairn://settings/{}", section.as_str()),
+        target_identity: facts.address(),
         coalescing_key: None,
         contribution,
     })
@@ -1702,7 +1743,7 @@ pub async fn propose_batch(
 ) -> Result<Vec<cairn_common::requests::FiledOperatorRequest>, String> {
     let mut inputs = Vec::with_capacity(drafts.len());
     for (section, payload, digest) in drafts {
-        let input = prepare_draft(orch, request, *section, payload, Some(digest)).await?;
+        let input = prepare_draft(orch, request, None, *section, payload, Some(digest)).await?;
         if input.contribution.answered_by_call {
             return Err("To wait for confirmation, write to the section address".into());
         }
@@ -1772,6 +1813,7 @@ pub async fn revise(
     } else {
         proposed_facts(
             orch,
+            prior.project.as_ref(),
             prior.section,
             value,
             Some(&prior.from_digest),
@@ -1791,8 +1833,9 @@ async fn validate_facts(orch: &Orchestrator, facts: &SettingsChangeFacts) -> Res
     if SectionAdapter::from(facts.section) == SectionAdapter::Storage {
         return BackupProposal::from_facts(orch, facts).await.map(drop);
     }
-    let current = proposed_facts(
+    let mut current = proposed_facts(
         orch,
+        facts.project.as_ref(),
         facts.section,
         facts.value.clone(),
         Some(&facts.from_digest),
@@ -1804,6 +1847,11 @@ async fn validate_facts(orch: &Orchestrator, facts: &SettingsChangeFacts) -> Res
         },
     )
     .await?;
+    // WHY: a draft filed by an earlier version has no `config_digest`; `from_digest` already
+    // proved its baseline, so the missing cleanup field must not refuse the operator.
+    if facts.config_digest.is_none() {
+        current.config_digest = None;
+    }
     if current != *facts {
         return Err("The reviewed draft differs from the validated workspace preference".into());
     }
@@ -2120,6 +2168,15 @@ impl RequestConsumer for SettingsChangeConsumer {
         let mut channel_outcome = None;
         let result = async {
             context.recheck(orch).await?;
+            if let Some(project) = &frozen.project {
+                return preferred_transport::apply_draft(
+                    orch,
+                    project,
+                    &frozen.value,
+                    &frozen.from_digest,
+                )
+                .await;
+            }
             let attribution = json!({
                 "requestId": acceptance.request_ids.first(),
                 "attemptId": acceptance.attempt_id,
@@ -2355,6 +2412,8 @@ mod accounts_tests {
         });
         let facts = SettingsChangeFacts {
             section: SettingsSection::Accounts,
+            project: None,
+            config_digest: None,
             value,
             summary: "Add accounts".into(),
             diff: vec![],

@@ -187,6 +187,13 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
             let (section,): (cairn_uri::SettingsSection,) = serde_json::from_str(args).ok()?;
             CairnResource::SettingsSection { section }
         }
+        "project-settings-section" => {
+            let (project, section): (String, String) = serde_json::from_str(args).ok()?;
+            CairnResource::ProjectSettingsSection {
+                project: canonical_project(project),
+                section: cairn_uri::SettingsSection::parse_project(&section)?,
+            }
+        }
         "library" => {
             let (kind, project, name): (String, Option<String>, Option<String>) =
                 serde_json::from_str(args).ok()?;

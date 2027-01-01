@@ -1,5 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+use cairn_common::conversation_provider::ConversationProvider;
 use cairn_common::logging::LogLevel;
 
 use super::common::{MergeType, ThinkingDisplayMode, TranscriptDensity, TranscriptTextSize};
@@ -40,6 +41,8 @@ pub struct ChannelsConfig {
     // once to convert and never written back.
     #[serde(default, rename = "defaultThread", skip_serializing)]
     pub legacy_default_thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_transport: Option<ConversationProvider>,
     #[serde(default)]
     pub imessage: IMessageChannelConfig,
     #[serde(default)]

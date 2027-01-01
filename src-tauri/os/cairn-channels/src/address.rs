@@ -1,49 +1,8 @@
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::{error::Error, fmt, str::FromStr};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ConversationProvider {
-    IMessage,
-    Telegram,
-}
-
-impl ConversationProvider {
-    pub const ALL: [Self; 2] = [Self::IMessage, Self::Telegram];
-
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::IMessage => "imessage",
-            Self::Telegram => "telegram",
-        }
-    }
-
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::IMessage => "iMessage",
-            Self::Telegram => "Telegram",
-        }
-    }
-}
-
-impl fmt::Display for ConversationProvider {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.id())
-    }
-}
-
-impl FromStr for ConversationProvider {
-    type Err = ConversationAddressError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "imessage" => Ok(Self::IMessage),
-            "telegram" => Ok(Self::Telegram),
-            provider => Err(ConversationAddressError::UnknownProvider(
-                provider.to_string(),
-            )),
-        }
-    }
-}
+pub use cairn_common::conversation_provider::ConversationProvider;
+use cairn_common::conversation_provider::UnknownConversationProvider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationDestination {
@@ -146,7 +105,7 @@ impl<'de> Deserialize<'de> for ConversationAddress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationAddressError {
     MissingProviderSeparator(String),
-    UnknownProvider(String),
+    UnknownProvider(UnknownConversationProvider),
     Malformed {
         provider: ConversationProvider,
         message: String,
@@ -160,16 +119,19 @@ impl fmt::Display for ConversationAddressError {
                 formatter,
                 "conversation address `{address}` must begin with a provider followed by ':'"
             ),
-            Self::UnknownProvider(provider) => write!(
-                formatter,
-                "unknown conversation provider `{provider}`; expected imessage or telegram"
-            ),
+            Self::UnknownProvider(unknown) => unknown.fmt(formatter),
             Self::Malformed { message, .. } => formatter.write_str(message),
         }
     }
 }
 
 impl Error for ConversationAddressError {}
+
+impl From<UnknownConversationProvider> for ConversationAddressError {
+    fn from(unknown: UnknownConversationProvider) -> Self {
+        Self::UnknownProvider(unknown)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ConversationCapabilities {

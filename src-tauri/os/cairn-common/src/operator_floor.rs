@@ -472,6 +472,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Changes text every agent in the project reads in its system prompt",
     ),
     fixed(
+        "set_preferred_transport",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes which transport agents are told the operator prefers",
+    ),
+    fixed(
         "mark_headlines_seen",
         OperatorCredential,
         Evidence::Any,

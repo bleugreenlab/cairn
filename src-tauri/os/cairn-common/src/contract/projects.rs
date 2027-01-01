@@ -414,6 +414,31 @@ pub(crate) const PROJECT_SETTINGS_CONTRACT: ResourceContract =
         }],
     };
 
+pub(crate) const PROJECT_SETTINGS_SECTION_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ProjectSettingsSection,
+    uri_template: "cairn://p/{project}/settings/channels",
+    name: "Project channel settings",
+    description: "Which transport the operator prefers for direct messages from this project's agents: preferredTransport is imessage, telegram, or null to use the workspace default. Kept in Cairn's database, never in .cairn/config.yaml. A patch proposes the change and the operator confirms it.",
+    read_projections: &[ProjectionSpec {
+        key: "format",
+        values: "json for the project's value, the workspace default, digest, and open draft references",
+    }],
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[KeySpec::new("value", KeyType::Any, "{preferredTransport: imessage | telegram | null}")],
+        optional: &[
+            KeySpec::new("fromDigest", KeyType::Str, "Digest from the read this change is based on"),
+            KeySpec::new("rationale", KeyType::Str, "Why the change is proposed"),
+            KeySpec::new("wait", KeyType::Bool, "Wait for the operator's decision (default true)"),
+        ],
+        authority: Authority::Anyone,
+        label: "propose this project's preferred operator transport",
+        example: "write({changes:[{target:\"cairn:@/settings/channels\",mode:\"patch\",payload:{value:{preferredTransport:\"telegram\"},rationale:\"You asked for this project's messages on Telegram\"}}]})",
+    }],
+};
+
 pub(crate) const PROJECT_CHECK_RESULTS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectCheckResults,
     uri_template: "cairn://p/{project}/check-results/{commit}",

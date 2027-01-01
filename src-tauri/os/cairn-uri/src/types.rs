@@ -1765,6 +1765,10 @@ pub enum CairnResource {
     ProjectSettings {
         project: String,
     },
+    ProjectSettingsSection {
+        project: String,
+        section: crate::SettingsSection,
+    },
     /// Project-scoped working norms every agent in the project reads.
     ProjectPreferences {
         project: String,
@@ -2025,6 +2029,7 @@ impl CairnResource {
             Self::SettingsSection { .. } => ResourceKind::SettingsSection,
             Self::Projects => ResourceKind::Projects,
             Self::ProjectSettings { .. } => ResourceKind::ProjectSettings,
+            Self::ProjectSettingsSection { .. } => ResourceKind::ProjectSettingsSection,
             Self::ProjectPreferences { .. } => ResourceKind::ProjectPreferences,
             Self::Project { .. } => ResourceKind::Project,
             Self::ProjectIssues { .. } => ResourceKind::ProjectIssues,

@@ -37,21 +37,25 @@ pub(super) async fn dispatch(
         .and_then(|payload| cairn_common::blocking_append::settings_patch_draft(resource, payload));
     let summary = match (resource, item.mode) {
         (_, ChangeMode::Patch) if draft.is_some() => {
-            let (section, draft) = draft.expect("Settings patch has a draft");
+            let draft = draft.expect("Settings patch has a draft");
+            let section = draft.section;
             if !dry_run
+                && draft.project.is_none()
                 && cairn_core::operator_requests::settings_change::apply_with_grant(
-                    orch, request, section, draft, None,
+                    orch,
+                    request,
+                    section,
+                    draft.payload,
+                    None,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?
             {
                 return Ok(Some((format!("Saved {}", section.as_str()), None)));
             }
-            let filed = cairn_core::operator_requests::settings_change::propose(
-                orch, request, section, draft, dry_run,
-            )
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
+            let filed = super::super::settings::propose_draft(orch, request, &draft, dry_run)
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
             match filed {
                 Some(filed) => {
                     let summary = format!(
@@ -339,6 +343,120 @@ mod tests {
                 serde_json::from_str(filed.target.as_deref().unwrap()).unwrap();
             assert_eq!(facts, expected, "{section}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_project_transport_is_proposed_at_its_section_and_never_reaches_the_repository() {
+        use super::super::dispatch_resource_change;
+        use super::super::issue_mutation_tests::{change_item, seed_running_node};
+        use cairn_core::channels::{preferred_transport, ConversationProvider};
+        use cairn_uri::SettingsSection::Channels;
+
+        cairn_core::security::secret_store::open_for_test();
+        let orch = crate::test_support::bare_orchestrator().await;
+        let (_, _, run_id) = seed_running_node(&orch).await;
+        let db = &orch.db.local;
+        let text =
+            |sql: &'static str| async move { db.query_opt_text(sql, ()).await.unwrap().unwrap() };
+        let id = text("SELECT id FROM projects LIMIT 1").await;
+        let key = text("SELECT key FROM projects LIMIT 1").await;
+        let repo = tempfile::tempdir().unwrap();
+        let config = repo.path().join(".cairn/config.yaml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "setupCommands: [bun install]\n").unwrap();
+        db.execute(
+            "UPDATE projects SET repo_path = ?1 WHERE id = ?2",
+            (repo.path().to_str().unwrap(), id.as_str()),
+        )
+        .await
+        .unwrap();
+        let request = serde_json::from_value(
+            json!({"cwd":"/tmp","tool":"change","run_id":run_id,"payload":{}}),
+        )
+        .unwrap();
+        let settings = cairn_uri::parse_uri(&format!("cairn://p/{key}/settings"))
+            .unwrap()
+            .to_uri();
+        for payload in [
+            json!({"preferredTransport": "telegram"}),
+            json!({"channels": {"preferredTransport": "telegram"}}),
+        ] {
+            let refused = dispatch_resource_change(
+                &orch,
+                &request,
+                0,
+                &change_item(&settings, ChangeMode::Patch, Some(payload)),
+                false,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(
+                refused.error.contains("cairn:@/settings/channels"),
+                "{}",
+                refused.error
+            );
+        }
+
+        let address = format!("{settings}/channels");
+        let filed = dispatch_resource_change(
+            &orch,
+            &request,
+            0,
+            &change_item(
+                &address,
+                ChangeMode::Patch,
+                Some(json!({"value": {"preferredTransport": "telegram"}, "wait": false})),
+            ),
+            false,
+        )
+        .await
+        .map_err(|failure| failure.error)
+        .unwrap();
+        let read = || async {
+            serde_json::from_str::<serde_json::Value>(
+                &crate::settings::read_project_section(&orch, &key, Channels, true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let proposed = read().await;
+        assert_eq!(proposed["value"], json!({"preferredTransport": null}));
+        assert_eq!(proposed["openDrafts"].as_array().unwrap().len(), 1);
+        assert!(
+            filed
+                .summary
+                .contains(proposed["openDrafts"][0].as_str().unwrap()),
+            "{}",
+            filed.summary
+        );
+
+        preferred_transport::save_as_operator(
+            &orch,
+            Some(&id),
+            Some(ConversationProvider::Telegram),
+        )
+        .await
+        .unwrap();
+        let saved = read().await;
+        assert_eq!(saved["value"], json!({"preferredTransport": "telegram"}));
+        assert_eq!(saved["openDrafts"], json!([]));
+        assert_ne!(saved["digest"], proposed["digest"]);
+        assert_eq!(
+            crate::settings::preferred_transport_line(&orch, &key)
+                .await
+                .unwrap(),
+            "- preferredTransport: `telegram` (project override)\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "setupCommands: [bun install]\n"
+        );
+        assert_eq!(
+            std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

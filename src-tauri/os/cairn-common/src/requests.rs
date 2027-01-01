@@ -666,6 +666,8 @@ pub struct ProjectPreferencesFacts {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsChangeFacts {
     pub section: cairn_uri::SettingsSection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<SettingsProject>,
     pub value: serde_json::Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diff: Vec<SettingsValueChange>,
@@ -674,12 +676,45 @@ pub struct SettingsChangeFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_slots: Vec<String>,
     pub from_digest: String,
+    // WHY: `from_digest` covers credential generations, which a locked secret store
+    // hides. This one covers only the saved configuration, so a save can always tell
+    // which open drafts it overtook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
     pub summary: String,
     pub rationale: Option<String>,
     pub proposer: PrincipalRef,
     pub edited_by_operator: bool,
     pub floor: VerificationLevel,
     pub revision: i64,
+}
+
+impl SettingsChangeFacts {
+    pub fn address(&self) -> String {
+        settings_address(
+            self.project.as_ref().map(|project| project.key.as_str()),
+            self.section,
+        )
+    }
+}
+
+pub fn settings_address(project: Option<&str>, section: cairn_uri::SettingsSection) -> String {
+    use cairn_uri::CairnResource;
+    match project {
+        Some(project) => CairnResource::ProjectSettingsSection {
+            project: cairn_uri::canonical_project(project),
+            section,
+        },
+        None => CairnResource::SettingsSection { section },
+    }
+    .to_uri()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsProject {
+    pub id: String,
+    pub key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

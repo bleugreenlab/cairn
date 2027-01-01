@@ -195,6 +195,7 @@ pub mod bindings;
 pub mod default_project;
 pub mod label;
 pub mod ledger;
+pub mod preferred_transport;
 mod presence;
 pub mod settings;
 pub mod submission;

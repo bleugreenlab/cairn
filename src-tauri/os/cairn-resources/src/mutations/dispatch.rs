@@ -305,6 +305,17 @@ pub(super) fn gate_resource_change(
             return Err(build_failure(index, item, refusal));
         }
     }
+    if kind == ResourceKind::ProjectSettings
+        && item.payload.as_ref().is_some_and(|payload| {
+            payload.get("channels").is_some() || payload.get("preferredTransport").is_some()
+        })
+    {
+        return Err(build_failure(
+            index,
+            item,
+            "The operator confirms a project's preferred transport, so propose it at its own address: patch cairn:@/settings/channels with {value: {preferredTransport}}. Nothing changed.",
+        ));
+    }
     if matches!(kind, ResourceKind::Packs | ResourceKind::Pack) {
         if let Some(key) = item
             .payload

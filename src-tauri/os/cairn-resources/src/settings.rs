@@ -179,6 +179,51 @@ pub(super) async fn read_section(
     }
 }
 
+pub(super) async fn read_project_section(
+    orch: &Orchestrator,
+    project: &str,
+    section: cairn_uri::SettingsSection,
+    json: bool,
+) -> Result<String, String> {
+    use cairn_core::channels::preferred_transport;
+
+    let saved = preferred_transport::by_key(orch, project).await?;
+    let digest = preferred_transport::digest(&saved);
+    let address = cairn_common::requests::settings_address(Some(&saved.project.key), section);
+    let drafts = open_settings_drafts(orch, &address).await?;
+    if json {
+        return Ok(serde_json::json!({
+            "value": {"preferredTransport": saved.preferred},
+            "workspaceDefault": preferred_transport::workspace_default(orch),
+            "digest": digest,
+            "requiresOperator": true,
+            "openDrafts": drafts,
+            "approvalHost": cairn_core::operator_requests::settings_change::approval_host(),
+        })
+        .to_string());
+    }
+    Ok(format!(
+        "# Channel settings — {}\n\nDigest: `{digest}`\n\nChanges require operator confirmation.\n\n{}\n{}",
+        saved.project.key,
+        preferred_transport_line(orch, project).await?,
+        drafts.join("\n")
+    ))
+}
+
+pub(super) async fn preferred_transport_line(
+    orch: &Orchestrator,
+    project: &str,
+) -> Result<String, String> {
+    let effective =
+        cairn_core::channels::preferred_transport::effective(orch, Some(project)).await?;
+    Ok(match effective {
+        Some((provider, source)) => {
+            format!("- preferredTransport: `{provider}` ({})\n", source.label())
+        }
+        None => "- preferredTransport: none set\n".to_string(),
+    })
+}
+
 fn section_snapshot(
     title: &str,
     value: &serde_json::Value,

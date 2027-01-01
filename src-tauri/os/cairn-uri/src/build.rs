@@ -2356,6 +2356,9 @@ impl CairnResource {
             Self::SettingsSection { section } => format!("{}/{section}", build_settings_uri()),
             Self::Projects => build_projects_uri(),
             Self::ProjectSettings { project } => build_project_settings_uri(project),
+            Self::ProjectSettingsSection { project, section } => {
+                format!("{}/{section}", build_project_settings_uri(project))
+            }
             Self::ProjectPreferences { project } => build_project_preferences_uri(project),
         }
     }

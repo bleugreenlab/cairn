@@ -25,6 +25,7 @@ pub mod command_launcher;
 pub mod companion_protocol;
 pub mod conflict_scaffolding;
 pub mod contract;
+pub mod conversation_provider;
 pub mod cow;
 pub mod deliberate_exits;
 pub mod delivery;

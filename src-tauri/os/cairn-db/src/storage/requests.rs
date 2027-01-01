@@ -1831,6 +1831,70 @@ pub async fn stale_preferences_proposals_conn(
     close_settings_drafts(conn, stale, attribution, "stale", now).await
 }
 
+#[derive(Clone, Copy)]
+pub enum DraftBaseline<'a> {
+    Section(&'a str),
+    Config {
+        digest: &'a str,
+        close_unrecorded: bool,
+    },
+}
+
+pub async fn stale_settings_drafts_conn(
+    conn: &TrackedConnection,
+    workspace: &str,
+    target_identity: &str,
+    baseline: DraftBaseline<'_>,
+    now: i64,
+    appearance: AppearanceSnapshot,
+) -> DbResult<()> {
+    let (path, digest, close_unrecorded) = match baseline {
+        DraftBaseline::Section(digest) => ("$.fromDigest", digest, true),
+        DraftBaseline::Config {
+            digest,
+            close_unrecorded,
+        } => ("$.configDigest", digest, close_unrecorded),
+    };
+    let mut rows = conn
+        .query(
+            "SELECT r.id, r.cohort_id, c.id FROM requests r
+             JOIN request_requesters c ON c.request_id=r.id
+             WHERE r.workspace_id=?1 AND r.kind='settings_change' AND r.state='open'
+               AND r.target_identity=?2 AND c.active=1
+               AND json_extract(r.target, ?4) IS NOT ?3
+               AND (?5 = 1 OR json_extract(r.target, ?4) IS NOT NULL)",
+            params![
+                workspace,
+                target_identity,
+                digest,
+                path,
+                i64::from(close_unrecorded)
+            ],
+        )
+        .await?;
+    let mut stale = Vec::new();
+    while let Some(row) = rows.next().await? {
+        stale.push((row.get(0)?, row.get(1)?, row.get(2)?));
+    }
+    drop(rows);
+    close_settings_drafts(
+        conn,
+        stale,
+        RequestWithdrawal::new(
+            target_identity.to_owned(),
+            None,
+            Some("Settings changed".into()),
+            now,
+            appearance.principal().clone(),
+            appearance,
+        )
+        .map_err(error)?,
+        "stale",
+        now,
+    )
+    .await
+}
+
 pub async fn stale_settings_drafts(
     db: &LocalDb,
     workspace: &str,
@@ -1848,35 +1912,13 @@ pub async fn stale_settings_drafts(
         let digest = digest.clone();
         let appearance = appearance.clone();
         Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT r.id, r.cohort_id, c.id FROM requests r
-                     JOIN request_requesters c ON c.request_id=r.id
-                     WHERE r.workspace_id=?1 AND r.kind='settings_change' AND r.state='open'
-                       AND r.target_identity=?2 AND c.active=1
-                       AND json_extract(r.target, '$.fromDigest') IS NOT ?3",
-                    params![workspace, target_identity.clone(), digest],
-                )
-                .await?;
-            let mut stale = Vec::new();
-            while let Some(row) = rows.next().await? {
-                stale.push((row.get(0)?, row.get(1)?, row.get(2)?));
-            }
-            drop(rows);
-            close_settings_drafts(
+            stale_settings_drafts_conn(
                 conn,
-                stale,
-                RequestWithdrawal::new(
-                    target_identity,
-                    None,
-                    Some("Settings changed".into()),
-                    now,
-                    appearance.principal().clone(),
-                    appearance,
-                )
-                .map_err(error)?,
-                "stale",
+                &workspace,
+                &target_identity,
+                DraftBaseline::Section(&digest),
                 now,
+                appearance,
             )
             .await
         })
@@ -2851,7 +2893,7 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             let draft: SettingsChangeFacts = decode(target)?;
             if encode(&draft)? != target
                 || a.actor_id != "settings"
-                || a.target_identity != format!("cairn://settings/{}", draft.section.as_str())
+                || a.target_identity != draft.address()
                 || draft.revision < 1
                 || draft.from_digest.len() != 64
                 || !draft
