@@ -263,7 +263,7 @@ mod tests {
     async fn the_operator_page_names_the_transport_its_reader_should_use() {
         use cairn_core::channels::preferred_transport::save_as_operator;
         use cairn_core::channels::ConversationProvider::{IMessage, Telegram};
-        use cairn_core::internal::resource_support::paging::ReadLimits;
+        use cairn_core_base::resource_support::paging::ReadLimits;
 
         cairn_core::security::secret_store::open_for_test();
         let orch = orchestrator().await;
