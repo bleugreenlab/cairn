@@ -73,6 +73,13 @@ pub fn classify(statuses: &[NodeCheckStatus], turn: HeadTurn, wave_in_flight: bo
     };
     let running = named(NodeCheckState::Running);
     let pending = named(NodeCheckState::Pending);
+    let awaiting: Vec<String> = statuses
+        .iter()
+        .filter(|status| {
+            status.state == NodeCheckState::Pending && !status.submission_ended_without_verdict()
+        })
+        .map(|status| status.name.clone())
+        .collect();
 
     if !running.is_empty() {
         let reason = format!(
@@ -81,7 +88,7 @@ pub fn classify(statuses: &[NodeCheckStatus], turn: HeadTurn, wave_in_flight: bo
         );
         return Settlement::Moving(Moving {
             running,
-            awaiting: pending,
+            awaiting,
             reason,
             waiting_on_turn: turn.mid_work_reason().is_some(),
         });
@@ -89,18 +96,18 @@ pub fn classify(statuses: &[NodeCheckStatus], turn: HeadTurn, wave_in_flight: bo
     if let Some(mid_work) = turn.mid_work_reason() {
         return Settlement::Moving(Moving {
             running,
-            awaiting: pending,
+            awaiting,
             reason: format!("the node has not finished its turn: {mid_work}"),
             waiting_on_turn: true,
         });
     }
-    let requested_pending = statuses.iter().any(open_pin_bump_lane);
-    if requested_pending || (wave_in_flight && !pending.is_empty()) {
+    let requested_pending = statuses.iter().any(NodeCheckStatus::has_open_request);
+    if requested_pending || (wave_in_flight && !awaiting.is_empty()) {
         return Settlement::Moving(Moving {
             running,
-            awaiting: pending,
+            awaiting,
             reason: if requested_pending {
-                "a pinBump platform lane is waiting to run"
+                "a requested lane is waiting to run"
             } else {
                 "a check wave is in flight and has not selected these lanes yet"
             }
@@ -111,15 +118,6 @@ pub fn classify(statuses: &[NodeCheckStatus], turn: HeadTurn, wave_in_flight: bo
     Settlement::Settled {
         verdictless: pending,
     }
-}
-
-pub fn open_pin_bump_lane(status: &NodeCheckStatus) -> bool {
-    status.pin_bump_suite.is_some()
-        && status.progress.is_some()
-        && matches!(
-            status.state,
-            NodeCheckState::Pending | NodeCheckState::Running
-        )
 }
 
 pub fn plural_lanes(count: usize, one: &str, many: &str) -> String {
@@ -152,12 +150,27 @@ pub struct Retirement {
 }
 
 impl ChecksSnapshot {
-    pub fn has_open_pin_bump_lanes(&self) -> bool {
-        self.statuses.iter().any(open_pin_bump_lane)
+    pub fn has_open_requested_lanes(&self) -> bool {
+        self.statuses.iter().any(NodeCheckStatus::has_open_request)
     }
 
-    pub fn every_lane_answered(&self) -> bool {
-        matches!(&self.settlement, Settlement::Settled { verdictless } if verdictless.is_empty())
+    pub fn no_wave_owes_a_verdict(&self) -> bool {
+        self.settlement.is_settled() && self.wave_verdictless().is_empty()
+    }
+
+    pub fn wave_verdictless(&self) -> Vec<String> {
+        let Settlement::Settled { verdictless } = &self.settlement else {
+            return Vec::new();
+        };
+        verdictless
+            .iter()
+            .filter(|name| {
+                !self.statuses.iter().any(|status| {
+                    status.name == **name && status.submission_ended_without_verdict()
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     fn retired_unsettled(&self) -> bool {
@@ -237,7 +250,7 @@ impl ChecksSnapshot {
             Settlement::Moving(_) => Vec::new(),
         };
         verdictless.sort();
-        let reason = if verdictless.is_empty() {
+        let reason = if self.wave_verdictless().is_empty() {
             ""
         } else {
             self.terminal_reason.as_deref().unwrap_or("")

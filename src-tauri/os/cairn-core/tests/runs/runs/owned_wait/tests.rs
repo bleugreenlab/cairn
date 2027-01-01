@@ -182,3 +182,33 @@ fn a_settled_resume_carries_the_verdict_the_lanes_and_the_gaps() {
         "{value}"
     );
 }
+
+#[test]
+fn an_ended_submission_lane_is_not_promised_to_a_coming_wave() {
+    use cairn_checks::status::lane::{test_status, NodeCheckState};
+    use cairn_checks::status::settlement::{classify, ChecksSnapshot, HeadTurn};
+
+    let mut lost = test_status("heavy", "advisory", "handoff", NodeCheckState::Pending);
+    lost.notice = Some("lost, no verdict: the machine went away".to_string());
+    let statuses = vec![lost];
+    let snapshot = ChecksSnapshot {
+        settlement: classify(&statuses, HeadTurn::Idle, false),
+        statuses,
+        terminal_reason: Some("completed".to_string()),
+        wave_state: Some("completed".to_string()),
+        retired: None,
+        platform_gaps: Vec::new(),
+    };
+    let uri = "cairn://p/cairn/1/1/builder/checks";
+    let value: serde_json::Value =
+        serde_json::from_str(&super::own_settled_result(uri, None, &snapshot, 5)).unwrap();
+    assert_eq!(value["verdict"], "incomplete");
+    assert_eq!(value["verdictless"], serde_json::json!(["heavy"]));
+    assert!(value.get("terminalReason").is_none(), "{value}");
+    let note = value["note"].as_str().unwrap();
+    assert!(!note.contains("when this turn ends"), "{note}");
+    assert!(value["lanes"][0]
+        .as_str()
+        .unwrap()
+        .contains("the machine went away"));
+}

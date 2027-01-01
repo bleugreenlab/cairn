@@ -1011,6 +1011,7 @@ pub async fn merge_notes(
                 .await
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|lane| !lane.submission_ended_without_verdict())
                 .map(|lane| (lane.name, lane.state))
                 .collect(),
         ),

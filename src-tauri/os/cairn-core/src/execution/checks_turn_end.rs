@@ -4057,6 +4057,15 @@ fn push_check_lines(
             }
             _ => {}
         }
+        if let (
+            true,
+            NodeCheckState::NotApplicable | NodeCheckState::Pending | NodeCheckState::Running,
+            Some(notice),
+        ) = (status.is_submission_lane(), status.state, &status.notice)
+        {
+            out.push_str(&format!("- {}: {notice}\n", status.name));
+            continue;
+        }
         match status.state {
             NodeCheckState::Passed => {
                 let annotation = format_status_annotation(status)
@@ -4150,20 +4159,6 @@ fn push_check_lines(
                     None => out.push_str(&format!("- {}: pending\n", status.name)),
                 },
             },
-            NodeCheckState::NotApplicable
-                if [
-                    crate::config::project_settings::CheckWhen::Handoff.as_str(),
-                    crate::config::project_settings::CheckWhen::Batch.as_str(),
-                ]
-                .contains(&status.when.as_str())
-                    && status.notice.is_some() =>
-            {
-                out.push_str(&format!(
-                    "- {}: {}\n",
-                    status.name,
-                    status.notice.as_deref().unwrap_or_default()
-                ));
-            }
             NodeCheckState::NotApplicable
                 if status.when == crate::config::project_settings::CheckWhen::Main.as_str() =>
             {

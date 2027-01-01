@@ -66,10 +66,11 @@ const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,sele
     (SELECT p.payload_json FROM check_request_payloads p
       WHERE p.request_id=check_requests.id AND p.slot='outcome'),
     evidence,cancel_requested_by,
-    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason";
+    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason,kept_for_heads";
 
 const SEAT_REASON_COLUMN: usize = 35;
-const ROW_COLUMN_COUNT: usize = SEAT_REASON_COLUMN + 1;
+const KEPT_FOR_HEADS_COLUMN: usize = SEAT_REASON_COLUMN + 1;
+const ROW_COLUMN_COUNT: usize = KEPT_FOR_HEADS_COLUMN + 1;
 
 pub(crate) fn this_runner() -> String {
     std::env::var("CAIRN_RUNNER_ID").unwrap_or_else(|_| "local-runner".into())
@@ -113,6 +114,7 @@ pub struct CheckRequestRow {
     pub selection: RequestedSelection,
     pub seat: Option<String>,
     pub seat_reason: Option<String>,
+    pub kept_for_heads: Vec<String>,
 }
 
 impl CheckRequestRow {
@@ -154,6 +156,7 @@ impl CheckRequestRow {
             queued_replacement_reason: row.opt_text(33)?,
             seat: row.opt_text(34)?,
             seat_reason: row.opt_text(SEAT_REASON_COLUMN)?,
+            kept_for_heads: stored_heads(row.opt_text(KEPT_FOR_HEADS_COLUMN)?),
         })
     }
 
@@ -580,6 +583,51 @@ pub async fn requests_of_cadence(
     )
     .await
     .map_err(|error| format!("read the {cadence} requests of job {requester_job_id}: {error}"))
+}
+
+fn stored_heads(json: Option<String>) -> Vec<String> {
+    json.and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+#[doc(hidden)]
+pub async fn keep_for_head(db: &LocalDb, id: &str, head: &str) -> Result<bool, String> {
+    let (request, kept_for) = (id.to_string(), head.to_string());
+    db.write(move |conn| {
+        let (request, kept_for) = (request.clone(), kept_for.clone());
+        Box::pin(async move {
+            let stored = {
+                let mut rows = conn
+                    .query(
+                        format!(
+                            "SELECT kept_for_heads FROM check_requests
+                              WHERE id=?1 AND state IN {OPEN_STATES}
+                                AND cancel_requested_by IS NULL"
+                        ),
+                        (request.as_str(),),
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => row.opt_text(0)?,
+                    None => return Ok(false),
+                }
+            };
+            let mut heads = stored_heads(stored);
+            if !heads.contains(&kept_for) {
+                heads.push(kept_for);
+                let heads = serde_json::to_string(&heads).expect("a list of heads serializes");
+                cairn_db::storage::check_request_writes::check_request_change_conn(
+                    conn,
+                    "UPDATE check_requests SET kept_for_heads=?2 WHERE id=?1",
+                    cairn_db::turso::params![request.as_str(), heads],
+                )
+                .await?;
+            }
+            Ok(true)
+        })
+    })
+    .await
+    .map_err(|error| format!("keep check request {id} for {head}: {error}"))
 }
 
 pub(crate) async fn job_has_open_handoff_lanes(db: &LocalDb, job_id: &str) -> Result<bool, String> {
@@ -1960,7 +2008,9 @@ async fn drive_fresh_admitted(
         orch,
         db.clone(),
         id.to_string(),
-        (row.cadence.as_deref() == Some(PIN_BUMP_CADENCE)).then(|| job_id.clone()),
+        (row.cadence.as_deref() == Some(PIN_BUMP_CADENCE)
+            || super::handoff::is_submission_cadence(row.cadence.as_deref()))
+        .then(|| job_id.clone()),
     );
     let result = off_frame(|| {
         super::manual::drive_manual_configured_check(
@@ -2181,7 +2231,7 @@ pub fn progress_writer(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: String,
-    pin_bump_job: Option<String>,
+    projected_on: Option<String>,
 ) -> (
     cairn_checks::run::result::ManualCheckProgress,
     tokio::task::JoinHandle<()>,
@@ -2189,14 +2239,14 @@ pub fn progress_writer(
     let orch = orch.clone();
     coalescing_progress_writer(PROGRESS_DIAGNOSTIC_INTERVAL, move |update| {
         let (orch, db, id) = (orch.clone(), db.clone(), id.clone());
-        let pin_bump_job = pin_bump_job.clone();
+        let projected_on = projected_on.clone();
         async move {
             if let Err(error) = record_progress(&db, &id, &update).await {
                 log::warn!("check request {id}: progress not recorded: {error}");
             }
-            if let Some(job_id) = pin_bump_job {
+            if let Some(job_id) = projected_on {
                 orch.node_check_status_cache
-                    .invalidate(&job_id, "pinBump request progress");
+                    .invalidate(&job_id, "requested lane progress");
             }
             if update.held_by.is_some() {
                 answered::on_refusal(&orch, &db, &id, now_ms()).await;

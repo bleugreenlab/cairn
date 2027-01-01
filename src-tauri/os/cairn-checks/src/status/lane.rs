@@ -82,9 +82,7 @@ pub fn lane_existence(status: &NodeCheckStatus, cadence: WaveCadence) -> Option<
         NodeCheckState::NotApplicable | NodeCheckState::Unsupported => None,
         NodeCheckState::Running => Some(LaneExistence::Pending { running: true }),
         NodeCheckState::Pending => Some(
-            if cadence.covers(&status.when)
-                || (status.pin_bump_suite.is_some() && status.progress.is_some())
-            {
+            if cadence.covers(&status.when) || status.has_open_request() {
                 LaneExistence::Pending { running: false }
             } else {
                 LaneExistence::Absent
@@ -517,6 +515,25 @@ impl NodeCheckStatus {
     #[doc(hidden)]
     pub fn is_compile_held(&self) -> bool {
         self.failure_kind.as_deref() == Some(CheckFailureKind::BaseCompileHeld.as_str())
+    }
+
+    pub fn is_submission_lane(&self) -> bool {
+        [CheckWhen::Handoff.as_str(), CheckWhen::Batch.as_str()].contains(&self.when.as_str())
+    }
+
+    pub fn has_open_request(&self) -> bool {
+        (self.pin_bump_suite.is_some() || self.is_submission_lane())
+            && self.progress.is_some()
+            && matches!(
+                self.state,
+                NodeCheckState::Pending | NodeCheckState::Running
+            )
+    }
+
+    pub fn submission_ended_without_verdict(&self) -> bool {
+        self.is_submission_lane()
+            && self.state == NodeCheckState::Pending
+            && self.progress.is_none()
     }
 }
 

@@ -6,8 +6,8 @@ use cairn_core::config::project_settings::{BatchCadenceContext, CheckCommand};
 use cairn_core::execution::checks::batch_context::testing::set_context;
 use cairn_core::execution::checks::handoff::{
     arm_on_pr_artifact, batch_suites, carried_head_suites, file_carried_head_lanes, handoff_suites,
-    owed_write_lanes, plan_batch_suite, plan_suite, requester_label, settled_at_head, Armed,
-    Carries, Refile, SuitePlan, BATCH, CARRIED, HANDOFF,
+    owed_write_lanes, plan_batch_suite, plan_suite, requester_label, settled_at_head,
+    standing_request, Armed, Carries, Refile, SuitePlan, BATCH, CARRIED, HANDOFF,
 };
 use cairn_core::execution::checks::requests;
 use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
@@ -82,6 +82,7 @@ fn open_row(id: &str, suite: &str, commit: Option<&str>, state: &str) -> CheckRe
         queued_replacement_reason: None,
         seat: None,
         seat_reason: None,
+        kept_for_heads: Vec::new(),
         request_id: None,
         executor: None,
         diagnostic: None,
@@ -215,6 +216,205 @@ fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
             assert_eq!(ids(&supersede), vec!["changed"]);
         }
         other => panic!("an unchanged running lane is kept: {other:?}"),
+    }
+}
+
+#[test]
+fn a_head_is_answered_by_its_own_lane_or_the_one_filing_kept() {
+    let row = |id: &str, commit: &str, state: &str| open_row(id, "s", Some(commit), state);
+    let kept = |state: &str, head: &str| CheckRequestRow {
+        kept_for_heads: vec![head.into()],
+        ..row("kept", "old", state)
+    };
+    for (rows, expected) in [
+        (vec![], None),
+        (vec![kept("running", "new")], Some(("kept", true))),
+        (vec![kept("lost", "new")], Some(("kept", true))),
+        (vec![kept("running", "another")], Some(("kept", false))),
+        (
+            vec![row("never-kept", "old", "running")],
+            Some(("never-kept", false)),
+        ),
+        (
+            vec![row("never-kept", "old", "lost")],
+            Some(("never-kept", false)),
+        ),
+        (
+            vec![row("newer", "other", "lost"), kept("running", "new")],
+            Some(("kept", true)),
+        ),
+        (
+            vec![row("at-head", "new", "lost"), kept("queued", "new")],
+            Some(("kept", true)),
+        ),
+        (
+            vec![row("at-head", "new", "queued"), kept("running", "new")],
+            Some(("at-head", true)),
+        ),
+        (
+            vec![row("at-head", "new", "lost"), kept("lost", "new")],
+            Some(("at-head", true)),
+        ),
+    ] {
+        assert_eq!(
+            standing_request(&rows, "s", "new").map(|(row, answers)| (row.id.as_str(), answers)),
+            expected,
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
+fn a_lane_being_cancelled_is_neither_kept_nor_cancelled_again() {
+    let rows = vec![CheckRequestRow {
+        cancel_requested_by: Some("someone".into()),
+        ..open_row("cancelling", "s", Some("old"), "running")
+    }];
+    assert_eq!(
+        plan_suite(&rows, "s", "new", Refile::Open, |_| false),
+        SuitePlan::File { supersede: vec![] }
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn an_older_lane_answers_a_head_only_once_filing_has_kept_it() {
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+    use cairn_core::execution::checks_status::node_check_statuses_at_head;
+    use cairn_core_base::jj::testing::git;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+
+    async fn request(f: &Fixture, id: &str, cadence: &str, at: &str, state: &str, ms: i64) {
+        f.local
+            .execute(
+                "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,
+                    requester_job_id,priority,state,commit_sha,open_key,accepted_at_ms,state_since_ms,
+                    updated_ms,cadence)
+                 VALUES(?1,'p','heavy','j','requested',?2,'j','review_check',?3,?4,
+                    CASE WHEN ?3='running' THEN ?1 END,?5,?5,?5,?6)",
+                (id, requester_label(cadence, HOME), state, at, ms, cadence),
+            )
+            .await
+            .unwrap();
+    }
+    async fn carry(f: &Fixture, step: i64, before: &str, after: &str) {
+        f.local
+            .execute_script(format!(
+                "INSERT INTO branch_advance_acceptances
+                   (id,project_id,store_path,branch,head_before,head_after,base_branch,base_commit,
+                    captured_operation,dropped_commits_json,inherited_drops_json,status,created_at)
+                   VALUES('carry-{step}','p','store','{AGENT_BRANCH}','{before}','{after}','main',
+                    '{base}','op','[]','[]','accepted',{step});
+                 INSERT INTO replay_comparisons
+                   (project_id,store_path,bookmark,before_commit,after_commit,outcome,observed_ms,
+                    regenerable_only)
+                   VALUES('p','store','{AGENT_BRANCH}','{before}','{after}','unchanged',{step},0);",
+                base = f.main,
+            ))
+            .await
+            .unwrap();
+    }
+    fn unread_work(f: &Fixture, content: &str) -> String {
+        git(&f.repo, &["checkout", "-q", AGENT_BRANCH]);
+        let head = commit(&f.repo, &[("b/y", content)], "work the suite does not read");
+        git(&f.repo, &["checkout", "-q", "main"]);
+        f.import();
+        head
+    }
+    async fn lose_first(f: &Fixture) {
+        f.local
+            .execute(
+                "UPDATE check_requests SET state='lost',state_since_ms=20,open_key=NULL
+                  WHERE id='first'",
+                (),
+            )
+            .await
+            .unwrap();
+    }
+    async fn file(f: &Fixture) -> Vec<String> {
+        let Armed::Wave { filed, .. } = arm_on_pr_artifact(&f.orch, "j").await.unwrap() else {
+            panic!("the head arms its wave");
+        };
+        for request in &filed {
+            requests::forget_driver_for_test(&request.id);
+        }
+        filed.into_iter().map(|request| request.suite).collect()
+    }
+    async fn heavy(f: &Fixture, head: &str) -> NodeCheckStatus {
+        node_check_statuses_at_head(&f.orch, "j", head)
+            .await
+            .expect("the head's lanes read")
+            .into_iter()
+            .find(|lane| lane.name == "heavy")
+            .unwrap()
+    }
+
+    for (context, cadence) in [(OFF, HANDOFF), (BATCH_ISSUE, BATCH)] {
+        for ends_before_filing in [false, true] {
+            let case = format!("{cadence} ends_before_filing={ends_before_filing}");
+            let f = fixture_with(&bin, BATCH_CONTRACT).await;
+            let _held_drivers = requests::probe_preparation_for_test(&f.orch);
+            set_context(&f.orch, "j", context);
+            let head = unread_work(&f, "3");
+            carry(&f, 1, &f.agent, &head).await;
+            let mut tip = head.clone();
+            request(&f, "first", cadence, &f.agent, "running", 5).await;
+            let unfiled = heavy(&f, &head).await;
+            assert_eq!(unfiled.state, NodeCheckState::NotApplicable, "{case}");
+
+            if ends_before_filing {
+                lose_first(&f).await;
+                assert!(!requests::keep_for_head(&f.local, "first", &head)
+                    .await
+                    .unwrap());
+                let lane = heavy(&f, &head).await;
+                assert_eq!(
+                    lane.state,
+                    NodeCheckState::NotApplicable,
+                    "{case}: filing never kept it: {lane:?}"
+                );
+            } else {
+                let filed = file(&f).await;
+                assert!(!filed.contains(&"heavy".to_string()), "{case}: {filed:?}");
+                request(&f, "elsewhere", cadence, &f.main, "lost", 6).await;
+                let lane = heavy(&f, &head).await;
+                assert_eq!(
+                    lane.state,
+                    NodeCheckState::Running,
+                    "{case}: a newer ended request does not hide the kept one: {lane:?}"
+                );
+                tip = unread_work(&f, "4");
+                carry(&f, 2, &head, &tip).await;
+                let filed = file(&f).await;
+                assert!(!filed.contains(&"heavy".to_string()), "{case}: {filed:?}");
+                for kept_for in [&head, &tip] {
+                    let lane = heavy(&f, kept_for).await;
+                    assert_eq!(
+                        lane.state,
+                        NodeCheckState::Running,
+                        "{case}: kept for both heads: {lane:?}"
+                    );
+                }
+                assert!(requests::keep_for_head(&f.local, "first", &head)
+                    .await
+                    .unwrap());
+                lose_first(&f).await;
+                for kept_for in [&head, &tip] {
+                    let lane = heavy(&f, kept_for).await;
+                    assert!(
+                        lane.submission_ended_without_verdict(),
+                        "{case}: kept, then lost: {lane:?}"
+                    );
+                }
+            }
+
+            let filed = file(&f).await;
+            assert!(filed.contains(&"heavy".to_string()), "{case}: {filed:?}");
+            let lane = heavy(&f, &tip).await;
+            assert!(lane.has_open_request(), "{case}: its replacement: {lane:?}");
+        }
     }
 }
 

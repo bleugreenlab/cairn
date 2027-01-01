@@ -352,3 +352,125 @@ fn verdict_separates_incomplete_from_passed_and_failed() {
         "passed"
     );
 }
+
+fn submission_lane(
+    when: &str,
+    state: NodeCheckState,
+    progress: Option<LaneProgress>,
+    notice: Option<&str>,
+) -> NodeCheckStatus {
+    NodeCheckStatus {
+        when: when.to_string(),
+        progress,
+        notice: notice.map(str::to_string),
+        ..lane("heavy", state)
+    }
+}
+
+#[test]
+fn an_open_submission_lane_holds_settlement_and_is_never_not_applicable() {
+    for when in ["handoff", "batch"] {
+        for (state, progress, counted, unplaced) in [
+            (
+                NodeCheckState::Pending,
+                LaneProgress::Queued { behind: None },
+                "1 passed, 1 no verdict",
+                true,
+            ),
+            (
+                NodeCheckState::Running,
+                LaneProgress::Running {
+                    since_unix_ms: None,
+                },
+                "1 passed, 1 running",
+                false,
+            ),
+        ] {
+            let open = submission_lane(when, state, Some(progress), Some("its lane is open"));
+            let snap = snapshot(
+                vec![lane("api", NodeCheckState::Passed), open],
+                HeadTurn::Idle,
+                false,
+            );
+            assert_eq!(
+                moving(&snap.settlement).only_awaiting_placement(),
+                unplaced,
+                "{when} {state:?}"
+            );
+            assert!(snap.has_open_requested_lanes());
+            assert_eq!(snap.verdict(), "moving", "{when} {state:?}");
+            assert_eq!(snap.tally(), counted, "{when} {state:?}");
+            let lines = snap.lane_account(None).lines.join("\n");
+            assert!(lines.contains("its lane is open"), "{lines}");
+            assert!(!lines.contains("not applicable"), "{lines}");
+        }
+    }
+}
+
+#[test]
+fn a_submission_lane_that_ended_without_a_verdict_is_incomplete_and_nothing_still_owes_it() {
+    for when in ["handoff", "batch"] {
+        let ended = || {
+            submission_lane(
+                when,
+                NodeCheckState::Pending,
+                None,
+                Some("lost, no verdict: the machine went away"),
+            )
+        };
+        for in_flight in [false, true] {
+            let snap = snapshot(
+                vec![lane("api", NodeCheckState::Passed), ended()],
+                HeadTurn::Idle,
+                in_flight,
+            );
+            assert_eq!(
+                snap.settlement,
+                Settlement::Settled {
+                    verdictless: vec!["heavy".to_string()]
+                },
+                "no wave runs a {when} lane, in flight or not"
+            );
+            assert_eq!(snap.verdict(), "incomplete");
+            assert_eq!(snap.tally(), "1 passed, 1 no verdict");
+            assert!(snap.no_wave_owes_a_verdict());
+            assert!(!owes_a_review_wave(&snap));
+            let lines = snap.lane_account(None).lines.join("\n");
+            assert!(lines.contains("the machine went away"), "{lines}");
+            assert!(!lines.contains("not applicable"), "{lines}");
+        }
+
+        let mixed = snapshot(
+            vec![lane("api", NodeCheckState::Pending), ended()],
+            HeadTurn::Idle,
+            false,
+        );
+        assert_eq!(mixed.wave_verdictless(), vec!["api".to_string()]);
+        assert!(!mixed.no_wave_owes_a_verdict());
+    }
+}
+
+#[test]
+fn an_unfiled_or_excluded_submission_lane_still_settles_as_not_applicable() {
+    for when in ["handoff", "batch"] {
+        for notice in [None, Some("runs at handoff")] {
+            let snap = snapshot(
+                vec![
+                    lane("api", NodeCheckState::Passed),
+                    submission_lane(when, NodeCheckState::NotApplicable, None, notice),
+                ],
+                HeadTurn::Idle,
+                false,
+            );
+            assert_eq!(snap.verdict(), "passed");
+            assert_eq!(snap.tally(), "1 passed, 1 not applicable");
+            let lines = snap.lane_account(None).lines;
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("- heavy [not applicable]")),
+                "{lines:?}"
+            );
+        }
+    }
+}

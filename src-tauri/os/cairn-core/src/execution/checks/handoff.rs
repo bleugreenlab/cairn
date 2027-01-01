@@ -17,6 +17,10 @@ pub use batch_filing::{
     declares_batch_suites, file_missing_lanes, file_unrequested_batch_suites, member_batch_suites,
     missing_lanes,
 };
+mod standing;
+pub(crate) use standing::{handoff_lanes, lane_notice, MEMBER_BATCH_NOTICE};
+#[doc(hidden)]
+pub use standing::{standing_request, HandoffLanes, HandoffStanding, StandingState};
 
 #[doc(hidden)]
 pub const HANDOFF: &str = "handoff";
@@ -392,7 +396,11 @@ pub fn plan_suite<'a>(
     }
     let (unchanged, supersede): (Vec<_>, Vec<_>) = of_suite
         .by_ref()
-        .filter(|row| row.is_open() && row.commit_sha.as_deref() != Some(head))
+        .filter(|row| {
+            row.is_open()
+                && row.cancel_requested_by.is_none()
+                && row.commit_sha.as_deref() != Some(head)
+        })
         .partition(|row| {
             row.commit_sha
                 .as_deref()
@@ -470,7 +478,7 @@ pub(crate) async fn file_wave(
     cadence: &'static str,
     refile: Refile,
 ) -> Result<Armed, String> {
-    let earlier = requests::requests_of_cadence(db, job_id, cadence, 200).await?;
+    let mut earlier = requests::requests_of_cadence(db, job_id, cadence, 200).await?;
     let carries = if cadence == BATCH {
         Some(Carries::read(db, coords, head).await?)
     } else {
@@ -507,11 +515,22 @@ pub(crate) async fn file_wave(
     let (mut filed, mut superseded, mut already, mut kept) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for suite in suites {
-        let plan = match &carries {
-            Some(carries) => plan_batch_suite(&earlier, suite, head, carries),
-            None => plan_suite(&earlier, suite, head, refile, |commit| {
-                inputs_changed(suite, commit)
-            }),
+        let plan = loop {
+            let plan = match &carries {
+                Some(carries) => plan_batch_suite(&earlier, suite, head, carries),
+                None => plan_suite(&earlier, suite, head, refile, |commit| {
+                    inputs_changed(suite, commit)
+                }),
+            };
+            let SuitePlan::Keep { running, .. } = &plan else {
+                break plan;
+            };
+            if requests::keep_for_head(db, &running.id, head).await? {
+                break plan;
+            }
+            // WHY: The lane ended after these rows were read, so it cannot be kept and the suite
+            // is planned again from what is stored now.
+            earlier = requests::requests_of_cadence(db, job_id, cadence, 200).await?;
         };
         let supersede = match plan {
             SuitePlan::AlreadyAtHead => {
@@ -820,109 +839,5 @@ fn outcome_of(
         suppressed_after: None,
         recorded: None,
         not_recorded: result.not_recorded.clone(),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct HandoffStanding {
-    pub commit: Option<String>,
-    pub open: bool,
-    pub uri: String,
-    pub words: String,
-}
-
-#[derive(Debug, Clone, Default)]
-#[doc(hidden)]
-pub struct HandoffLanes {
-    pub head: String,
-    pub context: BatchCadenceContext,
-    pub latest: HashMap<String, HandoffStanding>,
-}
-
-pub(crate) async fn handoff_lanes(
-    db: &LocalDb,
-    coords: &JobCoords,
-    job_id: &str,
-    head: &str,
-    context: BatchCadenceContext,
-) -> HandoffLanes {
-    let cadences: &[&str] = if context.batched_merge_enabled && context.is_batch_issue {
-        &[BATCH, HANDOFF]
-    } else {
-        &[HANDOFF]
-    };
-    let mut rows = Vec::new();
-    for cadence in cadences {
-        rows.extend(
-            requests::requests_of_cadence(db, job_id, cadence, 200)
-                .await
-                .inspect_err(|error| log::debug!("{cadence} lanes of {job_id}: {error}"))
-                .unwrap_or_default(),
-        );
-    }
-    let mut latest = HashMap::new();
-    for row in rows {
-        latest
-            .entry(row.suite.clone())
-            .or_insert_with(|| HandoffStanding {
-                commit: row.commit_sha.clone(),
-                open: row.is_open(),
-                uri: row.uri(&coords.project_key),
-                words: match CheckRequestAnswer::of_settled(&row) {
-                    Some(answer) if !row.is_open() => requests::verdict_words(&answer),
-                    _ => requests::standing(&row),
-                },
-            });
-    }
-    HandoffLanes {
-        head: head.to_string(),
-        context,
-        latest,
-    }
-}
-
-pub(crate) const MEMBER_BATCH_NOTICE: &str =
-    "runs on the batch pull request, not on this branch; a check request answers it here";
-
-pub(crate) fn lane_notice(
-    name: &str,
-    cadence: &str,
-    standing: Option<&HandoffStanding>,
-    head: &str,
-) -> String {
-    match standing {
-        None => format!(
-            "runs at handoff: one lane is filed when this node writes its PR artifact; a check \
-             request runs it sooner: append {{suite:\"{name}\"}} to cairn:~/checks"
-        ),
-        Some(standing) => {
-            let at = standing
-                .commit
-                .as_deref()
-                .map(short)
-                .unwrap_or("an unresolved head");
-            if standing.commit.as_deref() == Some(head) {
-                if standing.open {
-                    format!(
-                        "{cadence} lane at {at}: {} ({})",
-                        standing.words, standing.uri
-                    )
-                } else {
-                    format!("{cadence} at {at}: {} ({})", standing.words, standing.uri)
-                }
-            } else {
-                let there = if standing.open {
-                    format!("its lane there is {}", standing.words)
-                } else {
-                    format!("there: {}", standing.words)
-                };
-                format!(
-                    "not checked since handoff at {at} ({there}, {}); it runs again on the next \
-                     PR-artifact write or on request",
-                    standing.uri
-                )
-            }
-        }
     }
 }

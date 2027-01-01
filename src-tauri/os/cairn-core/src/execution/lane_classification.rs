@@ -76,6 +76,11 @@ pub fn classify_lane(
         {
             Some(NoVerdict::Queued)
         }
+        NodeCheckState::Pending if status.submission_ended_without_verdict() => {
+            Some(NoVerdict::Ended {
+                detail: status.notice.clone(),
+            })
+        }
         NodeCheckState::Pending => Some(NoVerdict::NeverRan),
         NodeCheckState::Unverified => Some(NoVerdict::Ended {
             detail: status
@@ -109,6 +114,19 @@ mod tests {
         let mut submitted = pending.clone();
         submitted.request_id = Some("req".to_string());
         assert_eq!(classify(&submitted, false), (Some(NoVerdict::Queued), None));
+        let mut lost = test_status("rust-tests", "advisory", "handoff", NodeCheckState::Pending);
+        lost.notice = Some("lost, no verdict".to_string());
+        assert_eq!(
+            classify(&lost, false),
+            (
+                Some(NoVerdict::Ended {
+                    detail: Some("lost, no verdict".to_string())
+                }),
+                None
+            )
+        );
+        lost.progress = Some(cairn_checks::board::LaneProgress::Queued { behind: None });
+        assert_eq!(classify(&lost, false), (Some(NoVerdict::Queued), None));
         let running = test_status("rust-tests", "advisory", "review", NodeCheckState::Running);
         assert_eq!(classify(&running, true), (Some(NoVerdict::Running), None));
         let mut ended = test_status("lint", "advisory", "review", NodeCheckState::Unverified);

@@ -159,11 +159,12 @@ pub async fn own_checks_condition(
     let running =
         matches!(&snapshot.settlement, Settlement::Moving(moving) if !moving.running.is_empty());
     let in_flight = running
-        || snapshot.has_open_pin_bump_lanes()
+        || snapshot.has_open_requested_lanes()
         || crate::execution::checks_settlement::wave_in_flight(orch, &target.job_id).await?;
-    let owed = match &snapshot.settlement {
-        Settlement::Settled { verdictless } if snapshot.retired.is_none() => verdictless.clone(),
-        _ => Vec::new(),
+    let owed = if snapshot.retired.is_none() {
+        snapshot.wave_verdictless()
+    } else {
+        Vec::new()
     };
     if !in_flight && !owed.is_empty() {
         return Err(own_checks_unarmed(&owed));
@@ -782,14 +783,8 @@ async fn checks(
                     settled_node_result(orch, job_id, uri, suite, &snapshot, now - created).await;
                 return noting_parked_on_waiter(parked_on_waiter, answer);
             }
-            Settlement::Settled { verdictless } if own => {
-                return Ok(own_settled_result(
-                    uri,
-                    suite,
-                    &snapshot,
-                    verdictless,
-                    now - created,
-                ));
+            Settlement::Settled { .. } if own => {
+                return Ok(own_settled_result(uri, suite, &snapshot, now - created));
             }
             Settlement::Settled { .. } => {
                 let since = *verdictless_since.get_or_insert(now);
@@ -828,7 +823,7 @@ async fn checks(
         } else {
             QUIET_POLL
         };
-        if snapshot.has_open_pin_bump_lanes() {
+        if snapshot.has_open_requested_lanes() {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 _ = request_settlements.changed() => {}
@@ -1059,11 +1054,9 @@ async fn unplaced_lanes(
         .await
         .ok();
     let mut lanes = Vec::new();
-    for status in snapshot
-        .statuses
-        .iter()
-        .filter(|status| status.state == NodeCheckState::Pending)
-    {
+    for status in snapshot.statuses.iter().filter(|status| {
+        status.state == NodeCheckState::Pending && !status.submission_ended_without_verdict()
+    }) {
         let standing = status.progress.as_ref().map_or_else(
             || "selected; not yet offered to any machine".to_string(),
             |progress| progress.summary(now.max(0) as u64),
@@ -1244,14 +1237,18 @@ async fn settled_node_result(
     Ok(value.to_string())
 }
 
-fn own_settled_result(
+#[doc(hidden)]
+pub fn own_settled_result(
     uri: &str,
     suite: Option<&str>,
     snapshot: &ChecksSnapshot,
-    verdictless: &[String],
     elapsed_ms: i64,
 ) -> String {
     let answer = settled_result(uri, suite, snapshot, elapsed_ms);
+    let verdictless = snapshot.wave_verdictless();
+    if verdictless.is_empty() {
+        return answer;
+    }
     let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(&answer) else {
         return answer;
     };
@@ -1279,7 +1276,7 @@ pub fn settled_result(
     let reason = snapshot.terminal_reason.as_deref().unwrap_or(
         "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
     );
-    let states_reason = snapshot.retired.is_none() && !verdictless.is_empty();
+    let states_reason = snapshot.retired.is_none() && !snapshot.wave_verdictless().is_empty();
     let account = snapshot.lane_account(states_reason.then_some(reason));
     let mut value = serde_json::json!({
         "outcome": snapshot.outcome(),
@@ -1298,16 +1295,21 @@ pub fn settled_result(
         if !verdictless.is_empty() {
             value["verdictless"] = serde_json::json!(verdictless);
         }
-    } else if states_reason {
+    } else if !verdictless.is_empty() {
         value["verdictless"] = serde_json::json!(verdictless);
-        value["terminalReason"] = serde_json::json!(reason);
         let which = if account.verdictless_grouped {
             format!("No verdict for this tree for {} lanes", verdictless.len())
         } else {
             format!("No verdict for this tree: {}", verdictless.join(", "))
         };
+        let why = if states_reason {
+            value["terminalReason"] = serde_json::json!(reason);
+            format!("Terminal reason: {reason}.")
+        } else {
+            "Each lane's line says how it ended.".to_string()
+        };
         value["note"] = serde_json::json!(format!(
-            "{which}. Terminal reason: {reason}. Read {uri} for the node's own account."
+            "{which}. {why} Read {uri} for the node's own account."
         ));
     }
     value.to_string()

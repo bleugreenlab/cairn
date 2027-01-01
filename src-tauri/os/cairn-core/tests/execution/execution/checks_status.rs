@@ -385,7 +385,9 @@ pub(crate) mod complete_input_projection_tests {
 
     #[tokio::test]
     async fn a_rowless_handoff_lane_renders_as_runs_at_handoff_or_not_checked_since() {
-        use cairn_core::execution::checks::handoff::{HandoffLanes, HandoffStanding};
+        use cairn_core::execution::checks::handoff::{
+            HandoffLanes, HandoffStanding, StandingState,
+        };
         let mut f = armed_fixture("rust-tests").await;
         f.checks = HashMap::from([(
             "rust-tests".to_string(),
@@ -420,27 +422,127 @@ pub(crate) mod complete_input_projection_tests {
             )
             .unwrap()
         };
-        let head = "cccccccccccccccccccc".to_string();
-
         render(HandoffLanes {
-            head: head.clone(),
             context: Default::default(),
-            latest: HashMap::new(),
+            by_suite: HashMap::new(),
         });
 
         render(HandoffLanes {
-            head,
             context: Default::default(),
-            latest: HashMap::from([(
+            by_suite: HashMap::from([(
                 "rust-tests".to_string(),
                 HandoffStanding {
                     commit: Some("aaaaaaaaaaaaaaaaaaaa".into()),
-                    open: false,
+                    answers_head: false,
+                    state: StandingState::Answered,
+                    request_id: None,
                     uri: "cairn://p/proj/check-requests/r1".into(),
                     words: "recorded passed (fresh), cairn://p/proj/check-results/o1".into(),
                 },
             )]),
         });
+    }
+
+    #[tokio::test]
+    async fn a_submission_lane_reads_as_its_newest_request_stands() {
+        use cairn_config::project_settings::BatchCadenceContext;
+        use cairn_core::execution::checks::handoff::{
+            HandoffLanes, HandoffStanding, StandingState,
+        };
+        const HEAD: &str = "cccccccccccccccccccc";
+        const OLDER: &str = "aaaaaaaaaaaaaaaaaaaa";
+        let running = StandingState::Running {
+            since_unix_ms: Some(7),
+        };
+        let mut f = armed_fixture("heavy").await;
+        for when in ["handoff", "batch"] {
+            f.checks = HashMap::from([(
+                "heavy".to_string(),
+                serde_yaml::from_str(&format!("command: cargo test\nwhen: {when}\n")).unwrap(),
+            )]);
+            let batch_pr = BatchCadenceContext {
+                batched_merge_enabled: when == "batch",
+                is_batch_issue: when == "batch",
+            };
+            let read = |commit: &str, state, answers_head, context, applies: bool| {
+                let applicable: HashSet<String> =
+                    applies.then(|| "heavy".to_string()).into_iter().collect();
+                assemble_statuses(
+                    &f.orch,
+                    "job-a",
+                    &f.checks,
+                    LaneVerdicts {
+                        handoff: Some(HandoffLanes {
+                            context,
+                            by_suite: HashMap::from([(
+                                "heavy".to_string(),
+                                HandoffStanding {
+                                    commit: Some(commit.into()),
+                                    answers_head,
+                                    state,
+                                    request_id: Some("fleet-1".into()),
+                                    uri: "cairn://p/proj/check-requests/1".into(),
+                                    words: "how it stands".into(),
+                                },
+                            )]),
+                        }),
+                        ..LaneVerdicts::default()
+                    },
+                    Some(&applicable),
+                    &HashMap::new(),
+                    WaveCadence::reviewing_for_test(),
+                    None,
+                )
+                .remove(0)
+            };
+            use NodeCheckState::{NotApplicable, Pending, Running};
+            let ended = StandingState::EndedWithoutVerdict;
+            for (commit, standing, answers, expected, open) in [
+                (HEAD, StandingState::Queued, true, Pending, true),
+                (HEAD, running, true, Running, true),
+                (HEAD, StandingState::Cancelling, true, Pending, false),
+                (HEAD, ended, true, Pending, false),
+                (HEAD, StandingState::Answered, true, Pending, false),
+                (OLDER, StandingState::Queued, true, Pending, true),
+                (OLDER, running, true, Running, true),
+                (OLDER, ended, true, Pending, false),
+                (OLDER, StandingState::Answered, false, NotApplicable, false),
+                (OLDER, StandingState::Queued, false, NotApplicable, false),
+                (OLDER, ended, false, NotApplicable, false),
+            ] {
+                let case = format!("{when} {commit} {standing:?} answers={answers}");
+                let lane = read(commit, standing, answers, batch_pr, true);
+                assert_eq!(lane.state, expected, "{case}");
+                assert_eq!(lane.has_open_request(), open, "{case}");
+                assert_eq!(lane.request_id.is_some(), open, "{case}");
+                let notice = lane.notice.as_deref().unwrap();
+                assert!(notice.contains("how it stands"), "{case}: {notice}");
+                assert_eq!(
+                    notice.starts_with("not checked since handoff"),
+                    expected == NotApplicable,
+                    "{case}: {notice}"
+                );
+                let section = cairn_core::execution::checks_turn_end::format_checks_section(
+                    std::slice::from_ref(&lane),
+                    WaveCadence::reviewing_for_test(),
+                )
+                .unwrap();
+                assert!(section.contains(notice), "{case}: {section}");
+            }
+            let excluded = read(HEAD, StandingState::Queued, true, batch_pr, false);
+            assert_eq!(excluded.state, NotApplicable, "{when}: outside its impact");
+            if when == "batch" {
+                let member = BatchCadenceContext {
+                    batched_merge_enabled: true,
+                    is_batch_issue: false,
+                };
+                let lane = read(HEAD, StandingState::Queued, true, member, true);
+                assert_eq!(
+                    lane.state, NotApplicable,
+                    "a member's suite runs on the batch"
+                );
+            }
+        }
     }
 
     #[tokio::test]

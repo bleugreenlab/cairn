@@ -1456,6 +1456,49 @@ async fn handoff_messages(db: &LocalDb) -> Vec<String> {
     .unwrap()
 }
 
+#[test]
+fn a_lost_submission_lane_is_told_as_missing_with_its_own_ending() {
+    use cairn_checks::status::lane::NodeCheckState::{NotApplicable, Passed, Pending};
+
+    for when in ["handoff", "batch"] {
+        let mut lost = handoff_lane("rust-tests", Pending, None);
+        lost.when = when.to_string();
+        lost.notice = Some("handoff at af7994f8892e: lost, no verdict: it went away".to_string());
+        let mut excluded = handoff_lane("rust-lint", NotApplicable, None);
+        excluded.when = when.to_string();
+        let mut settled = handoff_snapshot(
+            vec![handoff_lane("api", Passed, Some("obs-api")), lost, excluded],
+            false,
+        );
+        settled.terminal_reason = Some("completed".to_string());
+        assert!(handoff_wave_due(&settled));
+        for message in [
+            format_checks_settled_message("builder", HANDOFF_CHECKS, &settled),
+            format_handoff_checks_message(
+                &handoff_wave("af7994f8892eb430e9b4d8928adb98677a9755aa"),
+                &HandoffSettlement::of(&settled),
+            ),
+        ] {
+            assert!(
+                message.contains("incomplete (1 passed, 1 not applicable, 1 no verdict)"),
+                "{message}"
+            );
+            assert!(
+                message.contains("- rust-tests [no verdict recorded at this head] handoff at"),
+                "{message}"
+            );
+            assert!(
+                message.contains("- rust-lint [not applicable]"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("Terminal reason"),
+                "the review wave did not end this lane: {message}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
     use cairn_checks::status::lane::NodeCheckState::{NotApplicable, Passed, Pending};

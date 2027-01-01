@@ -1804,11 +1804,20 @@ pub fn assemble_statuses(
                             BranchCadence::Batch => BATCH,
                             _ => HANDOFF,
                         };
-                        lane_notice(&name, cadence, lanes.latest.get(&name), &lanes.head)
+                        lane_notice(&name, cadence, lanes)
                     })
                 })
                 .flatten();
-            let not_applicable = main_only || at_submission || impact_excluded;
+            let submission_lane = handoff
+                .as_ref()
+                .filter(|lanes| {
+                    at_submission
+                        && !impact_excluded
+                        && check.when.on_branch(lanes.context) != BranchCadence::OnRequest
+                })
+                .and_then(|lanes| lanes.answering(&name));
+            let not_applicable =
+                main_only || impact_excluded || (at_submission && submission_lane.is_none());
 
             if let Some(lane) = rows_by_name.get(&name) {
                 let row = &lane.row;
@@ -1848,8 +1857,11 @@ pub fn assemble_statuses(
                 CheckWhen::Write => write_board.as_ref(),
                 _ => None,
             };
-            let progress = lane_board
-                .and_then(|board| grouped_lane_progress(board, &name, request_ids.get(&name)));
+            let progress = match submission_lane {
+                Some(lane) => lane.state.progress(),
+                None => lane_board
+                    .and_then(|board| grouped_lane_progress(board, &name, request_ids.get(&name))),
+            };
             let started = progress.as_ref().is_some_and(LaneProgress::is_started);
 
             let state = match lane_evidence(false, not_applicable, started) {
@@ -1869,11 +1881,15 @@ pub fn assemble_statuses(
             let notice = main_only
                 .then(|| MAIN_ONLY_NOTICE.to_string())
                 .or(handoff_notice);
+            let request_id = match submission_lane {
+                Some(lane) => lane.request_id.clone().filter(|_| progress.is_some()),
+                None => request_ids.get(&name).cloned(),
+            };
             NodeCheckStatus {
                 observation_id: None,
                 citation: None,
                 job_id: job_id.to_string(),
-                request_id: request_ids.get(&name).cloned(),
+                request_id,
                 pin_bump_suite: None,
                 name,
                 state,

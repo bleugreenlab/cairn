@@ -728,6 +728,7 @@ async fn merge_as_agent(orch: &Orchestrator) -> Result<String, String> {
 }
 
 struct Machine {
+    holding: Arc<AtomicBool>,
     failing: Arc<AtomicBool>,
     answering: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
@@ -742,6 +743,8 @@ impl Machine {
         let wake = Arc::new(tokio::sync::Notify::new());
         let failing = Arc::new(AtomicBool::new(false));
         let red = failing.clone();
+        let holding = Arc::new(AtomicBool::new(false));
+        let held = holding.clone();
         let (on, woken) = (answering.clone(), wake.clone());
         tokio::spawn(async move {
             let id = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
@@ -756,6 +759,9 @@ impl Machine {
                                 offered.push(entry_id);
                             }
                         }
+                        Some(ExecutorMessage::Granted { batch: Some(batch), .. })
+                            if held.load(Ordering::SeqCst)
+                                && format!("{batch:?}").contains("echo heavy") => {}
                         Some(ExecutorMessage::Granted { request, batch: Some(batch), .. }) => {
                             let exit = i32::from(red.load(Ordering::SeqCst));
                             let outcome = answered(&request, &batch.items[0].header, generation, exit);
@@ -783,10 +789,15 @@ impl Machine {
             }
         });
         Self {
+            holding,
             failing,
             answering,
             wake,
         }
+    }
+
+    fn hold_heavy(&self) {
+        self.holding.store(true, Ordering::SeqCst);
     }
 
     fn fail(&self) {
@@ -1447,6 +1458,139 @@ async fn a_checks_subscriber_is_told_whichever_cadence_finishes_last() {
         }
         let told = await_settled_notice(&f.db, &h1).await;
         assert_eq!(told.len(), 1, "{first} ended with no verdict: {told:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_checks_subscriber_waits_out_an_open_handoff_lane_after_the_review_wave() {
+    use cairn_checks::status::lane::{NodeCheckState, NodeCheckStatus};
+    use cairn_core::execution::checks_settlement::node_checks_settlement;
+    use cairn_core::execution::checks_status::node_check_statuses;
+    use cairn_core::internal::orchestrator::wakes::route_checks_settled_edges_for_issue;
+
+    async fn heavy(orch: &Orchestrator) -> NodeCheckStatus {
+        node_check_statuses(orch, BUILDER)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|lane| lane.name == "heavy")
+            .unwrap()
+    }
+
+    let checks = "checks:
+  quick:
+    command: echo quick
+    when: review
+  heavy:
+    command: echo heavy
+    when: handoff
+";
+    let Some(f) =
+        fixture_checking(checks, |project| (snapshot(project), "builder".to_string())).await
+    else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    let machine = Machine::attach(&orch);
+    machine.hold_heavy();
+    machine.answer(true);
+    let h1 = opened_at_h1(&f, &orch).await;
+    f.db.execute_script(format!(
+        "INSERT INTO wake_subscriptions (id, job_id, source_kind, source_ref, state, created_by,
+                                         created_at, updated_at, one_shot)
+           VALUES ('sub-checks', '{FILER}', 'condition', '{NODE_URI}/checks', 'active', 'agent',
+                   1, 1, 0);"
+    ))
+    .await
+    .unwrap();
+    end_turn(&orch).await;
+    let submission = current(&f.db).await.unwrap().fingerprint();
+    await_review(&f.db, &submission, "the builder rests").await;
+
+    let deadline = std::time::Instant::now() + DEADLINE;
+    loop {
+        let quick = node_check_statuses(&orch, BUILDER)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|lane| lane.name == "quick")
+            .unwrap();
+        if quick.state == NodeCheckState::Passed && !orch.turn_end_checks_in_flight(BUILDER) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{quick:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let told = "SELECT COUNT(*) FROM delivery_receipts WHERE fact_key LIKE 'condition:%'";
+    let open = heavy(&orch).await;
+    assert!(open.has_open_request(), "{open:?}");
+    route_checks_settled_edges_for_issue(&orch, ISSUE)
+        .await
+        .unwrap();
+    let waiting = node_checks_settlement(&orch, BUILDER, None).await.unwrap();
+    assert!(!waiting.settlement.is_settled(), "{}", waiting.tally());
+    assert_eq!(count(&f.db, told).await, 0, "the handoff lane is open");
+    assert!(settled_notices(&f.db).await.is_empty());
+
+    lose_lane(&f, &orch, &h1, "heavy").await;
+    assert_eq!(count(&f.db, told).await, 1, "told once its last lane ended");
+    let settled = node_checks_settlement(&orch, BUILDER, None).await.unwrap();
+    assert_eq!(settled.verdict(), "incomplete", "{}", settled.tally());
+    assert_eq!(settled.tally(), "1 passed, 1 no verdict");
+    let notices = await_settled_notice(&f.db, &h1).await;
+    assert!(notices[0].contains("verdictless[heavy]"), "{notices:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_handoff_lane_reads_as_running_once_a_machine_runs_it() {
+    use cairn_checks::status::lane::NodeCheckState;
+    use cairn_core::execution::checks_status::node_check_statuses;
+
+    let Some(f) = fixture_checking(
+        "checks:\n  heavy:\n    command: echo heavy\n    when: handoff\n",
+        |project| (snapshot(project), "builder".to_string()),
+    )
+    .await
+    else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    let machine = Machine::attach(&orch);
+    machine.hold_heavy();
+    opened_at_h1(&f, &orch).await;
+    for (answering, expected) in [
+        (false, NodeCheckState::Pending),
+        (true, NodeCheckState::Running),
+    ] {
+        machine.answer(answering);
+        let deadline = std::time::Instant::now() + DEADLINE;
+        loop {
+            let lane = node_check_statuses(&orch, BUILDER)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|lane| lane.name == "heavy")
+                .unwrap();
+            assert!(lane.has_open_request(), "{lane:?}");
+            if lane.state == expected {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never {expected:?}: {lane:?}; {:?}",
+                lanes(&f.db).await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 

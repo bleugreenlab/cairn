@@ -48,7 +48,9 @@ fn push_settlement_body(out: &mut String, snapshot: &ChecksSnapshot) {
                 .as_deref()
                 .filter(|reason| wave.contains(reason)),
         ),
-        (None, Some(_)) if snapshot.retired.is_none() => {
+        (None, Some(_))
+            if snapshot.retired.is_none() && !snapshot.wave_verdictless().is_empty() =>
+        {
             let reason = snapshot.terminal_reason.as_deref().unwrap_or(
                 "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
             );
@@ -622,7 +624,7 @@ pub(crate) async fn route_handoff_checks_edge(
         }
         HandoffEvidence::Submission { at_ms, wave_ended } => match read().await {
             // WHY: Before any wave is on record, a lane without a verdict may still be about to run.
-            Some(snapshot) if *wave_ended || snapshot.every_lane_answered() => {
+            Some(snapshot) if *wave_ended || snapshot.no_wave_owes_a_verdict() => {
                 submission_settlement(orch, &wave, *at_ms, snapshot).await
             }
             _ => Ok(None),
