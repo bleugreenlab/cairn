@@ -1,4 +1,4 @@
-use crate::config::project_settings::{BranchCadence, CheckCommand, CheckWhen};
+use crate::config::project_settings::{CheckCommand, CheckWhen};
 use crate::execution::cache::{HeadVerdictKeys, OwnedHeadVerdictKeys};
 use crate::execution::check_parsers::ParsedCheckResult;
 use crate::execution::checks::load_checks_contract_at_revision;
@@ -1795,27 +1795,14 @@ pub fn assemble_statuses(
             let at_submission = matches!(check.when, CheckWhen::Handoff | CheckWhen::Batch);
             let handoff_notice = (at_submission && !impact_excluded)
                 .then(|| {
-                    use crate::execution::checks::handoff::{
-                        lane_notice, BATCH, HANDOFF, MEMBER_BATCH_NOTICE,
-                    };
-                    handoff.as_ref().map(|lanes| {
-                        let cadence = match check.when.on_branch(lanes.context) {
-                            BranchCadence::OnRequest => return MEMBER_BATCH_NOTICE.to_string(),
-                            BranchCadence::Batch => BATCH,
-                            _ => HANDOFF,
-                        };
-                        lane_notice(&name, cadence, lanes)
-                    })
+                    handoff
+                        .as_ref()
+                        .map(|lanes| lanes.notice(&name, check.when))
                 })
                 .flatten();
             let submission_lane = handoff
                 .as_ref()
-                .filter(|lanes| {
-                    at_submission
-                        && !impact_excluded
-                        && check.when.on_branch(lanes.context) != BranchCadence::OnRequest
-                })
-                .and_then(|lanes| lanes.answering(&name));
+                .and_then(|lanes| lanes.owed_at_head(&name, check.when, impact_excluded));
             let not_applicable =
                 main_only || impact_excluded || (at_submission && submission_lane.is_none());
 
@@ -1952,7 +1939,19 @@ pub async fn check_wake_body(orch: &Orchestrator, job_id: &str) -> Option<String
             None
         });
     let rows = plan_verdict_rows(&db, &coords.project_id, job_id, &plan).await;
-    let (mut lanes, mut unanswered) = head_wake_lanes(&plan, rows);
+    let handoff = if node_retirement(orch, job_id).await.is_some() {
+        None
+    } else {
+        let context =
+            crate::execution::checks::batch_context::batch_cadence_context(orch, job_id).await;
+        Some(
+            crate::execution::checks::handoff::handoff_lanes(
+                &db, &coords, job_id, &plan.head, context,
+            )
+            .await,
+        )
+    };
+    let (mut lanes, mut unanswered) = head_wake_lanes(&plan, rows, handoff.as_ref());
     let held = wake_compile_holds(&db, job_id, &plan, &mut lanes, &mut unanswered).await;
     let attributions = wake_attributions(orch, &db, &coords, job_id, &plan.base, &lanes).await;
     format_check_wake_body(
@@ -1970,7 +1969,7 @@ async fn wake_compile_holds(
     job_id: &str,
     plan: &WavePlan,
     lanes: &mut Vec<LaneRow>,
-    unanswered: &mut Vec<String>,
+    unanswered: &mut Vec<(String, String)>,
 ) -> Vec<(String, String)> {
     use crate::execution::checks_base_compile::store;
     use cairn_checks::compile_hold::hold_line;
@@ -2002,26 +2001,40 @@ async fn wake_compile_holds(
             continue;
         };
         lanes.retain(|lane| &lane.row.check_name != name);
-        unanswered.retain(|lane| lane != name);
+        unanswered.retain(|(lane, _)| lane != name);
         held.push((name.clone(), line));
     }
     held
 }
 
-fn head_wake_lanes(plan: &WavePlan, rows: Vec<LaneRow>) -> (Vec<LaneRow>, Vec<String>) {
+fn head_wake_lanes(
+    plan: &WavePlan,
+    rows: Vec<LaneRow>,
+    handoff: Option<&crate::execution::checks::handoff::HandoffLanes>,
+) -> (Vec<LaneRow>, Vec<(String, String)>) {
     let lanes: Vec<LaneRow> = rows
         .into_iter()
         .filter(|lane| plan.checks.contains_key(&lane.row.check_name))
         .collect();
-    let mut unanswered: Vec<String> = plan
+    let mut unanswered: Vec<(String, String)> = plan
         .checks
         .iter()
-        .filter(|(name, check)| {
-            matches!(check.when, CheckWhen::Review | CheckWhen::Write)
-                && plan.applicable_names.contains(*name)
-                && !lanes.iter().any(|lane| &lane.row.check_name == *name)
+        .filter(|(name, _)| !lanes.iter().any(|lane| &lane.row.check_name == *name))
+        .filter_map(|(name, check)| {
+            let applies = plan.applicable_names.contains(name);
+            let detail = match check.when {
+                CheckWhen::Review | CheckWhen::Write => {
+                    applies.then(|| "no verdict recorded at this head".to_string())
+                }
+                CheckWhen::Handoff | CheckWhen::Batch => handoff.and_then(|lanes| {
+                    lanes
+                        .owed_at_head(name, check.when, !applies)
+                        .map(|_| lanes.notice(name, check.when))
+                }),
+                CheckWhen::Main => None,
+            };
+            detail.map(|detail| (name.clone(), detail))
         })
-        .map(|(name, _)| name.clone())
         .collect();
     unanswered.sort();
     (lanes, unanswered)

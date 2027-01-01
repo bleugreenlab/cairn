@@ -1140,6 +1140,20 @@ pub(crate) mod complete_input_projection_tests {
         let statuses = node_check_statuses(&f.orch, "job-a")
             .await
             .expect("a node with a recorded plan has lanes");
+        for lane in &statuses {
+            if lane.has_open_request() || lane.submission_ended_without_verdict() {
+                let notice = lane
+                    .notice
+                    .as_deref()
+                    .expect("a submission lane's standing");
+                let line = format!("\u{2298} {} \u{2014} {notice}", lane.name);
+                assert!(wake.contains(&line), "missing {line:?}:\n{wake}");
+            }
+        }
+        let statuses: Vec<NodeCheckStatus> = statuses
+            .into_iter()
+            .filter(|lane| lane.state != NodeCheckState::NotApplicable)
+            .collect();
         let count = |state| statuses.iter().filter(|s| s.state == state).count();
         let (passed, failed) = (count(NodeCheckState::Passed), count(NodeCheckState::Failed));
         let silent = statuses.len() - passed - failed;
@@ -1157,6 +1171,214 @@ pub(crate) mod complete_input_projection_tests {
             "the wake must say what /checks shows ({headline}):\n{wake}"
         );
         wake
+    }
+
+    struct SubmittedWake {
+        f: Fixture,
+        head: String,
+        _node: projection_testing::SubmittedNode,
+    }
+
+    impl SubmittedWake {
+        async fn new(config: &'static [u8]) -> Self {
+            use projection_testing::{captured_keys, submitted_node, HeadConfig};
+            let node = submitted_node(HeadConfig::InTree(Some(config)))
+                .await
+                .expect("a live node needs jj");
+            crate::execution::arm(&node.orch);
+            let config_dir = node.orch.config_dir.clone();
+            let repo = config_dir.join("repo");
+            let mut f = Fixture::new("quick").await;
+            f.orch = node.orch.clone();
+            f.db = node.db.clone();
+            f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+            f.checks = cairn_core::config::project_settings::parse_project_settings(
+                std::str::from_utf8(config).unwrap(),
+            )
+            .unwrap()
+            .0
+            .checks
+            .unwrap();
+            let head = node.head.clone();
+            let base = cairn_core_base::jj::tests::git_stdout(&repo, &["rev-parse", "main"]);
+            let keys = captured_keys(
+                &f,
+                &cairn_core_base::jj::environment(&node.orch.jj_binary_path, &config_dir),
+                &cairn_core_base::jj::project_store_dir(&config_dir, &repo),
+                &head,
+                &base,
+            );
+            f.observe(&keys, true, "quick-head");
+            let plan = WavePlan {
+                changed_paths: None,
+                base_lint: None,
+                capture: None,
+                governing_revision: None,
+                head: head.clone(),
+                base,
+                tree_hash: keys.tree_hash.clone(),
+                checks: f.checks.clone(),
+                applicable_names: f
+                    .checks
+                    .keys()
+                    .filter(|name| *name != "excluded")
+                    .cloned()
+                    .collect(),
+                whole_suite_hashes: Default::default(),
+                input_hashes: keys.input_hashes.clone(),
+                expected_toolchain: keys.expected_toolchain.clone(),
+                unsupported: BTreeMap::new(),
+            };
+            f.db.execute(
+                "INSERT INTO turn_end_check_attempts(id,job_id,state,sealed_commit,plan_json,created_at,updated_at)
+                   VALUES('wave-1','job-a','completed',?1,?2,1,1)",
+                (head.clone(), serde_json::to_string(&plan).unwrap()),
+            )
+            .await
+            .unwrap();
+            Self {
+                f,
+                head,
+                _node: node,
+            }
+        }
+
+        async fn request(&self, suite: &str, cadence: &str, state: &str, kept: bool) {
+            let (commit, kept_for) = if kept {
+                ("a".repeat(40), serde_json::json!([self.head]))
+            } else {
+                (self.head.clone(), serde_json::json!([]))
+            };
+            self.request_at(suite, cadence, state, &commit, &kept_for.to_string())
+                .await;
+        }
+
+        async fn request_at(
+            &self,
+            suite: &str,
+            cadence: &str,
+            state: &str,
+            commit: &str,
+            kept_for: &str,
+        ) {
+            self.f
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO check_requests(id,project_id,suite,subject_job_id,consumer,
+                        requester_ref,requester_job_id,priority,state,commit_sha,cadence,kept_for_heads,
+                        accepted_at_ms,state_since_ms,updated_ms)
+                     VALUES(?1,'project-a',?1,'job-a','requested','handoff','job-a','review_check',
+                        ?2,?3,?4,?5,1,1,1)",
+                    (
+                        suite.to_string(),
+                        state.to_string(),
+                        commit.to_string(),
+                        cadence.to_string(),
+                        kept_for.to_string(),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn wake(&self) -> String {
+            self.f
+                .orch
+                .node_check_status_cache
+                .invalidate("job-a", "the fixture moved a request");
+            wake_agreeing_with_checks(&self.f).await
+        }
+
+        async fn assert_all_passing(&self, case: &str) {
+            let wake = self.wake().await;
+            assert!(
+                wake.starts_with("Project checks on this node: all 1 passing (quick)."),
+                "{case}: {wake}"
+            );
+        }
+    }
+
+    const HANDOFF_CHECKS: &[u8] = b"checks:
+  quick: {command: echo quick, when: review}
+  heavy: {command: echo heavy, when: handoff}
+  excluded: {command: echo excluded, when: handoff, impact: ['docs/**']}
+";
+
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_wake_counts_each_submission_lane_answering_the_head_without_a_verdict() {
+        let node = SubmittedWake::new(HANDOFF_CHECKS).await;
+        node.assert_all_passing("nothing was submitted").await;
+
+        node.request("excluded", "handoff", "queued", false).await;
+        node.assert_all_passing("outside its impact").await;
+
+        node.request_at("heavy", "handoff", "queued", &"a".repeat(40), "[]")
+            .await;
+        node.assert_all_passing("submitted only at an earlier head")
+            .await;
+
+        for kept in [false, true] {
+            for state in ["queued", "running", "lost", "cancelled"] {
+                node.request("heavy", "handoff", state, kept).await;
+                let wake = node.wake().await;
+                assert!(
+                    wake.starts_with(
+                        "Project checks on this node: none failing; 1 of 2 without a verdict."
+                    ),
+                    "{state} kept={kept}: {wake}"
+                );
+                assert!(wake.contains("\u{2713} passing: quick"), "{wake}");
+            }
+        }
+
+        node.request("heavy", "handoff", "queued", false).await;
+        node.f
+            .db
+            .execute("UPDATE issues SET status='merged' WHERE id='issue-a'", ())
+            .await
+            .unwrap();
+        node.assert_all_passing("a resolved issue").await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_wake_counts_a_batch_lane_only_on_the_batch_pull_request() {
+        use cairn_config::project_settings::BatchCadenceContext;
+        use cairn_core::execution::checks::batch_context::testing::set_context;
+        let node = SubmittedWake::new(
+            b"checks:
+  quick: {command: echo quick, when: review}
+  heavy: {command: echo heavy, when: batch}
+",
+        )
+        .await;
+        let on = |is_batch_issue| {
+            set_context(
+                &node.f.orch,
+                "job-a",
+                BatchCadenceContext {
+                    batched_merge_enabled: true,
+                    is_batch_issue,
+                },
+            )
+        };
+        on(true);
+        node.assert_all_passing("the batch has not filed it").await;
+        for state in ["queued", "lost"] {
+            node.request("heavy", "batch", state, false).await;
+            on(true);
+            let wake = node.wake().await;
+            assert!(
+                wake.starts_with(
+                    "Project checks on this node: none failing; 1 of 2 without a verdict."
+                ),
+                "{state}: {wake}"
+            );
+            on(false);
+            node.assert_all_passing("a member's suite runs on the batch")
+                .await;
+        }
     }
 
     #[tokio::test]

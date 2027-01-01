@@ -64,10 +64,25 @@ pub struct HandoffLanes {
 }
 
 impl HandoffLanes {
-    pub(crate) fn answering(&self, suite: &str) -> Option<&HandoffStanding> {
+    pub(crate) fn owed_at_head(
+        &self,
+        suite: &str,
+        when: CheckWhen,
+        impact_excluded: bool,
+    ) -> Option<&HandoffStanding> {
+        let filed_here = matches!(when, CheckWhen::Handoff | CheckWhen::Batch)
+            && when.on_branch(self.context) != BranchCadence::OnRequest;
         self.by_suite
             .get(suite)
-            .filter(|standing| standing.answers_head)
+            .filter(|standing| filed_here && !impact_excluded && standing.answers_head)
+    }
+
+    pub(crate) fn notice(&self, suite: &str, when: CheckWhen) -> String {
+        match when.on_branch(self.context) {
+            BranchCadence::OnRequest => MEMBER_BATCH_NOTICE.to_string(),
+            BranchCadence::Batch => lane_notice(suite, BATCH, self),
+            _ => lane_notice(suite, HANDOFF, self),
+        }
     }
 }
 
@@ -151,10 +166,10 @@ pub(crate) async fn handoff_lanes(
     HandoffLanes { context, by_suite }
 }
 
-pub(crate) const MEMBER_BATCH_NOTICE: &str =
+const MEMBER_BATCH_NOTICE: &str =
     "runs on the batch pull request, not on this branch; a check request answers it here";
 
-pub(crate) fn lane_notice(name: &str, cadence: &str, lanes: &HandoffLanes) -> String {
+fn lane_notice(name: &str, cadence: &str, lanes: &HandoffLanes) -> String {
     let Some(standing) = lanes.by_suite.get(name) else {
         return format!(
             "runs at handoff: one lane is filed when this node writes its PR artifact; a check \

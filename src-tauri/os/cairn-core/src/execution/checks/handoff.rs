@@ -18,7 +18,7 @@ pub use batch_filing::{
     missing_lanes,
 };
 mod standing;
-pub(crate) use standing::{handoff_lanes, lane_notice, MEMBER_BATCH_NOTICE};
+pub(crate) use standing::handoff_lanes;
 #[doc(hidden)]
 pub use standing::{standing_request, HandoffLanes, HandoffStanding, StandingState};
 

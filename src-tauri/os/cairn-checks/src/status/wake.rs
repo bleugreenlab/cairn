@@ -26,7 +26,7 @@ pub struct WaveCancellations {
 #[doc(hidden)]
 pub fn format_check_wake_body(
     lanes: &[LaneRow],
-    unanswered: &[String],
+    unanswered: &[(String, String)],
     held: &[(String, String)],
     unsupported: &BTreeMap<String, UnsupportedCheck>,
     attributions: &HashMap<String, BaseAttribution>,
@@ -58,10 +58,10 @@ pub fn format_check_wake_body(
                 .any(|cancelled| cancelled.name == lane.row.check_name)
         })
         .collect();
-    let unanswered: Vec<&String> = unanswered
+    let unanswered: Vec<&(String, String)> = unanswered
         .iter()
-        .filter(|name| !unsupported.contains_key(*name))
-        .filter(|name| !cancelled.iter().any(|cancelled| &cancelled.name == *name))
+        .filter(|(name, _)| !unsupported.contains_key(name))
+        .filter(|(name, _)| !cancelled.iter().any(|cancelled| &cancelled.name == name))
         .collect();
     if lanes.is_empty()
         && unanswered.is_empty()
@@ -110,12 +110,7 @@ pub fn format_check_wake_body(
                 wake_no_verdict_detail(row, existence),
             )
         })
-        .chain(unanswered.iter().map(|name| {
-            (
-                (*name).clone(),
-                "no verdict recorded at this head".to_string(),
-            )
-        }))
+        .chain(unanswered.into_iter().cloned())
         .chain(held.iter().cloned())
         .collect();
     without_verdict.sort_by(|left, right| left.0.cmp(&right.0));

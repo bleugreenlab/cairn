@@ -456,6 +456,31 @@ fn a_lane_that_named_no_failure_carries_its_output_tail() {
 }
 
 #[test]
+fn an_open_submission_lane_is_counted_beside_a_failing_one() {
+    let lanes = [LaneRow::from(verdict_row("typecheck", false))];
+    let open = ("rust-tests".to_string(), "how it stands".to_string());
+
+    let body = format_check_wake_body(
+        &lanes,
+        &[open],
+        &[],
+        &BTreeMap::new(),
+        &HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert!(
+        body.contains("1 of 2 failing, 1 without a verdict"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\u{2298} rust-tests \u{2014} how it stands"),
+        "{body}"
+    );
+}
+
+#[test]
 fn a_clean_run_says_so_in_one_line() {
     wake([verdict_row("lint", true), verdict_row("api", true)]).unwrap();
 
