@@ -3,9 +3,9 @@ use zeroize::Zeroizing;
 
 use super::api::LinearUrls;
 use super::store;
-use crate::orchestrator::Orchestrator;
-use crate::security::broker::{store as slots, CredentialSource};
-use crate::security::mcp_oauth::{
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::security::broker::{store as slots, CredentialSource};
+use cairn_core::security::mcp_oauth::{
     refresh_access_token, revoke_token, RevokeError, TokenKind, TokenRequestError, TokenSet,
 };
 

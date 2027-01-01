@@ -90,9 +90,6 @@ axum = { version = "0.8", features = ["ws"] }
 axum-extra = { version = "0.10", features = ["typed-header"] }
 futures-util = "0.3"
 bytes = "1"
-# The relay doorbell's client. Same line as cairn-exec's, so the lock gains no
-# copy: TLS features are declared here, never inherited.
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 async-trait = "0.1"
 cairn-common = { path = "../cairn-common", features = ["approval-verification", "pq-sig"] }
 cairn-uri = { path = "../cairn-uri" }

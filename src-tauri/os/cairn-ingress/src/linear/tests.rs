@@ -10,11 +10,11 @@ use super::api::LinearUrls;
 use super::setup::{self, AppCredentials, ProjectRef};
 use super::store::{self, Outgoing};
 use super::{custody, inbound, milestones, outbound, sessions};
-use crate::ingress::consume::{consume, Consumed, EndpointEvent};
-use crate::ingress::EndpointRecord;
-use crate::orchestrator::Orchestrator;
-use crate::routes::fixture::orchestrator;
-use crate::security::mcp_oauth::TokenSet;
+use crate::consume::{consume, Consumed, EndpointEvent};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::routes::fixture::orchestrator;
+use cairn_core::security::mcp_oauth::TokenSet;
+use cairn_core_base::ingress::EndpointRecord;
 
 const SESSION: &str = "3f2b8c1e-6d0a-4c57-9e21-7a5d4b8f0c93";
 const CLIENT_SECRET: &str = "client-secret-Zq81Lm4Xv7Rt2Nc9";
@@ -164,8 +164,8 @@ async fn linear() -> (LinearUrls, Arc<Linear>) {
 }
 
 pub(crate) async fn connect(db: &LocalDb, project_id: &str, organization: &str) {
-    crate::security::secret_store::open_for_test();
-    crate::ingress::upsert_endpoint(
+    cairn_core::security::secret_store::open_for_test();
+    cairn_core_base::ingress::upsert_endpoint(
         db,
         &EndpointRecord {
             id: format!("src_{project_id}"),
@@ -1083,8 +1083,8 @@ async fn setup_sign_in_and_disconnect_keep_every_secret_out_of_the_status() {
     let temp = tempfile::tempdir().unwrap();
     let (orch, _db) = orchestrator(temp.path(), &[]).await;
     let (urls, linear) = linear().await;
-    let (relay, seen) = crate::ingress::endpoints::testing::relay().await;
-    crate::ingress::endpoints::testing::connect_channel(&orch).await;
+    let (relay, seen) = crate::endpoints::testing::relay().await;
+    crate::endpoints::testing::connect_channel(&orch).await;
     let project = ProjectRef {
         id: "p",
         key: "cairn",

@@ -7,8 +7,10 @@ use cairn_uri::{
 };
 use serde_json::Value;
 
-use cairn_core::ingress::{self, endpoints, EndpointRecord, IngressEventRow};
+use cairn_core::ingress::{custody, relay_url};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::ingress::{self, EndpointRecord, IngressEventRow};
+use cairn_ingress::endpoints;
 
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 const RECENT_DELIVERIES: i64 = 20;
@@ -110,7 +112,7 @@ async fn endpoint_block(orch: &Orchestrator, key: &str, endpoint: &EndpointRecor
 }
 
 fn secret_line(endpoint: &EndpointRecord) -> String {
-    match ingress::custody::held(&endpoint.id) {
+    match custody::held(&endpoint.id) {
         Ok(true) => "stored in Cairn; copy it from Settings → Event endpoints".into(),
         Ok(false) => "not held on this machine".into(),
         Err(error) => format!("cannot be checked right now ({error})"),
@@ -118,7 +120,7 @@ fn secret_line(endpoint: &EndpointRecord) -> String {
 }
 
 async fn refresh_note(orch: &Orchestrator) -> Option<String> {
-    match endpoints::refresh(orch, &ingress::relay_url(), REFRESH_TIMEOUT).await {
+    match endpoints::refresh(orch, &relay_url(), REFRESH_TIMEOUT).await {
         Ok(()) => None,
         Err(error) => Some(format!(
             "> Showing the last known grant and status: {error}\n"
@@ -334,7 +336,7 @@ fn external_reply(endpoint: &EndpointRecord) -> String {
             .as_deref()
             .map(|url| format!(" Its URL is {url}."))
             .unwrap_or_default(),
-        if ingress::custody::held(&endpoint.id) == Ok(true) {
+        if custody::held(&endpoint.id) == Ok(true) {
             " Its secret is stored in Cairn; copy it from Settings → Event endpoints."
         } else {
             ""
@@ -347,7 +349,7 @@ pub(crate) async fn mint(
     project_key: &str,
     payload: &Value,
 ) -> Result<String, String> {
-    mint_at(orch, &ingress::relay_url(), project_key, payload).await
+    mint_at(orch, &relay_url(), project_key, payload).await
 }
 
 async fn mint_at(
@@ -418,7 +420,7 @@ pub(crate) async fn patch(
     name: &str,
     payload: &Value,
 ) -> Result<String, String> {
-    patch_at(orch, &ingress::relay_url(), project_key, name, payload).await
+    patch_at(orch, &relay_url(), project_key, name, payload).await
 }
 
 async fn patch_at(
@@ -460,7 +462,7 @@ pub(crate) async fn revoke(
     let endpoint = ingress::active_endpoint_named(&orch.db.local, &project_id, name)
         .await?
         .ok_or_else(|| format!("{key} has no live endpoint named '{name}'"))?;
-    endpoints::revoke(orch, &ingress::relay_url(), &endpoint).await?;
+    endpoints::revoke(orch, &relay_url(), &endpoint).await?;
     Ok(format!(
         "Revoked endpoint {name} ({}). Events it sends from now on are not delivered.",
         endpoint.id
@@ -470,8 +472,8 @@ pub(crate) async fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::ingress::consume::{consume, EndpointEvent};
     use cairn_core::routes::fixture::orchestrator;
+    use cairn_ingress::consume::{consume, EndpointEvent};
     use serde_json::json;
 
     async fn endpoint(db: &cairn_core_base::storage::LocalDb, name: &str, granted: bool) {
@@ -535,7 +537,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = orchestrator(temp.path(), &[]).await;
         endpoint(&db, "bugs", true).await;
-        let cairn_core::ingress::consume::Consumed::Delivered { ingress_event_id } = consume(
+        let cairn_ingress::consume::Consumed::Delivered { ingress_event_id } = consume(
             &orch,
             event(
                 "bugs",
@@ -560,7 +562,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_secret_is_never_rendered() {
-        use cairn_core::ingress::endpoints::testing::{
+        use cairn_ingress::endpoints::testing::{
             connect_channel, relay, MINTED_SECRET, ROTATED_SECRET,
         };
         cairn_core::security::secret_store::open_for_test();
@@ -582,7 +584,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            ingress::custody::reveal_for_copy(&endpoint.id)
+            custody::reveal_for_copy(&endpoint.id)
                 .unwrap()
                 .as_deref()
                 .map(String::as_str),
@@ -592,7 +594,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            ingress::custody::reveal_for_copy(&endpoint.id)
+            custody::reveal_for_copy(&endpoint.id)
                 .unwrap()
                 .as_deref()
                 .map(String::as_str),

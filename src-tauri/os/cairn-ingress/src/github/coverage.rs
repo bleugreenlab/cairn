@@ -1,7 +1,7 @@
 // WHY: An owner-level installation can exclude this repository, so probe repository coverage separately.
 use std::time::Duration;
 
-use crate::security::broker::github::{app_authority, API_BASE};
+use cairn_core::security::broker::github::{app_authority, API_BASE};
 use cairn_core_base::services::{HttpClient, HttpResponse};
 use cairn_core_base::storage::LocalDb;
 
@@ -22,7 +22,7 @@ pub enum Coverage {
 }
 
 pub async fn repository_coverage(db: &LocalDb, http: &dyn HttpClient, full_name: &str) -> Coverage {
-    let Some(name) = crate::projects::inspection::repository_full_name(full_name)
+    let Some(name) = cairn_core::projects::inspection::repository_full_name(full_name)
         .filter(|name| name == full_name)
     else {
         return Coverage::Unknown {
@@ -35,11 +35,11 @@ pub async fn repository_coverage(db: &LocalDb, http: &dyn HttpClient, full_name:
     let owner = name
         .split_once('/')
         .map_or(name.as_str(), |(owner, _)| owner);
-    let installation = crate::github::credentials::get_installation_for_owner(db, owner)
+    let installation = cairn_core::github::credentials::get_installation_for_owner(db, owner)
         .await
         .ok()
         .flatten();
-    let slug = crate::github::credentials::get_github_credentials(db)
+    let slug = cairn_core::github::credentials::get_github_credentials(db)
         .await
         .ok()
         .and_then(|credentials| credentials.app_slug);

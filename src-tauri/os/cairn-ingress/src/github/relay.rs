@@ -2,12 +2,10 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use crate::{
-    github::credentials,
-    ingress::sync::{EventOutcome, RelayEvent},
-    orchestrator::Orchestrator,
-    routes::RouteFact,
-};
+use crate::sync::{EventOutcome, RelayEvent};
+use cairn_core::github::{comment_context, credentials};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::routes::RouteFact;
 
 #[derive(Debug, PartialEq)]
 pub enum TriggerDecision {
@@ -85,17 +83,6 @@ fn contains_mention(body: &str, app_slug: &str) -> bool {
             || character == '@')
     })
     .any(|word| word.to_ascii_lowercase() == mention)
-}
-
-pub(crate) fn comment_context(
-    repository: &str,
-    kind: &str,
-    number: &str,
-    author: &str,
-    url: &str,
-    text: &str,
-) -> String {
-    format!("Repository: {repository}\nGitHub {kind}: #{number}\nAuthor: @{author}\nURL: {url}\n\n{text}")
 }
 
 #[doc(hidden)]
@@ -190,7 +177,7 @@ impl BranchPush {
 
 #[derive(Debug, PartialEq, Eq)]
 enum BranchPushOutcome {
-    Default(crate::projects::remote::PushRemoteSyncOutcome),
+    Default(cairn_core::projects::remote::PushRemoteSyncOutcome),
     NoMatchingProject,
     Untracked,
     Observed { project_id: String },
@@ -203,13 +190,13 @@ async fn handle_branch_push(
     let Some(branch) = push.branch() else {
         return Ok(BranchPushOutcome::Untracked);
     };
-    let source = crate::orchestrator::base_branch_sync::Source::Push;
+    let source = cairn_core::internal::orchestrator::base_branch_sync::Source::Push;
     let observation = orch.base_branch_sync.observe();
     if cairn_core_base::projects::remote::is_default_branch_push(
         &push.git_ref,
         &push.default_branch,
     ) {
-        let outcome = crate::projects::remote::match_project_for_default_branch_push(
+        let outcome = cairn_core::projects::remote::match_project_for_default_branch_push(
             &orch.db.local,
             &orch.config_dir,
             orch.services.git.as_ref(),
@@ -219,12 +206,12 @@ async fn handle_branch_push(
         )
         .await
         .map_err(|error| error.to_string())?;
-        if let crate::projects::remote::PushRemoteSyncOutcome::Matched {
+        if let cairn_core::projects::remote::PushRemoteSyncOutcome::Matched {
             project_id,
             default_branch,
         } = &outcome
         {
-            crate::orchestrator::base_branch_sync::observe_remote_tip(
+            cairn_core::internal::orchestrator::base_branch_sync::observe_remote_tip(
                 orch,
                 project_id,
                 default_branch,
@@ -234,7 +221,7 @@ async fn handle_branch_push(
             )
             .await;
         }
-        if outcome != crate::projects::remote::PushRemoteSyncOutcome::IgnoredNonDefaultRef {
+        if outcome != cairn_core::projects::remote::PushRemoteSyncOutcome::IgnoredNonDefaultRef {
             return Ok(BranchPushOutcome::Default(outcome));
         }
     }
@@ -251,14 +238,15 @@ async fn handle_branch_push(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project.id)
         .await
         .map_err(|error| error.to_string())?;
-    let default_branch = crate::orchestrator::base_advance::load_project_default_branch(
-        &db,
-        &orch.config_dir,
-        &project.id,
-    )
-    .await?
-    .ok_or_else(|| format!("project {} is gone", project.id))?;
-    let tracked = crate::orchestrator::base_advance::load_tracked_base_branches(
+    let default_branch =
+        cairn_core::internal::orchestrator::base_advance::load_project_default_branch(
+            &db,
+            &orch.config_dir,
+            &project.id,
+        )
+        .await?
+        .ok_or_else(|| format!("project {} is gone", project.id))?;
+    let tracked = cairn_core::internal::orchestrator::base_advance::load_tracked_base_branches(
         &db,
         &project.id,
         &default_branch,
@@ -267,7 +255,7 @@ async fn handle_branch_push(
     if default_branch != branch && !tracked.iter().any(|tracked| tracked == branch) {
         return Ok(BranchPushOutcome::Untracked);
     }
-    crate::orchestrator::base_branch_sync::observe_remote_tip(
+    cairn_core::internal::orchestrator::base_branch_sync::observe_remote_tip(
         orch,
         &project.id,
         branch,
@@ -341,14 +329,14 @@ pub async fn process_event(
         return Ok(ProcessEventOutcome::UnmappedMention);
     };
     // WHY: Commit the fact before advancing the cursor, but dispatch routes separately so they cannot stall it.
-    crate::routes::mint(
+    cairn_core::routes::mint(
         orch,
-        crate::routes::Mint {
+        cairn_core::routes::Mint {
             fact: comment_fact(&comment, &project.key, origin),
             record_ref: comment.url.clone(),
             record_id: Some(comment.comment_id.to_string()),
             project_id: Some(&project.id),
-            presence: crate::routes::log::operator_presence().await,
+            presence: cairn_core::routes::log::operator_presence().await,
             actor_job_id: None,
         },
     )
@@ -390,7 +378,7 @@ pub(crate) async fn handle_github_event(
             detail: "no GitHub App is connected on this install".into(),
         };
     };
-    let processed = match crate::routes::installation_machine_origin(orch) {
+    let processed = match cairn_core::routes::installation_machine_origin(orch) {
         Ok(origin) => {
             process_event(
                 orch,
@@ -446,14 +434,14 @@ mod tests {
                     .build(),
             ),
             temp.join("config"),
-            crate::surface_testing::surface_ports(),
+            cairn_core::surface_testing::surface_ports(),
         )
         .build();
         (orch, db)
     }
 
     fn machine(orch: &Orchestrator) -> cairn_core_base::issues::authorship::IssueAuthorship {
-        crate::routes::installation_machine_origin(orch).unwrap()
+        cairn_core::routes::installation_machine_origin(orch).unwrap()
     }
 
     fn comment(author: &str, author_type: &str, body: &str) -> Value {
@@ -554,7 +542,8 @@ mod tests {
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
         let temp = tempfile::tempdir().unwrap().keep();
-        let outside_reads = Arc::new(crate::surface_testing::OutsideResolutionReads::default());
+        let outside_reads =
+            Arc::new(cairn_core::surface_testing::OutsideResolutionReads::default());
         let orch = Orchestrator::builder(
             Arc::new(cairn_core_base::db::DbState::new(
                 db.clone(),
@@ -577,7 +566,7 @@ mod tests {
         let outcome = handle_branch_push(&orch, &mapped).await.unwrap();
         assert!(matches!(
             outcome,
-            BranchPushOutcome::Default(crate::projects::remote::PushRemoteSyncOutcome::Matched { ref project_id, .. }) if project_id == "proj"
+            BranchPushOutcome::Default(cairn_core::projects::remote::PushRemoteSyncOutcome::Matched { ref project_id, .. }) if project_id == "proj"
         ));
         let state = orch.base_branch_sync.snapshot("proj", "main").unwrap();
         assert_eq!(
@@ -586,7 +575,7 @@ mod tests {
         );
         assert_eq!(
             state.remote_tip_source,
-            Some(crate::orchestrator::base_branch_sync::Source::Push)
+            Some(cairn_core::internal::orchestrator::base_branch_sync::Source::Push)
         );
         outside_reads.expect_read("proj", "main").await;
 
@@ -594,7 +583,7 @@ mod tests {
         assert_eq!(
             handle_branch_push(&orch, &unmapped).await.unwrap(),
             BranchPushOutcome::Default(
-                crate::projects::remote::PushRemoteSyncOutcome::NoMatchingProject
+                cairn_core::projects::remote::PushRemoteSyncOutcome::NoMatchingProject
             )
         );
 
@@ -640,8 +629,9 @@ mod tests {
             .returning(|_| Ok("git@github.com:acme/repo.git".into()));
         git.expect_fetch_origin_branch()
             .returning(|_, _| Err("git fetch origin failed: offline".into()));
-        let outside_reads = Arc::new(crate::surface_testing::OutsideResolutionReads::default());
-        let (orch, db) = crate::routes::fixture::orchestrator_with_ports(
+        let outside_reads =
+            Arc::new(cairn_core::surface_testing::OutsideResolutionReads::default());
+        let (orch, db) = cairn_core::routes::fixture::orchestrator_with_ports(
             temp.path(),
             &[],
             cairn_core_base::services::testing::TestServicesBuilder::new().with_git(git),
@@ -654,27 +644,20 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::ingress::consume::tests::github_app_endpoint(&db).await;
+        crate::consume::tests::github_app_endpoint(&db).await;
 
-        let consumed = crate::ingress::consume::consume(
+        let consumed = crate::consume::consume(
             &orch,
-            crate::ingress::consume::tests::app_event(
-                60,
-                "push",
-                push("refs/heads/main", "acme/repo"),
-            ),
+            crate::consume::tests::app_event(60, "push", push("refs/heads/main", "acme/repo")),
             Some("cairn-app"),
         )
         .await;
 
         assert!(
-            matches!(
-                consumed,
-                crate::ingress::consume::Consumed::Delivered { .. }
-            ),
+            matches!(consumed, crate::consume::Consumed::Delivered { .. }),
             "{consumed:?}"
         );
-        let row = crate::ingress::recent_events(&db, "src_app", 1)
+        let row = cairn_core_base::ingress::recent_events(&db, "src_app", 1)
             .await
             .unwrap()
             .remove(0);

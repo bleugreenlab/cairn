@@ -17,6 +17,7 @@ pub mod execution_outputs;
 pub mod git;
 pub mod handoff;
 pub mod identity;
+pub mod ingress;
 pub mod issues;
 pub mod jj;
 pub mod jobs;

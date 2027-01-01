@@ -3,8 +3,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::EndpointRecord;
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::ingress::EndpointRecord;
 
 pub const FIRST_PARTY_TOPICS: &[&str] = &["cairn.bugs"];
 
@@ -25,13 +25,17 @@ struct Channel {
 }
 
 impl Channel {
-    fn of(channel: &super::channel::RelayChannel) -> Result<Option<Self>, String> {
+    fn of(channel: &cairn_core::ingress::channel::RelayChannel) -> Result<Option<Self>, String> {
         let Some(open) = channel.open()? else {
             return Ok(None);
         };
         let secret = open
             .secret()
-            .ok_or_else(|| super::channel::Unreadable::Secret.message().to_string())?
+            .ok_or_else(|| {
+                cairn_core::ingress::channel::Unreadable::Secret
+                    .message()
+                    .to_string()
+            })?
             .to_string();
         Ok(Some(Self {
             id: open.channel_id,
@@ -41,13 +45,14 @@ impl Channel {
 }
 
 async fn ensured_channel(orch: &Orchestrator, relay_url: &str) -> Result<Channel, String> {
-    let channel = super::channel::ensure(&orch.db.local, &orch.relay, relay_url).await?;
+    let channel =
+        cairn_core::ingress::channel::ensure(&orch.db.local, &orch.relay, relay_url).await?;
     Channel::of(&channel)?
         .ok_or_else(|| "the relay channel has no id after registration".to_string())
 }
 
 async fn existing_channel(orch: &Orchestrator) -> Result<Option<Channel>, String> {
-    Channel::of(&super::channel::get_relay_channel(&orch.db.local).await?)
+    Channel::of(&cairn_core::ingress::channel::get_relay_channel(&orch.db.local).await?)
 }
 
 pub const PROVIDERS: &[&str] = &["first-party", "cairn-hmac", "github", "linear", "bearer"];
@@ -187,7 +192,7 @@ async fn keep_generated_secret(
     let Some(secret) = secret else {
         return Ok(());
     };
-    if let Err(error) = super::custody::store(&endpoint.id, &secret) {
+    if let Err(error) = cairn_core::ingress::custody::store(&endpoint.id, &secret) {
         if let Err(revoke_error) = revoke(orch, relay_url, endpoint).await {
             log::warn!(
                 "endpoint {} is live on the api with no stored secret, and revoking it failed: {revoke_error}",
@@ -208,7 +213,7 @@ pub async fn mint(
 ) -> Result<EndpointRecord, String> {
     validate(&spec)?;
     if let Some((project_id, _)) = spec.project {
-        if super::active_endpoint_named(&orch.db.local, project_id, spec.name)
+        if cairn_core_base::ingress::active_endpoint_named(&orch.db.local, project_id, spec.name)
             .await?
             .is_some()
         {
@@ -239,7 +244,7 @@ pub async fn mint(
     if let Some(secret) = spec.provider_secret {
         body["secret"] = json!(secret);
     }
-    let response = super::relay_client()
+    let response = cairn_core::ingress::relay_client()
         .await?
         .post(format!(
             "{}/channels/{}/endpoints",
@@ -260,7 +265,7 @@ pub async fn mint(
         .await
         .map_err(|_| "invalid relay response to the mint".to_string())?;
     let endpoint = record(&channel.id, endpoint, chrono::Utc::now().timestamp_millis());
-    super::upsert_endpoint(&orch.db.local, &endpoint).await?;
+    cairn_core_base::ingress::upsert_endpoint(&orch.db.local, &endpoint).await?;
     keep_generated_secret(orch, relay_url, &endpoint, secret).await?;
     Ok(endpoint)
 }
@@ -282,7 +287,7 @@ pub async fn rotate(
         Some(secret) => json!({ "secret": secret }),
         None => json!({}),
     };
-    let response = super::relay_client()
+    let response = cairn_core::ingress::relay_client()
         .await?
         .post(format!(
             "{}/channels/{}/endpoints/{}/rotate",
@@ -310,9 +315,9 @@ pub async fn rotate(
         created_at: endpoint.created_at,
         ..record(&channel.id, wire, endpoint.created_at)
     };
-    super::upsert_endpoint(&orch.db.local, &rotated).await?;
+    cairn_core_base::ingress::upsert_endpoint(&orch.db.local, &rotated).await?;
     if let Some(secret) = secret {
-        super::custody::store(&rotated.id, &secret).map_err(|error| {
+        cairn_core::ingress::custody::store(&rotated.id, &secret).map_err(|error| {
             format!(
                 "The endpoint was rotated, but its new secret could not be stored ({error}). Rotate it again."
             )
@@ -329,7 +334,7 @@ pub async fn revoke(
     let channel = existing_channel(orch).await?.ok_or_else(|| {
         "This install has no relay channel, so it has no endpoint to revoke".to_string()
     })?;
-    let response = super::relay_client()
+    let response = cairn_core::ingress::relay_client()
         .await?
         .delete(format!(
             "{}/channels/{}/endpoints/{}",
@@ -350,9 +355,9 @@ pub async fn revoke(
         revoked_at: Some(chrono::Utc::now().timestamp_millis()),
         ..endpoint.clone()
     };
-    super::upsert_endpoint(&orch.db.local, &revoked).await?;
+    cairn_core_base::ingress::upsert_endpoint(&orch.db.local, &revoked).await?;
     if endpoint.provider != "first-party" {
-        if let Err(error) = super::custody::forget(&endpoint.id) {
+        if let Err(error) = cairn_core::ingress::custody::forget(&endpoint.id) {
             log::warn!(
                 "revoked endpoint {} but could not delete its stored secret: {error}",
                 endpoint.id
@@ -370,7 +375,7 @@ pub async fn refresh(
     let Some(channel) = existing_channel(orch).await? else {
         return Ok(());
     };
-    let response = super::relay_client()
+    let response = cairn_core::ingress::relay_client()
         .await?
         .get(format!(
             "{}/channels/{}/endpoints",
@@ -390,7 +395,7 @@ pub async fn refresh(
         .await
         .map_err(|error| format!("invalid relay response: {error}"))?;
     for wire in endpoints {
-        let known = super::get_endpoint(&orch.db.local, &wire.id).await?;
+        let known = cairn_core_base::ingress::get_endpoint(&orch.db.local, &wire.id).await?;
         let created_at = known
             .as_ref()
             .map(|endpoint| endpoint.created_at)
@@ -399,7 +404,7 @@ pub async fn refresh(
         if let Some(known) = known {
             fresh.revoked_at = known.revoked_at.or(fresh.revoked_at);
         }
-        super::upsert_endpoint(&orch.db.local, &fresh).await?;
+        cairn_core_base::ingress::upsert_endpoint(&orch.db.local, &fresh).await?;
     }
     Ok(())
 }
@@ -415,7 +420,7 @@ pub mod testing {
     pub const ROTATED_SECRET: &str = "Rotated-by-the-api-3Vn8Hd5Jc1Ty";
 
     pub async fn relay() -> (String, Seen) {
-        crate::security::secret_store::open_for_test();
+        cairn_core::security::secret_store::open_for_test();
         use axum::{body::Bytes, http::HeaderMap, http::Method, http::Uri, Router};
         let seen: Seen = Arc::default();
         let record = seen.clone();
@@ -481,7 +486,8 @@ pub mod testing {
     }
 
     pub async fn connect_channel(orch: &Orchestrator) {
-        crate::ingress::channel::testing::connect(&orch.db.local, "ch-1", "channel-secret").await;
+        cairn_core::ingress::channel::testing::connect(&orch.db.local, "ch-1", "channel-secret")
+            .await;
     }
 
     pub type Seen = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
@@ -491,7 +497,7 @@ pub mod testing {
 pub(crate) mod tests {
     pub use super::testing::*;
     use super::*;
-    use crate::routes::fixture::orchestrator;
+    use cairn_core::routes::fixture::orchestrator;
 
     #[test]
     fn endpoint_names_are_short_lowercase_slugs() {
@@ -518,7 +524,7 @@ pub(crate) mod tests {
         let (url, seen) = relay().await;
         let minted = mint(&orch, &url, bugs("bugs")).await.unwrap();
         assert_eq!(minted.channel_id, "ch-new");
-        let channel = crate::ingress::channel::get_relay_channel(&db)
+        let channel = cairn_core::ingress::channel::get_relay_channel(&db)
             .await
             .unwrap();
         let open = channel.open().unwrap().unwrap();
@@ -550,10 +556,10 @@ pub(crate) mod tests {
         refresh(&orch, &url, Duration::from_secs(3)).await.unwrap();
         assert!(seen.lock().unwrap().is_empty());
         assert_eq!(
-            crate::ingress::channel::get_relay_channel(&db)
+            cairn_core::ingress::channel::get_relay_channel(&db)
                 .await
                 .unwrap(),
-            crate::ingress::channel::RelayChannel::default()
+            cairn_core::ingress::channel::RelayChannel::default()
         );
     }
     #[tokio::test]
@@ -571,7 +577,7 @@ pub(crate) mod tests {
             .contains("already has a live endpoint"));
 
         refresh(&orch, &url, Duration::from_secs(3)).await.unwrap();
-        let refreshed = crate::ingress::get_endpoint(&db, &minted.id)
+        let refreshed = cairn_core_base::ingress::get_endpoint(&db, &minted.id)
             .await
             .unwrap()
             .unwrap();
@@ -583,10 +589,12 @@ pub(crate) mod tests {
 
         let revoked = revoke(&orch, &url, &refreshed).await.unwrap();
         assert_eq!(revoked.status, "revoked");
-        assert!(crate::ingress::active_endpoint_named(&db, "p", "bugs")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            cairn_core_base::ingress::active_endpoint_named(&db, "p", "bugs")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let seen = seen.lock().unwrap().clone();
         let calls: Vec<_> = seen
@@ -620,7 +628,7 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn an_external_mint_stores_its_secret_through_rotate_and_revoke() {
-        crate::security::secret_store::open_for_test();
+        cairn_core::security::secret_store::open_for_test();
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = orchestrator(temp.path(), &[]).await;
         connect_channel(&orch).await;
@@ -647,7 +655,7 @@ pub(crate) mod tests {
         );
         assert!(!format!("{minted:?}").contains(MINTED_SECRET));
         assert_eq!(
-            super::super::custody::reveal_for_copy(&minted.id)
+            cairn_core::ingress::custody::reveal_for_copy(&minted.id)
                 .unwrap()
                 .as_deref()
                 .map(String::as_str),
@@ -661,18 +669,18 @@ pub(crate) mod tests {
         let rotated = rotate(&orch, &url, &minted, None).await.unwrap();
         assert!(!format!("{rotated:?}").contains(ROTATED_SECRET));
         assert_eq!(
-            super::super::custody::reveal_for_copy(&minted.id)
+            cairn_core::ingress::custody::reveal_for_copy(&minted.id)
                 .unwrap()
                 .as_deref()
                 .map(String::as_str),
             Some(ROTATED_SECRET)
         );
-        let mirrored = crate::ingress::get_endpoint(&db, &minted.id)
+        let mirrored = cairn_core_base::ingress::get_endpoint(&db, &minted.id)
             .await
             .unwrap()
             .unwrap();
         revoke(&orch, &url, &mirrored).await.unwrap();
-        assert!(!super::super::custody::held(&minted.id).unwrap());
+        assert!(!cairn_core::ingress::custody::held(&minted.id).unwrap());
     }
     #[tokio::test]
     async fn minting_refuses_what_the_api_would() {

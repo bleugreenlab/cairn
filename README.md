@@ -48,6 +48,7 @@ the dependency versions Cairn ships.
 | [`cairn-mcp-server`](src-tauri/os/cairn-mcp-server/README.md) | The tool schema and MCP protocol server over stdio and streamable HTTP |
 | [`cairn-pr`](src-tauri/os/cairn-pr/README.md) | The pull-request host: serves the engine's PR port and starts forge reconciliation |
 | [`cairn-inference-host`](src-tauri/os/cairn-inference-host/README.md) | Local model deployments in operation, above the engine: starts and stops, verification, profile generation, runs, and the served model API; implements its inference port |
+| [`cairn-ingress`](src-tauri/os/cairn-ingress/README.md) | The external event runtime above the engine: the relay loop, event endpoints, GitHub App events, and project Linear apps |
 | [`cairn-publications`](src-tauri/os/cairn-publications/README.md) | The publication actor for desktop releases, executor builds and tool pins, above the engine; implements its publication port |
 | [`cairn-routes`](src-tauri/os/cairn-routes/README.md) | The route runtime above the engine: indexes the fact log, runs routes, delivers wakes, and records routing feedback |
 | [`cairn-cmd`](src-tauri/os/cairn-cmd/README.md) | The `cairn` command-line helper agents and scripts use |

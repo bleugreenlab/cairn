@@ -40,7 +40,6 @@ mod dev_instances;
 mod effects;
 mod ended_jobs;
 mod gateway;
-mod ingress;
 mod issues;
 mod judgment_host;
 mod messages;

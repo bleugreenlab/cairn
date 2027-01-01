@@ -6,32 +6,17 @@ use serde::Serialize;
 use super::api::{self, LinearUrls};
 use super::store::{self, now, Connection};
 use super::{custody, routing};
-use crate::ingress::endpoints::{self, MintSpec};
-use crate::ingress::EndpointRecord;
-use crate::orchestrator::Orchestrator;
-use crate::security::mcp_oauth::{exchange_code, generate_pkce, generate_state};
+use crate::endpoints::{self, MintSpec};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::linear::PendingSignIn;
+use cairn_core::security::mcp_oauth::{exchange_code, generate_pkce, generate_state};
+use cairn_core_base::ingress::EndpointRecord;
 
 pub const CALLBACK_PATH: &str = "/linear/callback";
 pub const SCOPES: &str = "read,write,app:assignable,app:mentionable";
 
 pub(super) const SIGN_IN_MAX_AGE_SECS: i64 = 600;
 const MAX_BODY_BYTES: i64 = 1024 * 1024;
-
-pub struct PendingSignIn {
-    project_id: String,
-    client_id: String,
-    verifier: String,
-    redirect_uri: String,
-    pub(super) created_at: i64,
-}
-
-impl std::fmt::Debug for PendingSignIn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingSignIn")
-            .field("project_id", &self.project_id)
-            .finish_non_exhaustive()
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectRef<'a> {
@@ -95,12 +80,12 @@ pub async fn status(
     let db = &orch.db.local;
     let connection = store::connection(db, project.id).await?;
     let endpoint = match connection.as_ref().and_then(|c| c.endpoint_id.as_deref()) {
-        Some(id) => crate::ingress::get_endpoint(db, id).await?,
+        Some(id) => cairn_core_base::ingress::get_endpoint(db, id).await?,
         None => None,
     };
     let last_event_at = match &endpoint {
         Some(endpoint) => {
-            crate::ingress::endpoint_stats(db, &endpoint.id)
+            cairn_core_base::ingress::endpoint_stats(db, &endpoint.id)
                 .await?
                 .last_event_at
         }
@@ -202,8 +187,11 @@ async fn usable_endpoint(
     connection: &Connection,
 ) -> Result<Option<EndpointRecord>, String> {
     let recorded = match &connection.endpoint_id {
-        Some(id) => crate::ingress::get_endpoint(db, id).await?,
-        None => crate::ingress::active_endpoint_named(db, project_id, super::ENDPOINT_NAME).await?,
+        Some(id) => cairn_core_base::ingress::get_endpoint(db, id).await?,
+        None => {
+            cairn_core_base::ingress::active_endpoint_named(db, project_id, super::ENDPOINT_NAME)
+                .await?
+        }
     };
     match recorded {
         Some(endpoint) if endpoint.provider != super::PROVIDER => Err(format!(

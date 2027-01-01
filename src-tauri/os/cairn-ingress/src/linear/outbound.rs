@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::api::{self, ApiError, LinearUrls};
 use super::custody::{self, TokenError};
 use super::store::{self, now, InstallationKey, OutboundRow, SignIn};
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
 
 const POLL: Duration = Duration::from_secs(5);
 pub(super) const MAX_ATTEMPTS: i64 = 12;
@@ -77,7 +77,7 @@ pub async fn maintain(orch: Orchestrator, urls: LinearUrls) {
             }
             Err(error) => log::warn!("Linear's outbound queue could not be read: {error}"),
         }
-        let _ = tokio::time::timeout(POLL, orch.linear.outbound.notified()).await;
+        let _ = tokio::time::timeout(POLL, orch.linear.outbound_notified()).await;
     }
 }
 

@@ -295,7 +295,8 @@ async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), 
             .copied()
             .unwrap_or(policy.default_retention_ms),
     );
-    while cairn_core::ingress::prune_events(&orch.db.local, ingress_cutoff, PRUNE_BATCH).await?
+    while cairn_core_base::ingress::prune_events(&orch.db.local, ingress_cutoff, PRUNE_BATCH)
+        .await?
         == PRUNE_BATCH as u64
     {
         tokio::task::yield_now().await;

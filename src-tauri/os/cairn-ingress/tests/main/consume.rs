@@ -1,11 +1,11 @@
 use cairn_common::identity::{
     Address, AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationMethod,
 };
-use cairn_core::ingress::consume::tests::*;
-use cairn_core::ingress::consume::*;
-use cairn_core::ingress::IngressEventRow;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::fixture::orchestrator;
+use cairn_core_base::ingress::IngressEventRow;
+use cairn_ingress::consume::tests::*;
+use cairn_ingress::consume::*;
 use serde_json::{json, Value};
 
 async fn count(db: &cairn_core_base::storage::LocalDb, sql: &str) -> i64 {
@@ -13,9 +13,9 @@ async fn count(db: &cairn_core_base::storage::LocalDb, sql: &str) -> i64 {
 }
 
 async fn external_endpoint(db: &cairn_core_base::storage::LocalDb, id: &str, provider: &str) {
-    cairn_core::ingress::upsert_endpoint(
+    cairn_core_base::ingress::upsert_endpoint(
         db,
-        &cairn_core::ingress::EndpointRecord {
+        &cairn_core_base::ingress::EndpointRecord {
             id: id.into(),
             channel_id: "ch-1".into(),
             project_id: Some("p".into()),
@@ -291,7 +291,7 @@ async fn mapped_orchestrator(
 }
 
 async fn app_row(db: &cairn_core_base::storage::LocalDb) -> IngressEventRow {
-    cairn_core::ingress::recent_events(db, "src_app", 1)
+    cairn_core_base::ingress::recent_events(db, "src_app", 1)
         .await
         .unwrap()
         .remove(0)

@@ -1424,7 +1424,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
- "tokio-tungstenite 0.26.2",
  "toml",
  "tracing",
  "unigram",
@@ -1751,6 +1750,37 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "cairn-ingress"
+version = "0.14.17"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "cairn-attention",
+ "cairn-checkenv",
+ "cairn-checks",
+ "cairn-common",
+ "cairn-core",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-secret-store",
+ "cairn-tls",
+ "cairn-uri",
+ "chrono",
+ "ctor",
+ "futures-util",
+ "log",
+ "rand 0.8.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2127,6 +2157,7 @@ dependencies = [
  "cairn-impact",
  "cairn-inference",
  "cairn-inference-host",
+ "cairn-ingress",
  "cairn-mcp",
  "cairn-models",
  "cairn-object-serve",
@@ -2188,6 +2219,7 @@ dependencies = [
  "cairn-core-base",
  "cairn-db",
  "cairn-domain",
+ "cairn-ingress",
  "cairn-uri",
  "chrono",
  "ctor",
@@ -2643,6 +2675,7 @@ dependencies = [
  "cairn-gui-client",
  "cairn-inference",
  "cairn-inference-host",
+ "cairn-ingress",
  "cairn-judgment",
  "cairn-mcp",
  "cairn-models",

@@ -3,10 +3,10 @@ use super::Writer;
 use cairn_common::contract::ChangeItem;
 use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::linear::sessions::{self, Caller, Queued, Target};
-use cairn_core::linear::{routing, setup, store};
 use cairn_core_base::resource_support::home::resolve_home_relative_resource_uri;
 use cairn_core_base::resource_support::values::ResourceMutationResult;
+use cairn_ingress::linear::sessions::{self, Caller, Queued, Target};
+use cairn_ingress::linear::{routing, setup, store};
 use cairn_uri::{canonical_project, CairnResource, ResourceKind, ThreadHome};
 use serde_json::Value;
 

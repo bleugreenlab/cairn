@@ -121,7 +121,7 @@ pub async fn restore(db: &LocalDb) {
 }
 
 async fn register_stored(db: &LocalDb) -> Result<(), String> {
-    for endpoint in super::active_endpoints(db).await? {
+    for endpoint in cairn_core_base::ingress::active_endpoints(db).await? {
         if endpoint.provider != "first-party" {
             crate::security::broker::ingress_secret(&endpoint.id, "startup registration")?;
         }
@@ -129,8 +129,8 @@ async fn register_stored(db: &LocalDb) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn is_registered(endpoint_id: &str) -> bool {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn is_registered(endpoint_id: &str) -> bool {
     guards()
         .lock()
         .expect("ingress custody poisoned")

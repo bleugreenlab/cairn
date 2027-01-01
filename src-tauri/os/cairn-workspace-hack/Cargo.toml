@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: 576797ce423cfe826053eb24d0faf5193a7aa6ee28fbab4bf79c6ac35c61ddb5
+# inputs-fingerprint: 141cfdf0d8698bee61d672105a50fe5dd338c8fbee65ec9f93ea1f0b733c4a80
 
 [package]
 name = "cairn-workspace-hack"
@@ -42,6 +42,7 @@ ws-cairn-fleet = ["dep:cairn-fleet", "cairn-fleet/internal-api", "cairn-fleet/te
 ws-cairn-gui-client = ["dep:cairn-gui-client", "cairn-gui-client/bridge"]
 ws-cairn-inference = ["dep:cairn-inference", "cairn-inference/test-utils"]
 ws-cairn-inference-host = ["dep:cairn-inference-host", "cairn-inference-host/test-utils"]
+ws-cairn-ingress = ["dep:cairn-ingress", "cairn-ingress/test-utils"]
 ws-cairn-judgment = ["dep:cairn-judgment", "cairn-judgment/test-utils"]
 ws-cairn-mcp = ["dep:cairn-mcp", "cairn-mcp/test-utils"]
 ws-cairn-models = ["dep:cairn-models", "cairn-models/test-utils"]
@@ -81,6 +82,7 @@ cairn-fleet = { path = "../cairn-fleet", optional = true, default-features = fal
 cairn-gui-client = { path = "../cairn-gui-client", optional = true, default-features = false }
 cairn-inference = { path = "../cairn-inference", optional = true, default-features = false }
 cairn-inference-host = { path = "../cairn-inference-host", optional = true, default-features = false }
+cairn-ingress = { path = "../cairn-ingress", optional = true, default-features = false }
 cairn-judgment = { path = "../cairn-judgment", optional = true, default-features = false }
 cairn-mcp = { path = "../cairn-mcp", optional = true, default-features = false }
 cairn-models = { path = "../cairn-models", optional = true, default-features = false }

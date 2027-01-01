@@ -3,9 +3,11 @@ use std::time::Duration;
 use base64::Engine;
 use rand::RngCore;
 
-use crate::github::credentials::{self, AppSecret};
-use crate::ingress::{channel, custody, endpoints, EndpointRecord};
-use crate::orchestrator::Orchestrator;
+use crate::endpoints;
+use cairn_core::github::credentials::{self, AppSecret};
+use cairn_core::ingress::{channel, custody};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::ingress::EndpointRecord;
 use cairn_core_base::services::HttpClient;
 
 const RATE_PER_MIN: i64 = 600;
@@ -37,7 +39,7 @@ fn generate_secret() -> String {
 }
 
 async fn app_endpoints(orch: &Orchestrator) -> Result<Vec<EndpointRecord>, String> {
-    Ok(crate::ingress::active_endpoints(&orch.db.local)
+    Ok(cairn_core_base::ingress::active_endpoints(&orch.db.local)
         .await?
         .into_iter()
         .filter(EndpointRecord::is_github_app)
@@ -108,7 +110,7 @@ pub async fn ensure(
         // WHY: Cairn makes this secret and sets it on both sides, so nobody has anything to
         // enter. The App's key is read first, because without it only one side could be set.
         None => {
-            crate::security::broker::github::app_authority(&orch.db.local).await?;
+            cairn_core::security::broker::github::app_authority(&orch.db.local).await?;
             log::warn!(
                 "The GitHub App's webhook secret cannot be read from the secret store; replacing it"
             );
@@ -189,14 +191,14 @@ pub async fn ensure(
         );
         return Ok(pointed(false));
     }
-    let app = crate::security::broker::github::app_authority(&orch.db.local).await?;
+    let app = cairn_core::security::broker::github::app_authority(&orch.db.local).await?;
     if !changed {
-        let current = crate::github::api::get_app_webhook_config(http, &app).await?;
+        let current = cairn_core::github::api::get_app_webhook_config(http, &app).await?;
         if current.url.as_deref() == Some(url.as_str()) {
             return Ok(pointed(false));
         }
     }
-    crate::github::api::update_app_webhook_url(http, &app, &url, Some(&secret)).await?;
+    cairn_core::github::api::update_app_webhook_url(http, &app, &url, Some(&secret)).await?;
     log::info!(
         "Pointed the GitHub App's webhook at its endpoint {}",
         endpoint.id
@@ -239,7 +241,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    const TEST_KEY: &str = include_str!("../../tests/fixtures/test_rsa_key.pem");
+    const TEST_KEY: &str = include_str!("../../../cairn-core/tests/fixtures/test_rsa_key.pem");
     const SECRET: &str = "5f0c7e2a9b1d4c6e8f0a2b4c6d8e0f1a3b5c7d9e";
     const OTHER_SECRET: &str = "c4b2a0918f7e6d5c4b3a29180f7e6d5c4b3a2918";
 
@@ -374,7 +376,7 @@ mod tests {
         app_id: i64,
         secret: Option<&str>,
     ) {
-        crate::security::secret_store::open_for_test();
+        cairn_core::security::secret_store::open_for_test();
         credentials::store_app_secret(app_id, AppSecret::PrivateKey, TEST_KEY).unwrap();
         match secret {
             Some(secret) => {
@@ -401,12 +403,12 @@ mod tests {
         async fn new(temp: &std::path::Path) -> Self {
             let world = Self::bare(temp).await;
             connect_app(&world.db, 1, Some(SECRET)).await;
-            crate::ingress::endpoints::testing::connect_channel(&world.orch).await;
+            crate::endpoints::testing::connect_channel(&world.orch).await;
             world
         }
 
         async fn bare(temp: &std::path::Path) -> Self {
-            let (orch, db) = crate::routes::fixture::orchestrator(temp, &[]).await;
+            let (orch, db) = cairn_core::routes::fixture::orchestrator(temp, &[]).await;
             let relay = Shared::default();
             let relay_url = relay_server(relay.clone()).await;
             Self {
@@ -443,7 +445,7 @@ mod tests {
         }
 
         async fn endpoint(&self, id: &str) -> EndpointRecord {
-            crate::ingress::get_endpoint(&self.db, id)
+            cairn_core_base::ingress::get_endpoint(&self.db, id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -488,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_ensure_mints_once_and_points_the_app_with_its_url_and_secret() {
-        crate::security::secret_store::open_for_test();
+        cairn_core::security::secret_store::open_for_test();
         let temp = tempfile::tempdir().unwrap();
         let world = World::new(temp.path()).await;
         let github = github("https://api.cairn.test/relay/hook/ch-1");
@@ -645,13 +647,13 @@ mod tests {
         let calls = world.calls().len();
         let row = channel::get_relay_channel(&world.db).await.unwrap();
         let github = github("https://old.test");
-        let broken = crate::security::secret_store::break_for_test();
+        let broken = cairn_core::security::secret_store::break_for_test();
 
         world.ensure(&github).await.unwrap_err();
         channel::ensure(&world.db, &world.orch.relay, &world.relay_url)
             .await
             .unwrap_err();
-        crate::ingress::sync::sync_once(&world.orch, &world.relay_url)
+        crate::sync::sync_once(&world.orch, &world.relay_url)
             .await
             .unwrap_err();
         assert!(credentials::get_github_credentials(&world.db)
@@ -678,7 +680,7 @@ mod tests {
         assert_eq!(world.ensure(&github).await.unwrap(), Ensured::NoApp);
 
         connect_app(&world.db, 1, Some(SECRET)).await;
-        crate::ingress::endpoints::testing::connect_channel(&world.orch).await;
+        crate::endpoints::testing::connect_channel(&world.orch).await;
         channel::mark_rejected(&world.db).await.unwrap();
         assert_eq!(
             world.ensure(&github).await.unwrap(),
@@ -819,7 +821,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let world = World::new(temp.path()).await;
         let (old_app, _) = pointed(&world.ensure(&github("https://old.test")).await.unwrap());
-        crate::ingress::upsert_endpoint(
+        cairn_core_base::ingress::upsert_endpoint(
             &world.db,
             &EndpointRecord {
                 id: "src_hook".into(),
@@ -899,7 +901,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let world = World::bare(temp.path()).await;
         world.relay.lock().unwrap().plain_http = true;
-        crate::ingress::endpoints::testing::connect_channel(&world.orch).await;
+        crate::endpoints::testing::connect_channel(&world.orch).await;
         let maintainer =
             cairn_common::task::spawn(maintain(world.orch.clone(), world.relay_url.clone()));
 

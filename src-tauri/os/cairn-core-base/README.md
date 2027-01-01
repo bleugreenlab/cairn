@@ -24,6 +24,7 @@ taking a dependency on orchestration, delivery, or authorization policy.
 - [`merge_requests`](src/merge_requests/mod.rs) holds merge-request records: context
   lookups, the landing journal, submissions, cached conflict probes, and the
   main-checkout merge gate.
+- [`ingress`](src/ingress.rs) holds the event endpoint and received event rows.
 - [`threads`](src/threads/mod.rs) holds thread databases: the SQL
   [`namespace`](src/threads/namespace/mod.rs), the
   [`db_store`](src/threads/db_store.rs) that applies writes, headlines,

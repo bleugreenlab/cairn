@@ -68,7 +68,7 @@ pub fn store_app_secret(app_id: i64, secret: AppSecret, value: &str) -> Result<(
 }
 
 // WHY: `Err` is a store that cannot answer yet; `Ok(None)` is a value that needs re-entry.
-pub(crate) fn read_app_secret(
+pub fn read_app_secret(
     app_id: i64,
     secret: AppSecret,
 ) -> Result<Option<Zeroizing<String>>, String> {

@@ -1,31 +1,30 @@
-pub mod api;
-pub mod custody;
-pub mod inbound;
-pub mod milestones;
-pub mod outbound;
-pub mod routing;
-pub mod sessions;
-pub mod setup;
-pub mod store;
-
-#[cfg(test)]
-pub(crate) mod tests;
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
-pub const ENDPOINT_NAME: &str = "linear";
-pub const PROVIDER: &str = "linear";
-pub const SESSION_EVENT: &str = "agentsessionevent";
+pub struct PendingSignIn {
+    pub project_id: String,
+    pub client_id: String,
+    pub verifier: String,
+    pub redirect_uri: String,
+    pub created_at: i64,
+}
+
+impl std::fmt::Debug for PendingSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSignIn")
+            .field("project_id", &self.project_id)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct LinearSignals {
     inbound: Notify,
     outbound: Notify,
     refreshes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    pub(crate) sign_ins: Mutex<HashMap<String, setup::PendingSignIn>>,
+    pub sign_ins: Mutex<HashMap<String, PendingSignIn>>,
 }
 
 impl LinearSignals {
@@ -37,9 +36,17 @@ impl LinearSignals {
         self.outbound.notify_one();
     }
 
+    pub async fn inbound_notified(&self) {
+        self.inbound.notified().await;
+    }
+
+    pub async fn outbound_notified(&self) {
+        self.outbound.notified().await;
+    }
+
     // WHY: Linear rotates the refresh token on use, so two concurrent refreshes of one project
     // would leave the loser holding a spent token.
-    pub(crate) fn refresh_lock(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn refresh_lock(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.refreshes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -47,9 +54,4 @@ impl LinearSignals {
             .or_default()
             .clone()
     }
-}
-
-pub fn spawn(orch: crate::orchestrator::Orchestrator, urls: api::LinearUrls) {
-    cairn_common::task::spawn(outbound::maintain(orch.clone(), urls));
-    cairn_common::task::spawn(inbound::maintain(orch));
 }

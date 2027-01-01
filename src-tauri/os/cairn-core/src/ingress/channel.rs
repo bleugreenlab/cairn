@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use super::relay_keys::{self, KeyKind};
 use super::seal::{self, SealingKeyset};
-use super::EndpointRecord;
+use cairn_core_base::ingress::EndpointRecord;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -80,6 +80,7 @@ impl RelaySignals {
     }
 }
 
+pub const DOWNGRADED_ENCRYPTION: &str = "ingress_downgraded_encryption";
 pub const SECRET_UNREADABLE: &str = "relay_secret_unreadable";
 pub const KEY_UNREADABLE: &str = "relay_key_unreadable";
 
@@ -206,7 +207,7 @@ impl OpenChannel {
         matches!(self.x25519, Key::NotNamed) && matches!(self.sealing, Key::NotNamed)
     }
 
-    pub(crate) fn unreadable(&self) -> Option<Unreadable> {
+    pub fn unreadable(&self) -> Option<Unreadable> {
         if self.secret.is_none() {
             Some(Unreadable::Secret)
         } else if matches!(self.x25519, Key::Unreadable) || matches!(self.sealing, Key::Unreadable)
@@ -219,13 +220,13 @@ impl OpenChannel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unreadable {
+pub enum Unreadable {
     Secret,
     Key,
 }
 
 impl Unreadable {
-    pub(crate) fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Self::Secret => "This install's relay channel secret cannot be read, so it needs replacing: re-register the channel in Settings, Event endpoints",
             Self::Key => "This install's relay key cannot be read, so it needs replacing: repair the key in Settings, Event endpoints",
@@ -242,7 +243,7 @@ impl Unreadable {
     }
 }
 
-pub(crate) async fn mark_unreadable(db: &LocalDb, what: Unreadable) -> Result<(), String> {
+pub async fn mark_unreadable(db: &LocalDb, what: Unreadable) -> Result<(), String> {
     let (state, reason) = what.health();
     let now = chrono::Utc::now().to_rfc3339();
     db.execute(
@@ -257,7 +258,7 @@ pub(crate) async fn mark_unreadable(db: &LocalDb, what: Unreadable) -> Result<()
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn clear_unreadable(db: &LocalDb) -> Result<(), String> {
+pub async fn clear_unreadable(db: &LocalDb) -> Result<(), String> {
     db.execute(
         "UPDATE relay_channel
             SET health_state = 'healthy', health_reason = NULL,
@@ -825,7 +826,7 @@ async fn repair_locked(
     let keys = choose_keys(db, &channel, &open).await?;
     let (cursor, confirmed) = put_keys(relay_url, &open.channel_id, &secret, &keys).await?;
     update_relay_channel(db, move |channel| {
-        if channel.health_reason.as_deref() == Some(super::consume::DOWNGRADED_ENCRYPTION) {
+        if channel.health_reason.as_deref() == Some(DOWNGRADED_ENCRYPTION) {
             if let Some(through) = cursor.clone() {
                 channel.downgrades_passed_through = Some(through);
             }
@@ -844,10 +845,7 @@ async fn repair_locked(
     Ok(())
 }
 
-pub(crate) async fn register_sealing_key_locked(
-    db: &LocalDb,
-    relay_url: &str,
-) -> Result<bool, String> {
+pub async fn register_sealing_key_locked(db: &LocalDb, relay_url: &str) -> Result<bool, String> {
     let channel = get_relay_channel(db).await?;
     if channel.is_hybrid() {
         return Ok(true);
@@ -867,7 +865,7 @@ pub(crate) async fn register_sealing_key_locked(
     Ok(confirmed)
 }
 
-pub(crate) async fn retire_classical_locked(db: &LocalDb, relay_url: &str) -> Result<(), String> {
+pub async fn retire_classical_locked(db: &LocalDb, relay_url: &str) -> Result<(), String> {
     let channel = get_relay_channel(db).await?;
     if !channel.is_hybrid() || channel.classical_retired_at.is_some() {
         return Ok(());

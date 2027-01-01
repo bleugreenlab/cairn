@@ -1098,15 +1098,15 @@ mod tests {
 
     #[tokio::test]
     async fn match_and_a_standing_trigger_agree_on_which_rows_they_select() {
-        use cairn_core::ingress::consume::{consume, EndpointEvent};
         use cairn_core::routes::fixture::{orchestrator, standing_triggers};
+        use cairn_ingress::consume::{consume, EndpointEvent};
 
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = orchestrator(temp.path(), &[]).await;
         for name in ["bugs", "ci"] {
-            cairn_core::ingress::upsert_endpoint(
+            cairn_core_base::ingress::upsert_endpoint(
                 &db,
-                &cairn_core::ingress::EndpointRecord {
+                &cairn_core_base::ingress::EndpointRecord {
                     id: format!("src_{name}"),
                     channel_id: "ch-1".into(),
                     project_id: Some("p".into()),

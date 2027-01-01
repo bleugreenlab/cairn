@@ -450,7 +450,7 @@ pub async fn sync(orch: &Orchestrator, project_id: &str, branch: &str) {
     .await;
 }
 
-pub(crate) async fn observe_remote_tip(
+pub async fn observe_remote_tip(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,

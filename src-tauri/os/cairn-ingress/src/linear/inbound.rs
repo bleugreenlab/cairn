@@ -11,9 +11,9 @@ use serde_json::Value;
 
 use super::routing::{self, Routed};
 use super::store::{self, now, Outgoing};
-use crate::messages::delivery::{append_thread_message, ThreadSender};
-use crate::messages::queued::DeliveryUrgency;
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::messages::delivery::{append_thread_message, ThreadSender};
+use cairn_core::messages::queued::DeliveryUrgency;
 
 const POLL: Duration = Duration::from_secs(5);
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
@@ -358,7 +358,7 @@ pub async fn maintain(orch: Orchestrator) {
             }
             reconciled = Some(std::time::Instant::now());
         }
-        if tokio::time::timeout(POLL, orch.linear.inbound.notified())
+        if tokio::time::timeout(POLL, orch.linear.inbound_notified())
             .await
             .is_ok()
         {
@@ -585,9 +585,9 @@ async fn process(orch: &Orchestrator, row: &Pending, event: &Event) -> Result<()
                 "{name} replied on the Linear session attached to this issue. The quoted text comes from outside Cairn.\n\n{}",
                 quoted(text)
             );
-            crate::messages::send::append_project_or_issue_message(
+            cairn_core::messages::send::append_project_or_issue_message(
                 orch,
-                crate::messages::send::MessageAuthor::External {
+                cairn_core::messages::send::MessageAuthor::External {
                     name: &name,
                     stamp: stamp.as_ref(),
                 },
@@ -676,7 +676,7 @@ async fn stop(
     let failures = tokio::task::spawn_blocking(move || {
         jobs.iter()
             .filter_map(|job| {
-                crate::orchestrator::lifecycle::stop::stop_job(&stopping, job)
+                cairn_core::internal::orchestrator::lifecycle::stop::stop_job(&stopping, job)
                     .err()
                     .map(|error| format!("{job}: {error}"))
             })

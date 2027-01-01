@@ -228,7 +228,7 @@ pub async fn hydrate(orch: &Orchestrator, row: &FactRow) -> Result<Hydrated, Str
                 .unwrap_or_default()
                 .to_owned()
         };
-        let body = crate::github::relay::comment_context(
+        let body = crate::github::comment_context(
             &field("repository"),
             &field("kind"),
             &field("number"),
@@ -244,7 +244,7 @@ pub async fn hydrate(orch: &Orchestrator, row: &FactRow) -> Result<Hydrated, Str
             .as_deref()
             .and_then(|id| id.parse().ok())
             .ok_or_else(|| format!("ingress row {} has no ingress_events id", row.id))?;
-        let body = crate::ingress::event_body(&orch.db.local, id)
+        let body = cairn_core_base::ingress::event_body(&orch.db.local, id)
             .await?
             .ok_or_else(|| format!("ingress event {id} no longer exists"))?;
         fact.fields.insert("body".into(), Value::String(body));

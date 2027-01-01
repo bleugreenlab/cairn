@@ -1994,7 +1994,7 @@ pub mod slot {
     pub(crate) fn endpoint_is_live(endpoint_id: &str) -> Result<bool, String> {
         let db = authority().ok_or("The endpoint list has not been opened yet")?;
         cairn_core_base::storage::run_db_blocking(move || async move {
-            Ok(crate::ingress::get_endpoint(&db, endpoint_id)
+            Ok(cairn_core_base::ingress::get_endpoint(&db, endpoint_id)
                 .await?
                 .is_some_and(|endpoint| endpoint.is_active()))
         })
@@ -2407,7 +2407,7 @@ pub mod store {
         backend()?.ensure_group(group)
     }
 
-    pub(crate) fn from_this_machine(via: Via) -> Result<Provenance, String> {
+    pub fn from_this_machine(via: Via) -> Result<Provenance, String> {
         super::slot::installation_id().map(|id| from_installation(id, via))
     }
 
@@ -2511,7 +2511,7 @@ pub mod store {
         resolve_one(&*backend()?, source, slot, field, purpose)
     }
 
-    pub(crate) fn resolve_at(
+    pub fn resolve_at(
         locator: &Locator,
         source: &CredentialSource,
         field: &str,

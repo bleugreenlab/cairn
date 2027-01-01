@@ -30,6 +30,7 @@ cairn-core = { path = "../cairn-core", features = ["test-utils"] }
 cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
 cairn-db = { path = "../cairn-db", features = ["test-utils"] }
 cairn-domain = { path = "../cairn-domain" }
+cairn-ingress = { path = "../cairn-ingress" }
 ctor = { version = "1", default-features = false }
 futures-util = "0.3"
 serde_yaml = "0.9"

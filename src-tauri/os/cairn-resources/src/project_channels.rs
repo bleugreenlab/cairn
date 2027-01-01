@@ -2,10 +2,10 @@ use std::fmt::Write as _;
 
 use cairn_core::internal::clock::age;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::linear::setup::{self, ConnectionStatus, ProjectRef};
-use cairn_core::linear::store::{self, OutboundRow, Session};
-use cairn_core::linear::{routing, ENDPOINT_NAME};
 use cairn_db::storage::LocalDb;
+use cairn_ingress::linear::setup::{self, ConnectionStatus, ProjectRef};
+use cairn_ingress::linear::store::{self, OutboundRow, Session};
+use cairn_ingress::linear::{routing, ENDPOINT_NAME};
 use cairn_uri::ThreadHome;
 use serde_json::Value;
 

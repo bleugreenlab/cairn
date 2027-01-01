@@ -417,7 +417,7 @@ impl std::fmt::Display for TokenRequestError {
     }
 }
 
-pub(crate) async fn refresh_access_token(
+pub async fn refresh_access_token(
     token_endpoint: &str,
     client_id: &str,
     client_secret: Option<&str>,

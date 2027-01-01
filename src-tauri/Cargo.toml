@@ -32,6 +32,7 @@ members = [
   "os/cairn-impact",
   "os/cairn-inference",
   "os/cairn-inference-host",
+  "os/cairn-ingress",
   "os/cairn-js-cell",
   "os/cairn-judgment",
   "os/cairn-llm-wire",

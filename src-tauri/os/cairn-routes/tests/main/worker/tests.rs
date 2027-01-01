@@ -138,7 +138,7 @@ async fn a_long_mention_reaches_its_issue_whole_and_is_stored_once() {
     let (orch, db) = orchestrator(temp.path(), &[("github-mention", &shipped)]).await;
     crate::common::unit_test_defaults(&orch);
     let text = format!("@cairn {}MARKER-PAST-2000", "a".repeat(2500));
-    let comment = cairn_core::github::relay::CommentTrigger {
+    let comment = cairn_ingress::github::relay::CommentTrigger {
         comment_id: 88,
         repository: "o/r".into(),
         number: 1,
@@ -151,7 +151,7 @@ async fn a_long_mention_reaches_its_issue_whole_and_is_stored_once() {
     let id = cairn_core::routes::mint(
         &orch,
         Mint {
-            fact: cairn_core::github::relay::comment_fact(&comment, "cairn", origin),
+            fact: cairn_ingress::github::relay::comment_fact(&comment, "cairn", origin),
             record_ref: comment.url.clone(),
             record_id: Some("88".into()),
             project_id: Some("p"),

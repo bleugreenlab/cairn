@@ -3,8 +3,8 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use serde_json::json;
 
 use super::store::{self, Outgoing};
-use crate::execution::checks_status::node_check_statuses;
-use crate::orchestrator::Orchestrator;
+use cairn_core::execution::checks_status::node_check_statuses;
+use cairn_core::internal::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {

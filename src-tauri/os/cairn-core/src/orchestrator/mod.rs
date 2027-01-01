@@ -1803,7 +1803,7 @@ pub struct Orchestrator {
     pub(crate) check_request_preparations:
         Arc<crate::orchestrator::base_advance::preparation::SharedPreparations>,
 
-    pub(crate) base_branch_sync: Arc<crate::orchestrator::base_branch_sync::BaseBranchSyncRegistry>,
+    pub base_branch_sync: Arc<crate::orchestrator::base_branch_sync::BaseBranchSyncRegistry>,
     pub(crate) upstream_sync: Arc<crate::orchestrator::upstream_sync::UpstreamSyncRegistry>,
 
     #[doc(hidden)]

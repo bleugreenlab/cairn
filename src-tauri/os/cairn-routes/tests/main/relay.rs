@@ -1,4 +1,4 @@
-use cairn_core::github::relay::{process_event, ProcessEventOutcome};
+use cairn_ingress::github::relay::{process_event, ProcessEventOutcome};
 use serde_json::{json, Value};
 
 fn comment(author: &str, author_type: &str, body: &str) -> Value {

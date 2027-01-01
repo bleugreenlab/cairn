@@ -195,8 +195,8 @@ pub fn open_sealed_v3(
     utf8(opened)
 }
 
-#[cfg(test)]
-pub(crate) fn seal_v1_for_test(plaintext: &str, public_key_b64: &str) -> String {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn seal_v1_for_test(plaintext: &str, public_key_b64: &str) -> String {
     let recipient = PublicKey::from(
         <[u8; 32]>::try_from(BASE64.decode(public_key_b64).unwrap().as_slice()).unwrap(),
     );
@@ -215,8 +215,8 @@ pub(crate) fn seal_v1_for_test(plaintext: &str, public_key_b64: &str) -> String 
     BASE64.encode(out)
 }
 
-#[cfg(test)]
-pub(crate) fn seal_v2_for_test(plaintext: &str, public_key_b64: &str) -> String {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn seal_v2_for_test(plaintext: &str, public_key_b64: &str) -> String {
     let recipient = PublicKey::from(
         <[u8; 32]>::try_from(BASE64.decode(public_key_b64).unwrap().as_slice()).unwrap(),
     );
@@ -228,8 +228,8 @@ pub(crate) fn seal_v2_for_test(plaintext: &str, public_key_b64: &str) -> String 
     BASE64.encode(out)
 }
 
-#[cfg(test)]
-pub(crate) fn seal_v3_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+pub fn seal_v3_for_test(
     plaintext: &str,
     sealing_public_key_b64: &str,
     aad: RelayAad<'_>,
@@ -251,8 +251,8 @@ pub(crate) fn seal_v3_for_test(
     BASE64.encode(out)
 }
 
-#[cfg(test)]
-pub(crate) fn seal_v3_random_for_test(
+#[cfg(any(test, feature = "test-utils"))]
+pub fn seal_v3_random_for_test(
     plaintext: &str,
     sealing_public_key_b64: &str,
     aad: RelayAad<'_>,

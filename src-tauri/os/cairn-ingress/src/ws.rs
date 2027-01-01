@@ -17,8 +17,8 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream,
 };
 
-use super::channel;
-use crate::orchestrator::Orchestrator;
+use cairn_core::ingress::channel;
+use cairn_core::internal::orchestrator::Orchestrator;
 
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(75);
@@ -382,10 +382,10 @@ mod tests {
         temp: &std::path::Path,
         cursor: Option<&str>,
     ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>, String) {
-        let (orch, db) = crate::routes::fixture::orchestrator(temp, &[]).await;
-        crate::ingress::upsert_endpoint(
+        let (orch, db) = cairn_core::routes::fixture::orchestrator(temp, &[]).await;
+        cairn_core_base::ingress::upsert_endpoint(
             &db,
-            &crate::ingress::EndpointRecord {
+            &cairn_core_base::ingress::EndpointRecord {
                 id: "src_bugs".into(),
                 channel_id: "ch-1".into(),
                 project_id: Some("p".into()),
@@ -531,7 +531,7 @@ mod tests {
         let (url, relay) = mock_relay("2026-10-01T00:00:00.000Z").await;
         relay.reject_events.store(true, Ordering::Release);
         let doorbell = Arc::new(Doorbell::default());
-        cairn_common::task::spawn(crate::ingress::sync::run(orch.clone(), url, doorbell));
+        cairn_common::task::spawn(crate::sync::run(orch.clone(), url, doorbell));
         eventually(
             "the rejection is recorded",
             Duration::from_secs(3),
@@ -553,7 +553,7 @@ mod tests {
         let (orch, db, _) = seeded(temp.path(), Some("2026-09-01T00:00:00.000Z|5")).await;
         let (url, relay) = mock_relay("2026-10-01T00:00:00.000Z").await;
         let doorbell = Arc::new(Doorbell::default());
-        cairn_common::task::spawn(crate::ingress::sync::run(orch.clone(), url, doorbell));
+        cairn_common::task::spawn(crate::sync::run(orch.clone(), url, doorbell));
         eventually("a clamped sync", Duration::from_secs(3), async || {
             relay.event_queries.lock().unwrap().len() >= 2
         })
@@ -582,10 +582,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db, _) = seeded(temp.path(), None).await;
         let (url, relay) = mock_relay("2026-10-01T00:00:00.000Z").await;
-        crate::ingress::sync::sync_once(&orch, &url).await.unwrap();
+        crate::sync::sync_once(&orch, &url).await.unwrap();
         *relay.horizon.lock().unwrap() = "2026-10-02T00:00:00.000Z".into();
-        crate::ingress::sync::sync_once(&orch, &url).await.unwrap();
-        crate::ingress::sync::sync_once(&orch, &url).await.unwrap();
+        crate::sync::sync_once(&orch, &url).await.unwrap();
+        crate::sync::sync_once(&orch, &url).await.unwrap();
         let channel = channel::get_relay_channel(&db).await.unwrap();
         assert_ne!(channel.health_state.as_deref(), Some("skipping"));
         assert_eq!(channel.health_reason, None);
@@ -601,7 +601,7 @@ mod tests {
             .await
             .unwrap();
         let (url, _relay) = mock_relay("2026-10-01T00:00:00.000Z").await;
-        crate::ingress::sync::sync_once(&orch, &url).await.unwrap();
+        crate::sync::sync_once(&orch, &url).await.unwrap();
         let channel = channel::get_relay_channel(&db).await.unwrap();
         assert_eq!(
             channel.health_reason.as_deref(),

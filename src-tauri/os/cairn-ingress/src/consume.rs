@@ -7,10 +7,11 @@ use cairn_common::identity::{
     PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
 };
 
-use super::{EndpointRecord, IngressEventRow, MAX_BODY_CHARS};
 use crate::linear::inbound::NotAccepted;
-use crate::orchestrator::Orchestrator;
-use crate::routes::RouteFact;
+use cairn_core::ingress::channel::DOWNGRADED_ENCRYPTION;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::routes::RouteFact;
+use cairn_core_base::ingress::{EndpointRecord, IngressEventRow, MAX_BODY_CHARS};
 use cairn_core_base::issues::authorship::IssueAuthorship;
 
 #[derive(Debug, Clone)]
@@ -24,8 +25,6 @@ pub struct EndpointEvent {
     pub received_at: String,
     pub body: Result<Value, NoBody>,
 }
-
-pub(crate) const DOWNGRADED_ENCRYPTION: &str = "ingress_downgraded_encryption";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoBody {
@@ -163,7 +162,7 @@ pub(crate) fn delivery_origin(
         Some(provider.to_string()),
         Some(endpoint.id.clone()),
         None,
-        Some(CredentialRef::new(super::custody::credential_ref(&endpoint.id)).ok()?),
+        Some(CredentialRef::new(cairn_core::ingress::custody::credential_ref(&endpoint.id)).ok()?),
         VerificationStrength::new(strength).ok()?,
         at,
         Vec::new(),
@@ -232,7 +231,7 @@ pub async fn consume(
         .delivery_id
         .clone()
         .unwrap_or_else(|| event.relay_event_id.to_string());
-    let endpoint = match super::get_endpoint(db, &event.endpoint_id).await {
+    let endpoint = match cairn_core_base::ingress::get_endpoint(db, &event.endpoint_id).await {
         Ok(endpoint) => endpoint,
         Err(error) => return write_failed(&event, error),
     };
@@ -301,7 +300,7 @@ pub async fn consume(
         .as_ref()
         .map(|(reason, detail)| format!("{reason}: {detail}"))
         .or(cut);
-    let recorded = super::record_event(
+    let recorded = cairn_core_base::ingress::record_event(
         db,
         IngressEventRow {
             id: 0,
@@ -373,16 +372,18 @@ pub async fn consume(
                 Err(NotAccepted::Failed(detail)) => return write_failed(&event, detail),
                 Err(NotAccepted::Refused(refusal)) => {
                     let note = format!("{}: {}", refusal.reason, refusal.detail);
-                    let _ = super::mark_undeliverable(db, ingress_event_id, &note).await;
+                    let _ =
+                        cairn_core_base::ingress::mark_undeliverable(db, ingress_event_id, &note)
+                            .await;
                     return undeliverable(refusal.reason, refusal.detail);
                 }
             }
         }
     }
     // WHY: Redelivery must retry a failed fact mint; the fact log deduplicates successful mints.
-    let minted = crate::routes::mint(
+    let minted = cairn_core::routes::mint(
         orch,
-        crate::routes::Mint {
+        cairn_core::routes::Mint {
             fact: RouteFact {
                 source: "ingress".into(),
                 identity: ingress_identity(&endpoint.id, &delivery_key),
@@ -398,7 +399,7 @@ pub async fn consume(
             ),
             record_id: Some(ingress_event_id.to_string()),
             project_id: endpoint.project_id.as_deref(),
-            presence: crate::routes::log::operator_presence().await,
+            presence: cairn_core::routes::log::operator_presence().await,
             actor_job_id: None,
         },
     )
@@ -406,7 +407,9 @@ pub async fn consume(
     match minted {
         Ok(fact_id) => {
             if let Some(fact_id) = fact_id {
-                if let Err(error) = super::set_event_fact(db, ingress_event_id, fact_id).await {
+                if let Err(error) =
+                    cairn_core_base::ingress::set_event_fact(db, ingress_event_id, fact_id).await
+                {
                     log::warn!(
                         "ingress delivery {ingress_event_id}: fact {fact_id} not recorded: {error}"
                     );
@@ -415,7 +418,7 @@ pub async fn consume(
             Consumed::Delivered { ingress_event_id }
         }
         Err(error) => {
-            let _ = super::mark_undeliverable(
+            let _ = cairn_core_base::ingress::mark_undeliverable(
                 db,
                 ingress_event_id,
                 &format!("ingress_mint_failed: {error}"),
@@ -441,7 +444,7 @@ async fn deliver_github_app_event(
         body,
     ) {
         Some(origin) => Ok(origin),
-        None => crate::routes::installation_machine_origin(orch),
+        None => cairn_core::routes::installation_machine_origin(orch),
     };
     let processed = match origin {
         Ok(origin) => {
@@ -469,7 +472,7 @@ async fn deliver_github_app_event(
             )
         }
     };
-    let recorded = super::record_event(
+    let recorded = cairn_core_base::ingress::record_event(
         &orch.db.local,
         IngressEventRow {
             id: 0,
@@ -503,9 +506,9 @@ pub mod tests {
     use super::*;
 
     pub async fn bugs_endpoint(db: &cairn_core_base::storage::LocalDb) {
-        super::super::upsert_endpoint(
+        cairn_core_base::ingress::upsert_endpoint(
             db,
-            &super::super::EndpointRecord {
+            &cairn_core_base::ingress::EndpointRecord {
                 id: "src_bugs".into(),
                 channel_id: "ch-1".into(),
                 project_id: Some("p".into()),
@@ -543,9 +546,9 @@ pub mod tests {
     }
 
     pub async fn github_app_endpoint(db: &cairn_core_base::storage::LocalDb) {
-        crate::ingress::upsert_endpoint(
+        cairn_core_base::ingress::upsert_endpoint(
             db,
-            &crate::ingress::EndpointRecord {
+            &cairn_core_base::ingress::EndpointRecord {
                 id: "src_app".into(),
                 channel_id: "ch-1".into(),
                 project_id: None,
