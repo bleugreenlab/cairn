@@ -4392,7 +4392,31 @@ async fn turn_ended_with_run_conn(
     Ok(state.is_terminal())
 }
 
+fn launch_lock_of_run(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Result<Option<Arc<std::sync::Mutex<()>>>, String> {
+    let job_id = cairn_core_base::storage::run_db_blocking(|| async {
+        cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .query_opt_text(
+                "SELECT job_id FROM runs WHERE id=?1 AND job_id IS NOT NULL",
+                (run_id.to_string(),),
+            )
+            .await
+            .map_err(|error| error.to_string())
+    })?;
+    Ok(job_id.map(|job_id| orch.job_launch_lock(&job_id)))
+}
+
 fn record_loss(orch: &Orchestrator, loss: &UnrecordedLoss) -> Result<RecordedLoss, String> {
+    // WHY: finalizers claim a run under its job's launch lock, so holding it from the claim check to
+    // the commit keeps a claim from landing between them. Goal admission takes it before the loss too.
+    let launch_lock = launch_lock_of_run(orch, &loss.lost.run_id)?;
+    let _launch = launch_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let mut held = loss.hold();
     let adopted = match &*held.state {
         LossState::Recorded(recorded) => return Ok(recorded.clone()),

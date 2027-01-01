@@ -2744,8 +2744,7 @@ async fn await_successor_failed(orch: &Orchestrator, record: &Record) {
     }
     panic!("nothing recorded the lost turn's failure");
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lost_delivery_that_could_not_be_recorded_is_settled_later_without_sending_again() {
+async fn leave_loss_unrecorded() -> (Orchestrator, Record, OwnedGoalRequests) {
     let (orch, record, requests, _) = owned_goal_env().await;
     refuse_owned_turn_starts(
         &orch,
@@ -2771,9 +2770,49 @@ async fn a_lost_delivery_that_could_not_be_recorded_is_settled_later_without_sen
         !orch.process_state.input_unconfirmed("run-1"),
         "recovery replaced the connection, and with it any mark on it"
     );
+    (orch, record, requests)
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the loss is recorded on its own thread, which has to find the lock held"
+)]
+async fn a_loss_is_not_recorded_while_a_finalizer_holds_the_launch_lock_or_its_claim() {
+    let (orch, record, requests) = leave_loss_unrecorded().await;
+    let launch_lock = orch.job_launch_lock("job-1");
+    let launch = launch_lock.lock().unwrap();
+    notices_writable(&orch, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        successor_state(&orch, &record).await.0,
+        "running",
+        "a finalizer about to claim the run still finds its turn unsettled"
+    );
     let settling = orch
         .claim_terminal_completion("run-1", "another-turn")
-        .unwrap();
+        .expect("a waiting loss never costs a finalizer its claim");
+    drop(launch);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        successor_state(&orch, &record).await.0,
+        "running",
+        "a loss that was waiting for the lock sees the claim made under it"
+    );
+    drop(settling);
+    await_successor_failed(&orch, &record).await;
+    assert_eq!(owned_prompts(&requests).len(), 1);
+    assert_eq!(open_failures(&orch).await, 1);
+    assert_eq!(refused_results(&orch).await.len(), 1);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_delivery_that_could_not_be_recorded_is_settled_later_without_sending_again() {
+    let (orch, record, requests) = leave_loss_unrecorded().await;
+    let settling = {
+        let launch_lock = orch.job_launch_lock("job-1");
+        let _launch = launch_lock.lock().unwrap();
+        orch.claim_terminal_completion("run-1", "another-turn")
+            .unwrap()
+    };
     notices_writable(&orch, true).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(

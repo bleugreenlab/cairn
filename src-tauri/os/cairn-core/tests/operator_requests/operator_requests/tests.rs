@@ -213,30 +213,7 @@ async fn origins_are_authenticated_and_the_outcome_wakes_the_filer_while_its_own
 async fn a_child_threads_request_is_owned_by_the_child() {
     let orch = fixture().await;
     register(&orch, RequestKind::Rebuild);
-    let child = cairn_core::threads::crud::create(
-        &orch.db.local,
-        cairn_db::models::CreateThread {
-            project_id: "project".into(),
-            name: Some("latency".into()),
-            jurisdiction: Some("Latency metrics".into()),
-            definition: None,
-            model: None,
-            parent_thread_id: Some("thread".into()),
-        },
-    )
-    .await
-    .unwrap();
-    let session = cairn_core::threads::ensure_thread_session(&orch.db.local, &child.id)
-        .await
-        .unwrap();
-    sql(
-        &orch,
-        &format!(
-            "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) \
-             VALUES('latency-run','project','{session}','live',1,1,'resume')"
-        ),
-    )
-    .await;
+    child_thread_run(&orch).await;
     let mut filing = input(RequestKind::Rebuild, None, "child origin");
     filing.waiting = vec![
         "cairn://p/project/t/devops/latency".into(),
@@ -257,6 +234,33 @@ async fn a_child_threads_request_is_owned_by_the_child() {
     );
     assert_eq!(contribution.wake_destination, contribution.origin_uri);
     assert_eq!(contribution.owner_uri, contribution.origin_uri);
+}
+
+async fn child_thread_run(orch: &Orchestrator) {
+    let child = cairn_core::threads::crud::create(
+        &orch.db.local,
+        cairn_db::models::CreateThread {
+            project_id: "project".into(),
+            name: Some("latency".into()),
+            jurisdiction: Some("Latency metrics".into()),
+            definition: None,
+            model: None,
+            parent_thread_id: Some("thread".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let session = cairn_core::threads::ensure_thread_session(&orch.db.local, &child.id)
+        .await
+        .unwrap();
+    sql(
+        orch,
+        &format!(
+            "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) \
+             VALUES('latency-run','project','{session}','live',1,1,'resume')"
+        ),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3725,57 +3729,125 @@ async fn recovered_unsettled_failure_can_settle_but_cannot_restore_live_effects(
 }
 
 #[tokio::test]
-async fn delegated_filing_reference_reaches_owning_thread_and_replay_does_not_retarget_new_run() {
+async fn a_parented_childs_card_stays_on_its_filing_run_and_never_reaches_the_parent_thread() {
     let orch = fixture().await;
     register(&orch, RequestKind::Rebuild);
-    let card = file_rebuild(&orch, "child-run", "delegated request reference").await;
-    let reference = store::pending_outbox(&orch.db.local, 200)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|i| i.kind == "reference" && i.request_id == card.id)
-        .unwrap();
+    let before = issue_attention(&orch).await;
+    let card = file_rebuild(&orch, "run", "node filing").await;
+    let shared = file_rebuild(&orch, "child-run", "task filing").await;
+    assert_eq!(shared.id, card.id);
     delivery::drain_once(&orch).await.unwrap();
-    let refs: Vec<(String, String)> = orch
-        .db
+    let cards = request_cards(&orch).await;
+    assert_eq!(card_runs(&cards), ["child-run", "run"]);
+    assert!(cards.iter().all(|(_, data)| data.contains(&card.uri)));
+    assert_eq!(issue_notices(&orch).await, 0);
+    assert_eq!(issue_attention(&orch).await, before);
+
+    sql(&orch, "INSERT INTO runs(id,project_id,issue_id,job_id,status,created_at,updated_at,start_mode) VALUES('new-run','project','issue','job','live',2,2,'resume')").await;
+    redeliver_references(&orch).await;
+    assert_eq!(
+        request_cards(&orch).await,
+        cards,
+        "replay keeps one card on each filing run"
+    );
+}
+
+#[tokio::test]
+async fn a_parentless_issues_card_reaches_its_filing_run_with_one_issue_notice() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    sql(
+        &orch,
+        "UPDATE issues SET parent_thread_id=NULL,attention='none' WHERE id='issue'",
+    )
+    .await;
+    file_rebuild(&orch, "run", "parentless filing").await;
+    delivery::drain_once(&orch).await.unwrap();
+    redeliver_references(&orch).await;
+    assert_eq!(card_runs(&request_cards(&orch).await), ["run"]);
+    assert_eq!(issue_notices(&orch).await, 1);
+    assert_eq!(issue_attention(&orch).await.as_deref(), Some("needs_input"));
+}
+
+#[tokio::test]
+async fn a_threads_card_stays_on_the_thread_run_that_filed_it_across_rotation() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    child_thread_run(&orch).await;
+    for statement in [
+        "INSERT INTO jobs(id,project_id,thread_id,parent_job_id,node_name,status,created_at,updated_at,uri_segment) VALUES('thread-task','project','thread','thread-job','Thread task','running',1,1,'task')",
+        "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('thread-task-run','project','thread-task','live',1,1,'resume')",
+    ] {
+        sql(&orch, statement).await;
+    }
+    for run in ["thread-run", "latency-run", "thread-task-run"] {
+        file_rebuild(&orch, run, run).await;
+    }
+    sql(&orch, "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('new-thread-run','project','thread-job','live',2,2,'resume')").await;
+    delivery::drain_once(&orch).await.unwrap();
+    redeliver_references(&orch).await;
+    assert_eq!(
+        card_runs(&request_cards(&orch).await),
+        ["latency-run", "thread-run", "thread-task-run"]
+    );
+    assert_eq!(issue_notices(&orch).await, 0);
+}
+
+async fn request_cards(orch: &Orchestrator) -> Vec<(String, String)> {
+    orch.db
         .local
         .query_all(
-            "SELECT run_id,data FROM events WHERE event_type='request_reference' ORDER BY id"
+            "SELECT run_id,data FROM events WHERE event_type='request_reference' ORDER BY run_id"
                 .to_string(),
             (),
             |row| Ok((row.text(0)?, row.text(1)?)),
         )
         .await
-        .unwrap();
-    assert_eq!(refs.len(), 1);
-    assert_eq!(refs[0].0, "thread-run");
-    assert!(refs[0].1.contains(&card.uri));
-    sql(&orch, "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('new-thread-run','project','thread-job','live',2,2,'resume')").await;
+        .unwrap()
+}
+
+fn card_runs(cards: &[(String, String)]) -> Vec<&str> {
+    cards.iter().map(|(run, _)| run.as_str()).collect()
+}
+
+async fn issue_notices(orch: &Orchestrator) -> usize {
     orch.db
         .local
-        .execute(
-            "UPDATE request_outbox SET delivered_at=NULL WHERE id=?1",
-            (reference.id,),
-        )
-        .await
-        .unwrap();
-    delivery::drain_once(&orch).await.unwrap();
-    let refs: Vec<String> = orch
-        .db
-        .local
         .query_all(
-            "SELECT run_id FROM events WHERE event_type='request_reference' ORDER BY id"
-                .to_string(),
+            "SELECT id FROM messages WHERE channel_type='issue'".to_string(),
             (),
             |row| row.text(0),
         )
         .await
-        .unwrap();
-    assert_eq!(
-        refs,
-        vec!["thread-run"],
-        "receipt replay preserves original destination across thread run rotation"
-    );
+        .unwrap()
+        .len()
+}
+
+async fn issue_attention(orch: &Orchestrator) -> Option<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT attention FROM issues WHERE id='issue'".to_string(),
+            (),
+            |row| row.opt_text(0),
+        )
+        .await
+        .unwrap()
+        .remove(0)
+}
+
+async fn redeliver_references(orch: &Orchestrator) {
+    sql(
+        orch,
+        "UPDATE request_outbox SET delivered_at=NULL WHERE kind='reference'",
+    )
+    .await;
+    delivery::drain_once(orch).await.unwrap();
+    assert!(!store::pending_outbox(&orch.db.local, 200)
+        .await
+        .unwrap()
+        .iter()
+        .any(|intent| intent.kind == "reference"));
 }
 
 #[tokio::test]

@@ -545,7 +545,7 @@ async fn parentless_request_attention_is_durable_and_not_rearmed_by_ack_retry() 
 }
 
 #[tokio::test]
-async fn request_reference_owner_thread_receipt_stays_on_committed_run_after_rotation() {
+async fn request_reference_reaches_the_filing_run_and_not_its_owner_thread() {
     let (_temp, db) = test_db().await;
     insert_run(&db, "filing-run").await;
     insert_run(&db, "owner-run").await;
@@ -565,48 +565,17 @@ async fn request_reference_owner_thread_receipt_stays_on_committed_run_after_rot
         json!({"run_id":"filing-run","origin_uri":"cairn://p/proj/1/1/builder/task/child"});
     let orch = orchestrator_for_delivery(db.clone());
     deliver_reference(&orch, &reference).await.unwrap();
-    assert_eq!(
-        count_one(
-            &db,
-            "SELECT COUNT(*) FROM events WHERE run_id=?1",
-            "owner-run"
-        )
-        .await,
-        1
-    );
-    assert_eq!(
-        count_one(
-            &db,
-            "SELECT COUNT(*) FROM events WHERE run_id=?1",
-            "filing-run"
-        )
-        .await,
-        0
-    );
-    insert_run(&db, "owner-next").await;
-    db.execute("UPDATE runs SET job_id='owner-job',project_id='project-1',created_at=2147483646 WHERE id='owner-next'",()).await.unwrap();
     let reopened = Arc::new(LocalDb::open(db.path()).await.unwrap());
     deliver_reference(&orchestrator_for_delivery(reopened), &reference)
         .await
         .unwrap();
-    assert_eq!(
-        count_one(
-            &db,
-            "SELECT COUNT(*) FROM events WHERE run_id=?1",
-            "owner-run"
-        )
-        .await,
-        1
-    );
-    assert_eq!(
-        count_one(
-            &db,
-            "SELECT COUNT(*) FROM events WHERE run_id=?1",
-            "owner-next"
-        )
-        .await,
-        0
-    );
+    for (run, cards) in [("filing-run", 1), ("owner-run", 0)] {
+        assert_eq!(
+            count_one(&db, "SELECT COUNT(*) FROM events WHERE run_id=?1", run).await,
+            cards,
+            "{run}"
+        );
+    }
 }
 
 #[tokio::test]

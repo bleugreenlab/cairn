@@ -805,38 +805,8 @@ pub async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> R
             .emit("db-change", json!({"table":"messages","action":"insert"}))?;
         return Ok(());
     }
-    let thread = parsed_destination.as_ref().and_then(cairn_uri::thread_root);
-    let (db, run_id) = match (thread, parsed_destination) {
-        (Some((project, home)), _) => {
-            let (db, thread_id) = thread_target(orch, &project, &home).await?;
-            let event_id = format!("operator-request-reference:{}", intent.id);
-            let existing=db.read({
-                let thread_id=thread_id.clone();
-                move |conn| {
-                    let (thread_id,event_id)=(thread_id.clone(),event_id.clone());
-                    Box::pin(async move {
-                        let mut rows=conn.query(
-                            "SELECT e.run_id,j.thread_id FROM events e
-                             LEFT JOIN runs r ON r.id=e.run_id LEFT JOIN jobs j ON j.id=r.job_id WHERE e.id=?1",
-                            params![event_id.as_str()],
-                        ).await?;
-                        match rows.next().await? {
-                            Some(row)=>{
-                                if row.opt_text(1)?.as_deref()!=Some(thread_id.as_str()) { return Err(DbError::Row("request card receipt belongs to another thread".into())); }
-                                Ok(Some(row.text(0)?))
-                            }
-                            None=>Ok(None),
-                        }
-                    })
-                }
-            }).await.map_err(|e|e.to_string())?;
-            let run_id = match existing {
-                Some(run) => run,
-                None => thread_run(&db, &thread_id).await?.1,
-            };
-            (db, run_id)
-        }
-        (None, Some(CairnResource::Issue { project, .. })) => {
+    match parsed_destination {
+        Some(CairnResource::Issue { project, .. }) => {
             let issue_db = orch.db.for_project(&project).await;
             let mut content = format!(
                 "Operator request {}. Read the request for its decision and report.",
@@ -865,16 +835,16 @@ pub async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> R
             orch.services
                 .emitter
                 .emit("db-change", json!({"table":"messages","action":"insert"}))?;
-            let run_id = payload_str(intent, "run_id")?.to_string();
-            let db = cairn_core_base::routing::owning_db_for_run(&orch.db, &run_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            (db, run_id)
         }
+        Some(resource) if cairn_uri::thread_root(&resource).is_some() => {}
         _ => {
             return Err("request reference destination must be a canonical thread or issue".into())
         }
-    };
+    }
+    let run_id = payload_str(intent, "run_id")?.to_string();
+    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, &run_id)
+        .await
+        .map_err(|e| e.to_string())?;
     persist_reference(
         &db,
         reference_event(
