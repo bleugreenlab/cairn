@@ -768,6 +768,7 @@ struct PermissionRow {
     successor_state: Option<String>,
     successor_started_ms: Option<i64>,
     successor_end_reason: Option<String>,
+    successor_held: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -1061,6 +1062,7 @@ async fn permissions(
                         successor_state: None,
                         successor_started_ms: None,
                         successor_end_reason: None,
+                        successor_held: false,
                     },
                     row.opt_text(4)?,
                 ))
@@ -1071,27 +1073,26 @@ async fn permissions(
     let mut permissions = Vec::with_capacity(rows.len());
     for (mut permission, turn_id) in rows {
         if let Some(turn_id) = turn_id {
-            let successor = db
-                .query_opt(
-                    "SELECT id, state, started_at, end_reason FROM turns INDEXED BY idx_turns_predecessor_id \
+            let first = db
+                .query_opt_text(
+                    "SELECT id FROM turns INDEXED BY idx_turns_predecessor_id \
                      WHERE predecessor_id=?1 AND start_reason='permission_response' ORDER BY created_at LIMIT 1",
                     params![turn_id],
-                    |row| {
-                        Ok((
-                            row.text(0)?,
-                            row.text(1)?,
-                            row.opt_i64(2)?,
-                            row.opt_text(3)?,
-                        ))
-                    },
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            if let Some((id, state, started_at, end_reason)) = successor {
-                permission.successor_turn_id = Some(id);
-                permission.successor_state = Some(state);
-                permission.successor_started_ms = started_at.map(|seconds| seconds * 1000);
-                permission.successor_end_reason = end_reason;
+            let successor = match first {
+                Some(first) => cairn_db::held_continuation::continuation_through_holds(db, &first)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                None => None,
+            };
+            if let Some(turn) = successor {
+                permission.successor_turn_id = Some(turn.turn_id);
+                permission.successor_state = Some(turn.state);
+                permission.successor_started_ms = turn.started_at.map(|seconds| seconds * 1000);
+                permission.successor_end_reason = turn.end_reason;
+                permission.successor_held = turn.held;
             }
         }
         permissions.push(permission);
@@ -1833,6 +1834,14 @@ fn handoff_end(facts: &Facts, context: &Context) -> Option<EndFact> {
         "{opening}; {status} at {}",
         clock_of(permission.responded_ms)
     );
+    if permission.successor_held {
+        return Some(ended(
+            "open",
+            format!("{answered}; its result is saved and reaches the agent when it is admitted"),
+            None,
+            "run_batch_requests, permission_requests, provider_limit_holds",
+        ));
+    }
     let refused = |sentence: String, source: &'static str| EndFact {
         quoted: permission.resume_error.clone(),
         ..ended("lost", sentence, None, source)
@@ -2382,6 +2391,9 @@ fn render(lifecycle: &RequestLifecycle) -> String {
                 &permission.successor_state,
                 permission.successor_started_ms,
             ) {
+                _ if permission.successor_held => {
+                    "; its result is saved until the agent is admitted".to_string()
+                }
                 (Some(turn), Some(state), Some(started)) => format!(
                     "; continued by turn `{turn}` ({state}), started {}",
                     clock(started)

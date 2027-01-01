@@ -440,6 +440,13 @@ pub fn handle_selected_model_capacity_failure(
                     retry_job_id,
                     error
                 );
+                if crate::execution::jobs::continuation_is_held(
+                    &retry_db,
+                    &retry_job_id,
+                    &retry_turn_for_thread,
+                ) {
+                    return;
+                }
                 if let Err(cleanup_error) =
                     crate::execution::jobs::abandon_pending_retry_if_head_matches(
                         retry_db,

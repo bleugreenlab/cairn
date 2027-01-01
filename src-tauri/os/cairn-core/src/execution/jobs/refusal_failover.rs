@@ -555,6 +555,9 @@ pub fn handle_provider_refusal(
                     target_label,
                     error
                 );
+                if super::continuation_is_held(&failover_db, &job_for_thread, &retry_for_thread) {
+                    return;
+                }
                 let error_message = format!(
                     "{original_refusal}\n\nCross-provider rollover to {target_label} failed to launch: {error}"
                 );

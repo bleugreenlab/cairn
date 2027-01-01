@@ -263,15 +263,33 @@ pub async fn resume_hold_attempts(db: &LocalDb, hold_id: &str) -> Result<i64, St
 }
 
 pub async fn give_up_resume_hold(db: &LocalDb, hold_id: &str) -> Result<(), String> {
+    give_up_hold(db, hold_id, None).await
+}
+
+// WHY: a message can join the hold after the caller judged that it has nothing left to deliver.
+pub async fn give_up_hold_as_read(db: &LocalDb, hold: &ProviderLimitHold) -> Result<(), String> {
+    give_up_hold(db, &hold.id, Some(hold.resume_json.clone())).await
+}
+
+async fn give_up_hold(
+    db: &LocalDb,
+    hold_id: &str,
+    read_as: Option<Option<String>>,
+) -> Result<(), String> {
     let hold_id = hold_id.to_string();
     db.write(move |conn| {
-        let hold_id = hold_id.clone();
+        let (hold_id, read_as) = (hold_id.clone(), read_as.clone());
         Box::pin(async move {
             let rows = conn
                 .query(
                     "UPDATE provider_limit_holds SET state='superseded',updated_at=?2
-                      WHERE id=?1 AND state='active' RETURNING job_id",
-                    params![hold_id.as_str(), chrono::Utc::now().timestamp()],
+                      WHERE id=?1 AND state='active' AND (?3 OR resume_json IS ?4) RETURNING job_id",
+                    params![
+                        hold_id.as_str(),
+                        chrono::Utc::now().timestamp(),
+                        read_as.is_none(),
+                        read_as.as_ref().and_then(|json| json.as_deref())
+                    ],
                 )
                 .await?;
             let mut rows = rows;

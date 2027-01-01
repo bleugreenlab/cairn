@@ -1,3 +1,6 @@
+use super::held::hold_for_queue;
+#[doc(hidden)]
+pub use super::held::HeldContinuation;
 use super::speech::{ResumeMessage, Speaker, SpokenPrompt};
 use super::*;
 
@@ -640,7 +643,8 @@ impl<'a> PendingLaunchTurnGuard<'a> {
                 Some(reason) => Some(UnwoundStart::EndedAs(reason.to_string())),
                 None => context
                     .answers_durable_wait
-                    .then_some(UnwoundStart::Pending { refusal: None }),
+                    .as_ref()
+                    .map(|_| UnwoundStart::Pending { refusal: None }),
             })
             .map(|to| PreclaimedUnwind {
                 turn_id: turn_id.to_string(),
@@ -2948,6 +2952,10 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
         .filter(|held| held.resume_message().is_some())
         .is_none_or(|held| held.suppress_user_event);
     let reporter_uri = held.as_ref().and_then(|held| held.reporter_uri.clone());
+    let carried_turns = held
+        .as_ref()
+        .map(HeldContinuation::carried)
+        .unwrap_or_default();
     let message = held
         .and_then(|held| held.resume_message())
         .unwrap_or_else(|| ResumeMessage::cairn(FORCED_DIGEST_RESUME_TRIGGER));
@@ -2960,6 +2968,7 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
         Some(ResumeContext {
             suppress_user_event,
             reporter_uri,
+            carried_turns,
             suppress_self_suspend_note: true,
             supersede_pending_retry: true,
             ..Default::default()
@@ -3417,8 +3426,9 @@ pub struct ResumeContext {
     pub goal_reactivation: Option<GoalReactivation>,
     pub leave_goal_untouched: bool,
     pub preclaimed_successor_turn_id: Option<String>,
+    pub carried_turns: Vec<String>,
     pub unwind_preclaimed_start_as: Option<crate::models::TurnEndReason>,
-    pub answers_durable_wait: bool,
+    pub answers_durable_wait: Option<String>,
     pub answers_open_tool_call: bool,
     pub restart_target_turn_id: Option<String>,
     pub carried_thread_message_id: Option<String>,
@@ -3453,168 +3463,6 @@ pub(crate) const NEWER_HEAD_SQL: &str = "SELECT COALESCE((
          JOIN turns h ON h.id = j.current_turn_id
          JOIN turns t ON t.id = ?2
         WHERE j.id = ?1), 0)";
-
-#[derive(Serialize, Deserialize)]
-#[doc(hidden)]
-pub struct HeldContinuation {
-    cause: WakeCause,
-    pub operator_goal: Option<(String, Option<String>)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    spoken: Option<ResumeMessage<'static>>,
-    // WHY: persisted holds and queued launches from earlier builds carry their text here.
-    #[serde(default, skip_serializing)]
-    message: Option<String>,
-    #[serde(default, skip_serializing)]
-    message_cites: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub opens_as_operator: bool,
-    suppress_user_event: bool,
-    suppress_self_suspend_note: bool,
-    preclaimed_retry_turn_id: Option<String>,
-    preclaimed_successor_turn_id: Option<String>,
-    answers_open_tool_call: bool,
-    goal_owner: Option<(String, String)>,
-    pub force_digest_reseed: bool,
-    pub reseed_reason: Option<String>,
-    pub supersede_pending_retry: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    restart_target_turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub carried_thread_message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reporter_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    leave_goal_untouched: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub delivers_queued: bool,
-}
-impl HeldContinuation {
-    #[doc(hidden)]
-    pub fn capture(
-        message: Option<&ResumeMessage<'_>>,
-        context: Option<&ResumeContext>,
-        intent: &ContinuationIntent,
-        cause: WakeCause,
-    ) -> Self {
-        let c = context.cloned().unwrap_or_default();
-        let operator_goal = match &c.goal_reactivation {
-            Some(GoalReactivation::Operator { kind, id }) => {
-                Some(((*kind).to_string(), id.clone()))
-            }
-            _ => None,
-        };
-        let goal_owner = match c.goal_reactivation {
-            Some(GoalReactivation::OwnedConditionResolved(owner)) => {
-                Some((owner.kind().into(), owner.id().into()))
-            }
-            _ => None,
-        };
-        Self {
-            cause,
-            operator_goal,
-            spoken: message.map(|message| message.clone().into_owned()),
-            message: None,
-            message_cites: None,
-            opens_as_operator: false,
-            suppress_user_event: c.suppress_user_event,
-            suppress_self_suspend_note: c.suppress_self_suspend_note,
-            preclaimed_retry_turn_id: c.preclaimed_retry_turn_id,
-            preclaimed_successor_turn_id: c.preclaimed_successor_turn_id,
-            answers_open_tool_call: c.answers_open_tool_call,
-            goal_owner,
-            supersede_pending_retry: c.supersede_pending_retry,
-            force_digest_reseed: matches!(intent, ContinuationIntent::ForceDigestReseed { .. }),
-            reseed_reason: match intent {
-                ContinuationIntent::ForceDigestReseed { reason } => reason.clone(),
-                _ => None,
-            },
-            restart_target_turn_id: c.restart_target_turn_id,
-            carried_thread_message_id: c.carried_thread_message_id,
-            reporter_uri: c.reporter_uri,
-            leave_goal_untouched: c.leave_goal_untouched,
-            delivers_queued: c.delivers_queued && message.is_none(),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn resume_message(&self) -> Option<ResumeMessage<'static>> {
-        self.spoken.clone().or_else(|| {
-            self.message
-                .as_deref()
-                .map(|text| ResumeMessage::unattributed(text, self.message_cites.as_deref()))
-        })
-    }
-}
-
-pub(crate) fn resume_held_continuation(
-    orch: &Orchestrator,
-    job_id: &str,
-    subject: &str,
-    hold_id: &str,
-    cause: WakeCause,
-) -> Result<Run, String> {
-    let held: HeldContinuation =
-        serde_json::from_str(subject).map_err(|e| format!("invalid held continuation: {e}"))?;
-    let message = held.resume_message();
-    use crate::agent_process::process::GoalPauseOwner;
-    let operator_goal = held
-        .operator_goal
-        .map(|(kind, id)| {
-            let kind = match kind.as_str() {
-                "operator_message" => "operator_message",
-                "explicit_resume" => "explicit_resume",
-                _ => return Err("held goal reactivation has an unknown kind".to_string()),
-            };
-            Ok(GoalReactivation::Operator { kind, id })
-        })
-        .transpose()?;
-    let goal_reactivation = held
-        .goal_owner
-        .and_then(|(kind, id)| match kind.as_str() {
-            "durable_wait" => Some(GoalPauseOwner::DurableWait { wait_id: id }),
-            "dependency_wait" => Some(GoalPauseOwner::DependencyWait { parked_turn_id: id }),
-            "user_input" => Some(GoalPauseOwner::UserInput { request_id: id }),
-            _ => None,
-        })
-        .map(GoalReactivation::OwnedConditionResolved)
-        .or(operator_goal);
-    let intent = if held.force_digest_reseed {
-        ContinuationIntent::ForceDigestReseed {
-            reason: held.reseed_reason,
-        }
-    } else {
-        ContinuationIntent::Normal
-    };
-    continue_job_impl_with_intent(
-        if cause.is_addressed() {
-            cause
-        } else {
-            held.cause
-        },
-        orch,
-        job_id,
-        message,
-        None,
-        Some(ResumeContext {
-            resolving_hold_id: Some(hold_id.to_string()),
-            supersede_pending_retry: held.supersede_pending_retry,
-            suppress_user_event: held.suppress_user_event,
-            suppress_self_suspend_note: held.suppress_self_suspend_note,
-            preclaimed_retry_turn_id: held.preclaimed_retry_turn_id,
-            preclaimed_successor_turn_id: held.preclaimed_successor_turn_id,
-            answers_open_tool_call: held.answers_open_tool_call,
-            goal_reactivation,
-            restart_target_turn_id: held.restart_target_turn_id,
-            carried_thread_message_id: held.carried_thread_message_id,
-            reporter_uri: held.reporter_uri,
-            leave_goal_untouched: held.leave_goal_untouched,
-            delivers_queued: held.delivers_queued,
-            credential_access: Some(crate::credentials::CredentialAccess::NoPrompt),
-            ..Default::default()
-        }),
-        intent,
-    )
-}
 
 fn validate_preclaimed_successor(
     db: Arc<LocalDb>,
@@ -3743,7 +3591,7 @@ pub fn continue_job_impl(
     )
 }
 
-fn continue_job_impl_with_intent(
+pub(super) fn continue_job_impl_with_intent(
     cause: WakeCause,
     orch: &Orchestrator,
     job_id: &str,
@@ -4107,6 +3955,12 @@ fn continue_job_launch_locked(
             .as_ref()
             .and_then(|hold| hold.resume_json.as_deref())
             .and_then(|json| serde_json::from_str::<HeldContinuation>(json).ok())
+            .filter(|held| {
+                prompt_resume
+                    .as_ref()
+                    .and_then(|context| context.preclaimed_successor_turn_id.as_ref())
+                    .is_none_or(|driven| !held.carried().contains(driven))
+            })
     };
     let held_message = old_input
         .as_ref()
@@ -4134,6 +3988,24 @@ fn continue_job_launch_locked(
             Some(context)
         }
         None => prompt_resume,
+    };
+    let prompt_resume = match old_input.as_ref() {
+        Some(held)
+            if held.answers_open_tool_call
+                || held.goal_owner.is_some()
+                || !held.carried().is_empty() =>
+        {
+            let mut context = prompt_resume.unwrap_or_default();
+            context.carried_turns.extend(held.carried());
+            context.answers_open_tool_call |= held.answers_open_tool_call;
+            if context.goal_reactivation.is_none() {
+                context.goal_reactivation = held
+                    .goal_owner()
+                    .map(GoalReactivation::OwnedConditionResolved);
+            }
+            Some(context)
+        }
+        _ => prompt_resume,
     };
     let prompt_resume = match (prompt_resume, reporter_uri) {
         (None, None) => None,
@@ -4199,6 +4071,9 @@ fn continue_job_launch_locked(
             return Err("This held continuation was superseded by a newer turn.".into());
         }
     }
+    let carries_turns = prompt_resume
+        .as_ref()
+        .is_some_and(|context| !context.carried_turns.is_empty());
     let result = continue_job_launch_locked_inner(
         cause,
         orch,
@@ -4242,7 +4117,8 @@ fn continue_job_launch_locked(
             }
         }
     }
-    if result.is_ok() {
+    if let Ok(launch) = &result {
+        let continued_by = carries_turns.then(|| launch.turn_id.clone());
         if let Some(hold) = addressed_hold {
             if let Err(error) = run_db_borrowed(async {
                 let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
@@ -4250,11 +4126,14 @@ fn continue_job_launch_locked(
                     .map_err(|e| e.to_string())?;
                 let now = orch.services.clock.now();
                 db.write(move |conn| {
-                    let hold = hold.clone();
+                    let (hold, continued_by) = (hold.clone(), continued_by.clone());
                     Box::pin(async move {
                         let retired = conn.execute(
-                            "UPDATE provider_limit_holds SET state='superseded',updated_at=?1 WHERE id=?2 AND state='active' AND turn_id IS ?3 AND resume_json IS ?4",
-                            cairn_db::turso::params![now, hold.id.as_str(), hold.turn_id.as_deref(), hold.resume_json.as_deref()],
+                            "UPDATE provider_limit_holds SET state='superseded',updated_at=?1,
+                                    resume_json=CASE WHEN ?5 IS NULL OR resume_json IS NULL THEN resume_json
+                                                     ELSE json_set(resume_json,'$.continued_by',?5) END
+                              WHERE id=?2 AND state='active' AND turn_id IS ?3 AND resume_json IS ?4",
+                            cairn_db::turso::params![now, hold.id.as_str(), hold.turn_id.as_deref(), hold.resume_json.as_deref(), continued_by.as_deref()],
                         )
                         .await?;
                         if retired > 0 {
@@ -4328,20 +4207,15 @@ fn continue_job_launch_locked_inner(
     if let Some(reason) = run_db_borrowed(crate::orchestrator::wakes::queue_job_refusal(
         orch, &owning_db, job_id,
     ))? {
-        let subject = serde_json::to_string(&HeldContinuation::capture(
+        hold_for_queue(
+            orch,
+            &owning_db,
+            job_id,
             message.as_ref(),
             prompt_resume.as_ref(),
             &continuation_intent,
             cause,
-        ))
-        .map_err(|error| error.to_string())?;
-        run_db_borrowed(cairn_attention::wakes::provider_limits::arm_queue_hold(
-            &owning_db,
-            job_id,
-            cairn_attention::wakes::provider_limits::HoldKind::Resume,
-            Some(subject),
-            orch.services.clock.now(),
-        ))?;
+        )?;
         message_custody.take();
         return Err(reason);
     }
@@ -4350,20 +4224,15 @@ fn continue_job_launch_locked_inner(
             Ok(paced) => paced,
             Err(reason) => {
                 log::info!("Continuation of job {job_id} waits for a seat: {reason}");
-                let subject = serde_json::to_string(&HeldContinuation::capture(
+                hold_for_queue(
+                    orch,
+                    &owning_db,
+                    job_id,
                     message.as_ref(),
                     prompt_resume.as_ref(),
                     &continuation_intent,
                     cause,
-                ))
-                .map_err(|error| error.to_string())?;
-                run_db_borrowed(cairn_attention::wakes::provider_limits::arm_queue_hold(
-                    &owning_db,
-                    job_id,
-                    cairn_attention::wakes::provider_limits::HoldKind::Resume,
-                    Some(subject),
-                    orch.services.clock.now(),
-                ))?;
+                )?;
                 message_custody.take();
                 return Err(cairn_attention::wakes::provider_limits::QUEUED.to_string());
             }
@@ -5644,6 +5513,27 @@ fn continue_job_launch_locked_inner(
         }
         pending_launch_turn.turn_id = Some(turn_id.clone());
     }
+    let carried_turns = prompt_resume
+        .as_ref()
+        .map(|context| context.carried_turns.clone())
+        .unwrap_or_default();
+    if !carried_turns.is_empty() {
+        let (job, turn) = (job_id.to_string(), turn_id.clone());
+        run_db_borrowed(async {
+            owning_db
+                .write(move |conn| {
+                    let (job, turn, carried) = (job.clone(), turn.clone(), carried_turns.clone());
+                    Box::pin(async move {
+                        cairn_db::held_continuation::record_continued_by_conn(
+                            conn, &job, &carried, &turn,
+                        )
+                        .await
+                    })
+                })
+                .await
+                .map_err(|error| error.to_string())
+        })?;
+    }
 
     let step_started = std::time::Instant::now();
     let artifact_schema_info = run_db(find_job_downstream_artifact_schema(
@@ -6066,7 +5956,7 @@ fn continue_job_launch_locked_inner(
         use crate::runs::durable_suspend::LostInput;
         let answers_durable_wait = prompt_resume
             .as_ref()
-            .is_some_and(|context| context.answers_durable_wait);
+            .is_some_and(|context| context.answers_durable_wait.is_some());
         pending_delivery.observe_warm_send(&delivered, answers_durable_wait);
         let mut kept = None;
         match lost_input(&delivered) {
@@ -6175,8 +6065,6 @@ fn continue_job_launch_locked_inner(
                         &continuation_intent,
                         cause,
                     );
-                    held.preclaimed_retry_turn_id = None;
-                    held.preclaimed_successor_turn_id = None;
                     held.opens_as_operator =
                         author == cairn_models::interface::session::InputAuthor::Operator;
                     Some(serde_json::to_string(&held).map_err(|e| e.to_string())?)

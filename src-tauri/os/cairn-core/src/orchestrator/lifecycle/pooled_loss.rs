@@ -676,8 +676,7 @@ fn claim_wait(
             HeldDelivery::Ready(cause) => cause,
             HeldDelivery::Nothing => {
                 run_db_blocking(move || async move {
-                    cairn_attention::wakes::provider_limits::give_up_resume_hold(&db, &hold.id)
-                        .await
+                    cairn_attention::wakes::provider_limits::give_up_hold_as_read(&db, &hold).await
                 })?;
                 return Ok(None);
             }

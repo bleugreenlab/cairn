@@ -91,6 +91,8 @@ pub async fn claim_supply_hold(
         Box::pin(async move {
             let Some(current) = load_conn(conn, &hold.id).await? else { return Ok(false) };
             if !current.releasable() || current.launch_backoff_until().is_some_and(|at| at > now) { return Ok(false) }
+            // WHY: a message can join the hold after its release read it, and the release delivers what it read.
+            if current.resume_json != hold.resume_json { return Ok(false) }
             let waits = match hold.kind {
                 HoldKind::Launch => {
                     "SELECT 1 FROM jobs WHERE id=?1 AND status='pending' AND ?2 IS NULL"
@@ -114,6 +116,7 @@ pub async fn claim_supply_hold(
                 set_state_conn(conn, &hold.id, "superseded", now).await?;
                 return Ok(false);
             }
+            settle_saved_turn_conn(conn, &current, now).await?;
             conn.execute(
                 "UPDATE provider_limit_holds SET state='resolved', resolved_at=?1, updated_at=?1 WHERE id=?2 AND state='active'",
                 params![now, hold.id.as_str()],

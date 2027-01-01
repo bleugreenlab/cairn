@@ -215,18 +215,27 @@ async fn approval_of(
     if status == "pending" {
         return Ok(Approval::Unsettled);
     }
-    let continuation = match turn_id {
+    let first = match turn_id {
         Some(turn_id) => db
-            .query_opt(
-                "SELECT state, started_at IS NOT NULL FROM turns INDEXED BY idx_turns_predecessor_id \
+            .query_opt_text(
+                "SELECT id FROM turns INDEXED BY idx_turns_predecessor_id \
                  WHERE predecessor_id=?1 AND start_reason='permission_response' ORDER BY created_at LIMIT 1",
                 (turn_id,),
-                |row| Ok((row.text(0)?, row.i64(1)? != 0)),
             )
             .await
             .map_err(|error| format!("read the turn its approval continued: {error}"))?,
         None => None,
     };
+    let continuation = match first {
+        Some(first) => cairn_db::held_continuation::continuation_through_holds(db, &first)
+            .await
+            .map_err(|error| format!("follow the turn its approval continued: {error}"))?,
+        None => None,
+    };
+    if continuation.as_ref().is_some_and(|turn| turn.held) {
+        return Ok(Approval::Unsettled);
+    }
+    let continuation = continuation.map(|turn| (turn.state, turn.started_at.is_some()));
     let handed_to_item = row.wait.as_ref().is_some_and(|wait| wait.handed_to_item);
     let end = match continuation {
         Some((_, true)) => End::Resumed,

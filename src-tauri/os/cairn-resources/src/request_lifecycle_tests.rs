@@ -749,7 +749,7 @@ const LOOKUPS: &[(&str, usize)] = &[
     ("SELECT public_handle FROM check_result_observations WHERE id=?1", 1),
     ("SELECT occurred_at_ms FROM runner_events WHERE kind='runner_started' AND occurred_at_ms > ?1 ORDER BY occurred_at_ms LIMIT 1", 1),
     ("SELECT id, status, created_at, responded_at, turn_id, resume_error FROM permission_requests WHERE run_id=?1 AND tool_use_id=?2 ORDER BY created_at", 2),
-    ("SELECT id, state, started_at, end_reason FROM turns INDEXED BY idx_turns_predecessor_id WHERE predecessor_id=?1 AND start_reason='permission_response' ORDER BY created_at LIMIT 1", 1),
+    ("SELECT id FROM turns INDEXED BY idx_turns_predecessor_id WHERE predecessor_id=?1 AND start_reason='permission_response' ORDER BY created_at LIMIT 1", 1),
 ];
 
 async fn file_permission(db: &LocalDb, tool_use_id: &str, created_at: i64) {
@@ -884,6 +884,50 @@ async fn a_call_handed_to_its_items_permission_reads_the_permission_until_it_con
             "held={held}: {}",
             stopped.end.sentence
         );
+
+        db.execute_script(
+            "UPDATE turns SET end_reason='launch_refused' WHERE id='successor';
+             INSERT INTO provider_limit_holds (id, job_id, turn_id, backend, boundary_source, kind, resume_json, created_at, updated_at)
+             VALUES ('hold', 'job', 'successor', 'claude', 'queue', 'resume', '{\"carried_turns\":[\"successor\"]}', 3, 3);
+             UPDATE jobs SET current_turn_id='successor' WHERE id='job';",
+        )
+        .await
+        .unwrap();
+        let queued = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(queued.end.kind, "open", "held={held}: {:?}", queued.end);
+        assert!(
+            queued.end.sentence.contains("denied") && queued.end.sentence.contains("admitted"),
+            "held={held}: {}",
+            queued.end.sentence
+        );
+        db.execute(
+            "UPDATE provider_limit_holds SET state='resolved' WHERE id='hold'",
+            (),
+        )
+        .await
+        .unwrap();
+        let claimed = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(claimed.end.kind, "open", "held={held}: {:?}", claimed.end);
+        db.execute_script(
+            "UPDATE provider_limit_holds SET resume_json=json_set(resume_json,'$.continued_by','released') WHERE id='hold';
+             INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, predecessor_id, created_at, started_at, updated_at)
+             VALUES ('released', 'sess', 'run', 'job', 3, 'running', 'follow_up', 'successor', 4, 5, 5);",
+        )
+        .await
+        .unwrap();
+        let released = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(
+            released.end.kind, "delivered",
+            "held={held}: {:?}",
+            released.end
+        );
+        db.execute_script(
+            "UPDATE jobs SET current_turn_id=NULL WHERE id='job';
+             DELETE FROM turns WHERE id='released';
+             DELETE FROM provider_limit_holds WHERE id='hold';",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             stopped.end.quoted.as_deref(),
             Some("stopped"),

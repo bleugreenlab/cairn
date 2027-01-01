@@ -4,7 +4,7 @@ use cairn_models::types::supply::CapacityRefusal;
 use crate::execution::jobs::lifecycle::{explicit_continue_gate, HeldContinuation};
 use crate::orchestrator::Orchestrator;
 use cairn_attention::wakes::provider_limits::{
-    arm_job_hold_conn, give_up_resume_hold, sign_in_wait, HoldKind, ProviderLimitHold,
+    arm_job_hold_conn, give_up_hold_as_read, sign_in_wait, HoldKind, ProviderLimitHold,
     SupplyRefusal, POOLED_RECOVERY_SUBJECT_PREFIX,
 };
 use cairn_core_base::storage::{DbResult, LocalDb, TrackedConnection};
@@ -103,7 +103,7 @@ pub(super) async fn recovery_keeps_hold(
         && explicit_continue_gate(db, &hold.job_id).await?.is_some()
     {
         crate::orchestrator::lifecycle::pooled_loss::tell_unresumed(orch, hold);
-        give_up_resume_hold(db, &hold.id).await?;
+        give_up_hold_as_read(db, hold).await?;
         return Ok(true);
     }
     Ok(false)

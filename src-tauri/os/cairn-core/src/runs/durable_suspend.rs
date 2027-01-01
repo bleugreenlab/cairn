@@ -2348,7 +2348,7 @@ async fn resolve_inner(
                     let goal_owner = resolved_cohort_goal_owner(orch, db, r).await;
                     #[cfg(any(test, feature = "test-utils"))]
                     testing::before_owned_continuation(&r.id).await;
-                    crate::execution::jobs::continue_job_impl(
+                    let launched = crate::execution::jobs::continue_job_impl(
                         wake_cause,
                         orch,
                         &r.job_id,
@@ -2360,14 +2360,29 @@ async fn resolve_inner(
                             credential_access: resolving_hold_id
                                 .map(|_| crate::credentials::CredentialAccess::NoPrompt),
                             preclaimed_successor_turn_id: Some(turn_id),
-                            answers_durable_wait: true,
+                            answers_durable_wait: Some(r.id.clone()),
                             answers_open_tool_call: true,
                             goal_reactivation: goal_owner.map(
                                 crate::execution::jobs::GoalReactivation::OwnedConditionResolved,
                             ),
                             ..Default::default()
                         }),
-                    )?;
+                    );
+                    if let Err(error) = launched {
+                        // WHY: a failed launch re-arms the hold that released it, and that hold
+                        // counts its attempts from this error.
+                        if cairn_attention::wakes::provider_limits::wait_is_held(
+                            db,
+                            &r.job_id,
+                            &r.id,
+                            resolving_hold_id,
+                        )
+                        .await?
+                        {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
                 }
                 break;
             }

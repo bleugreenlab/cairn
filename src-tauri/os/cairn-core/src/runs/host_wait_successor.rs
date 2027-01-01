@@ -68,6 +68,7 @@ impl HostWaitSuccessor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostWaitContinuation {
     Driven,
+    Held,
     Queued,
     AtNextToolBoundary,
     AfterCurrentWait,
@@ -528,7 +529,37 @@ pub async fn continue_into_host_wait_successor(
                 Some(context),
             ) {
                 Ok(_) => return HostWaitContinuation::Driven,
-                Err(reason) => reason,
+                Err(reason) => {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    testing::after_refused_launch(id).await;
+                    match cairn_attention::wakes::provider_limits::saved_continuation(
+                        owning_db,
+                        job_id,
+                        successor_turn_id,
+                        orch.services.clock.now(),
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            let change = crate::notify::turn_db_change_for_id(
+                                owning_db,
+                                successor_turn_id,
+                                "update",
+                            )
+                            .await;
+                            let _ = orch.services.emitter.emit("db-change", change);
+                            log::info!(
+                                "{label} {id}: answered, and its continuation waits in a hold: {reason}"
+                            );
+                            return HostWaitContinuation::Held;
+                        }
+                        Ok(false) => {}
+                        Err(error) => log::warn!(
+                            "{label} {id}: could not read whether a hold took its continuation: {error}"
+                        ),
+                    }
+                    reason
+                }
             }
         }
         Ok(Some((state, _))) => format!("successor turn {successor_turn_id} is already {state}"),
@@ -794,6 +825,44 @@ pub async fn record_resume_error(
     let _ = orch.services.emitter.emit("db-change", change);
 }
 
+pub(crate) async fn clear_resume_error(
+    orch: &Orchestrator,
+    owning_db: &LocalDb,
+    id: &str,
+) -> Result<(), String> {
+    let mut changes = Vec::new();
+    for (kind, sql) in [
+        (
+            HostWaitKind::Permission,
+            "UPDATE permission_requests SET resume_error = NULL WHERE id = ?1 AND resume_error IS NOT NULL",
+        ),
+        (
+            HostWaitKind::Question,
+            "UPDATE prompts SET resume_error = NULL WHERE id = ?1 AND resume_error IS NOT NULL",
+        ),
+    ] {
+        let cleared = owning_db
+            .execute(sql, params![id])
+            .await
+            .map_err(|error| error.to_string())?;
+        if cleared > 0 {
+            changes.push(match kind {
+                HostWaitKind::Permission => {
+                    crate::notify::permission_request_db_change_for_id(owning_db, id, "update")
+                        .await
+                }
+                HostWaitKind::Question => {
+                    crate::notify::prompt_db_change_for_id(owning_db, id, "update").await
+                }
+            });
+        }
+    }
+    for change in changes {
+        let _ = orch.services.emitter.emit("db-change", change);
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_turn_context(
     conn: &cairn_db::storage::TrackedConnection,
     run_id: &str,
@@ -1024,4 +1093,35 @@ async fn start_turn_for_run(
     )
     .await?;
     Ok(true)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
+    use tokio::sync::oneshot::{channel, Receiver, Sender};
+
+    type Barrier = (Sender<()>, Receiver<()>);
+    static REFUSED_LAUNCHES: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Barrier>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    pub(super) async fn after_refused_launch(request_id: &str) {
+        let barrier = REFUSED_LAUNCHES.lock().unwrap().remove(request_id);
+        if let Some((entered, release)) = barrier {
+            let _ = entered.send(());
+            release.await.expect("race fixture must release its answer");
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn hold_refused_launch(request_id: &str) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        assert!(REFUSED_LAUNCHES
+            .lock()
+            .unwrap()
+            .insert(request_id.to_string(), (entered_tx, release_rx))
+            .is_none());
+        (entered_rx, release_tx)
+    }
 }

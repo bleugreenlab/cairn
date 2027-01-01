@@ -1,6 +1,6 @@
 use super::*;
 use cairn_common::ids;
-use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_db::storage::{DbError, DbResult, LocalDb, QueryConn, RowExt};
 use cairn_db::turso::params;
 
 pub async fn arm_supply_hold(
@@ -204,49 +204,210 @@ pub async fn arm_queue_hold(
     resume_json: Option<String>,
     now: i64,
 ) -> Result<ProviderLimitHold, String> {
-    let (backend, run_id, turn_id) = db
-        .query_opt(
-            concat!(
-                "SELECT COALESCE(s.backend, 'claude'),
-                    COALESCE((SELECT run_id FROM turns WHERE id = j.current_turn_id),
-                             (SELECT r.id FROM runs r WHERE r.job_id = j.id AND NOT ",
-                cairn_db::primer_run_sql!("r"),
-                "
-                               ORDER BY r.created_at DESC LIMIT 1)),
-                    j.current_turn_id
-               FROM jobs j LEFT JOIN sessions s ON s.id = j.current_session_id
-              WHERE j.id = ?1"
-            ),
-            (job_id.to_string(),),
-            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "held job disappeared".to_string())?;
+    let (backend, run_id, turn_id) = queued_job(db, job_id).await?;
     if kind == HoldKind::Yield {
         return arm_queue_yield(db, job_id, backend, run_id, turn_id, resume_json, now).await;
     }
     arm_job_hold(
         db,
-        SupplyRefusal {
-            job_id: job_id.to_string(),
-            kind,
-            backend,
-            run_id,
-            turn_id: turn_id.filter(|_| kind == HoldKind::Resume),
-            refusal: CapacityRefusal {
-                subject: "queue".to_string(),
-                reason: QUEUED.to_string(),
-                retry_at: None,
-                retry_account: None,
-            },
-            now,
-        },
+        queue_refusal(job_id, kind, backend, run_id, turn_id, now),
         Some("queue"),
         resume_json,
         None,
     )
     .await
+}
+
+async fn queued_job(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    db.query_opt(
+        concat!(
+            "SELECT COALESCE(s.backend, 'claude'),
+                    COALESCE((SELECT run_id FROM turns WHERE id = j.current_turn_id),
+                             (SELECT r.id FROM runs r WHERE r.job_id = j.id AND NOT ",
+            cairn_db::primer_run_sql!("r"),
+            "
+                               ORDER BY r.created_at DESC LIMIT 1)),
+                    j.current_turn_id
+               FROM jobs j LEFT JOIN sessions s ON s.id = j.current_session_id
+              WHERE j.id = ?1"
+        ),
+        (job_id.to_string(),),
+        |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "held job disappeared".to_string())
+}
+
+fn queue_refusal(
+    job_id: &str,
+    kind: HoldKind,
+    backend: String,
+    run_id: Option<String>,
+    turn_id: Option<String>,
+    now: i64,
+) -> SupplyRefusal {
+    SupplyRefusal {
+        job_id: job_id.to_string(),
+        kind,
+        backend,
+        run_id,
+        turn_id: turn_id.filter(|_| kind == HoldKind::Resume),
+        refusal: CapacityRefusal {
+            subject: "queue".to_string(),
+            reason: QUEUED.to_string(),
+            retry_at: None,
+            retry_account: None,
+        },
+        now,
+    }
+}
+
+// WHY: the hold owns the continuation from the commit that settles its turn. Settled separately, the
+// hold could name a turn that can never run, or leave one that nothing will start.
+pub async fn arm_queue_resume(
+    db: &LocalDb,
+    job_id: &str,
+    resume_json: String,
+    unstarted_turn: Option<String>,
+    now: i64,
+) -> Result<ProviderLimitHold, String> {
+    let (backend, run_id, turn_id) = queued_job(db, job_id).await?;
+    let refused = queue_refusal(job_id, HoldKind::Resume, backend, run_id, turn_id, now);
+    check_supply_refusal(&refused)?;
+    db.write(move |conn| {
+        let (refused, resume_json, unstarted_turn) =
+            (refused.clone(), resume_json.clone(), unstarted_turn.clone());
+        Box::pin(async move {
+            let armed =
+                arm_job_hold_conn(conn, &refused, Some("queue"), Some(&resume_json), None).await?;
+            if let Some(turn_id) = unstarted_turn {
+                settle_unstarted_turn_conn(conn, &refused.job_id, &turn_id, now).await?;
+            }
+            Ok(armed)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(super) async fn settle_unstarted_turn_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    turn_id: &str,
+    now: i64,
+) -> DbResult<()> {
+    let settled = conn
+        .execute(
+            "UPDATE turns SET state='cancelled', end_reason='launch_refused', ended_at=?3, updated_at=?3
+              WHERE id=?2 AND job_id=?1 AND state='pending' AND run_id IS NULL",
+            params![job_id, turn_id, now],
+        )
+        .await?;
+    if settled == 0 {
+        return Ok(());
+    }
+    crate::push::revert_turn_deliveries_conn(conn, turn_id, crate::push::TurnDelivery::NeverSent)
+        .await?;
+    let _ = cairn_db::stored_status::notifications::turn_state_written(
+        conn,
+        turn_id,
+        cairn_db::stored_status::notifications::FailureOwner::Operator,
+    )
+    .await?;
+    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+        conn,
+        turn_id,
+        cairn_db::stored_status::jobs::HeadTurn::Idle,
+        now,
+    )
+    .await?;
+    conn.on_commit(cairn_db::admission_hint::evidence_changed);
+    Ok(())
+}
+
+// WHY: a turn the hold carries can still be pending, when an earlier build saved the hold or the
+// claim came before the launch's caller settled it. The release starts a turn of its own.
+pub(super) async fn settle_saved_turn_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    hold: &ProviderLimitHold,
+    now: i64,
+) -> DbResult<()> {
+    let carried = hold
+        .resume_json
+        .as_deref()
+        .map(cairn_db::held_continuation::carried_turns)
+        .unwrap_or_default();
+    for turn_id in carried {
+        settle_unstarted_turn_conn(conn, &hold.job_id, &turn_id, now).await?;
+    }
+    Ok(())
+}
+
+// WHY: a launch that ends in a hold returns an error, so only the hold tells its caller that the
+// continuation was saved rather than refused.
+pub async fn saved_continuation(
+    db: &LocalDb,
+    job_id: &str,
+    turn_id: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let (job_id, turn_id) = (job_id.to_string(), turn_id.to_string());
+    db.write(move |conn| {
+        let (job_id, turn_id) = (job_id.clone(), turn_id.clone());
+        Box::pin(async move {
+            let waiting = conn
+                .query_first_row(
+                    "SELECT 1 FROM provider_limit_holds
+                      WHERE job_id=?1 AND turn_id=?2 AND state='active' AND kind='resume'
+                        AND resume_json IS NOT NULL",
+                    params![job_id.as_str(), turn_id.as_str()],
+                )
+                .await?
+                .is_some();
+            if waiting {
+                settle_unstarted_turn_conn(conn, &job_id, &turn_id, now).await?;
+                return Ok(true);
+            }
+            // WHY: the hold can be claimed, or taken by a message, before the launch's caller asks.
+            // It still took the continuation, and a caller told otherwise would queue a second copy.
+            let settled = conn
+                .query_first_row(
+                    "SELECT 1 FROM turns WHERE id=?1 AND state='cancelled'",
+                    params![turn_id.as_str()],
+                )
+                .await?
+                .is_some();
+            Ok(settled
+                && cairn_db::held_continuation::hold_carrying_conn(conn, &turn_id)
+                    .await?
+                    .is_some())
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+// WHY: only a hold saved under the wait's own id resumes the wait. Any other hold leaves the wait
+// its pending turn and its own retries, which end visibly and keep the result.
+pub async fn wait_is_held(
+    db: &LocalDb,
+    job_id: &str,
+    wait_id: &str,
+    releasing_hold: Option<&str>,
+) -> Result<bool, String> {
+    db.query_opt_i64(
+        "SELECT 1 FROM provider_limit_holds
+          WHERE job_id=?1 AND state='active' AND kind='resume'
+            AND json_extract(resume_json,'$.durable_wait')=?2 AND id IS NOT ?3",
+        params![job_id, wait_id, releasing_hold],
+    )
+    .await
+    .map(|held| held.is_some())
+    .map_err(|error| error.to_string())
 }
 
 pub(super) async fn arm_queue_yield(

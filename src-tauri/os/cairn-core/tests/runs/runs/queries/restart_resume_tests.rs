@@ -3867,3 +3867,778 @@ async fn archival_preserves_cut_resume_state_and_delivery_candidates() {
         |row| cairn_core_base::storage::RowExt::i64(row, 0),
     ).await.unwrap(), 0);
 }
+
+async fn set_seats(orch: &Orchestrator, seats: i32) {
+    orch.update_settings(cairn_core::models::UpdateSettings {
+        max_concurrent_executions: Some(seats),
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+async fn fill_the_only_seat(orch: &Orchestrator, db: &LocalDb, waiting: &str) {
+    seed_node_job(db, "jb", 90, "active").await;
+    seed_turn(
+        db,
+        "turn-jb",
+        "jb",
+        Some("r-jb"),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    cairn_core::execution::queue::testing::seed_stored_status(db).await;
+    set_seats(orch, 1).await;
+    let seated = cairn_core::execution::queue::settle(orch).await.unwrap();
+    assert!(
+        seated.runs("exec-jb") && !seated.runs(&format!("exec-{waiting}")),
+        "{seated:?}"
+    );
+}
+
+async fn admit(orch: &Orchestrator, job: &str) {
+    set_seats(orch, 4).await;
+    cairn_core::internal::orchestrator::wakes::resume_queue_held(orch, &format!("exec-{job}"))
+        .await
+        .unwrap();
+}
+
+async fn assert_answer_waits_for_its_seat(db: &LocalDb, job: &str) {
+    assert_eq!(
+        text(
+            db,
+            "SELECT kind || '/' || boundary_source || '/' || launch_attempts
+               FROM provider_limit_holds WHERE job_id = ?1 AND state = 'active'",
+            job
+        )
+        .await
+        .as_deref(),
+        Some("resume/queue/0"),
+        "the answer waits in one queue hold"
+    );
+    assert_eq!(
+        text(
+            db,
+            "SELECT head_turn || '/' || hold_standing FROM jobs WHERE id = ?1",
+            job
+        )
+        .await
+        .as_deref(),
+        Some("idle/queue"),
+        "the agent reads queued, not running"
+    );
+    for table in ["permission_requests", "prompts"] {
+        assert_eq!(
+            text(
+                db,
+                &format!(
+                    "SELECT resume_error FROM {table} WHERE job_id = ?1 AND resume_error IS NOT NULL"
+                ),
+                job
+            )
+            .await,
+            None,
+            "nothing was refused"
+        );
+    }
+}
+
+fn prompts_carrying(prompts: &Mutex<Vec<String>>, needle: &str) -> usize {
+    prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt.matches(needle).count())
+        .sum()
+}
+
+async fn resume_lines(db: &LocalDb, job: &str) -> i64 {
+    db.query_opt_i64(
+        "SELECT COUNT(*) FROM events e JOIN runs r ON r.id = e.run_id
+          WHERE r.job_id = ?1 AND e.data LIKE '%The run queue admits this node again%'",
+        (job.to_string(),),
+    )
+    .await
+    .unwrap()
+    .unwrap_or(0)
+}
+
+async fn assert_delivered_once(
+    db: &LocalDb,
+    prompts: &Mutex<Vec<String>>,
+    starts: &Mutex<Vec<cairn_core::internal::backends::SessionStart>>,
+    job: &str,
+    needle: &str,
+) {
+    await_prompts(prompts, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        prompts_carrying(prompts, needle),
+        1,
+        "the answer reaches the agent once: {:?}",
+        prompts.lock().unwrap()
+    );
+    let resumed: Vec<_> = starts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|start| start.session_id() == format!("s-{job}"))
+        .map(|start| {
+            matches!(
+                start,
+                cairn_core::internal::backends::SessionStart::Resume { .. }
+            )
+        })
+        .collect();
+    assert_eq!(resumed, [true], "it resumes its own session");
+    assert_eq!(launched_runs(db, job).await, 1);
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM turns WHERE job_id = ?1 AND state = 'pending' AND run_id IS NULL",
+            (job.to_string(),),
+        )
+        .await
+        .unwrap(),
+        Some(0),
+        "no unstarted turn is left behind"
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM provider_limit_holds WHERE job_id = ?1 AND state = 'active'",
+            (job.to_string(),),
+        )
+        .await
+        .unwrap(),
+        Some(0)
+    );
+    assert_eq!(resume_lines(db, job).await, 1, "it says so once");
+}
+
+async fn receive_batch(db: &LocalDb, job: &str, tool_use_id: &str) {
+    cairn_core::runs::batches::ledger::testing::seed(
+        db,
+        &format!("req-{job}"),
+        tool_use_id,
+        job,
+        &format!("r-{job}"),
+        "p",
+        1_000,
+    )
+    .await;
+}
+
+async fn batch_end(orch: &Orchestrator, db: &LocalDb, job: &str) -> Option<String> {
+    cairn_core::runs::batches::open_requests::close_ended(orch).await;
+    text(
+        db,
+        "SELECT \"end\" FROM run_batch_requests WHERE request_id = 'req-' || ?1",
+        job,
+    )
+    .await
+}
+
+struct CountedReplays {
+    host: Arc<dyn cairn_core::internal::callback::port::CallbackPort>,
+    replays: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const REPLAYED: &str = "the guarded file was touched";
+
+mod counted_replays {
+    use super::*;
+    use cairn_core::internal::callback::dispatch_types::DispatchOutput;
+    use cairn_core::internal::callback::port::CallbackPort;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+    use cairn_core::internal::execution::terminal_refs::StopOutcome;
+    use cairn_core::internal::security::ObservedSafe;
+    use cairn_core::transitions::Resolution;
+    use futures_util::future::BoxFuture;
+
+    impl CallbackPort for CountedReplays {
+        fn dispatch_tool<'a>(
+            &'a self,
+            orch: &'a Orchestrator,
+            request: &'a McpCallbackRequest,
+        ) -> BoxFuture<'a, ObservedSafe<DispatchOutput>> {
+            self.host.dispatch_tool(orch, request)
+        }
+
+        fn replay_approved_callback<'a>(
+            &'a self,
+            _: &'a Orchestrator,
+            _: &'a str,
+            _: &'a McpCallbackRequest,
+        ) -> BoxFuture<'a, String> {
+            self.replays
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { REPLAYED.to_string() })
+        }
+
+        fn read_for_page_owner<'a>(
+            &'a self,
+            orch: &'a Orchestrator,
+            request: &'a McpCallbackRequest,
+        ) -> BoxFuture<'a, String> {
+            self.host.read_for_page_owner(orch, request)
+        }
+
+        fn write_gated_rows<'a>(
+            &'a self,
+            orch: &'a Orchestrator,
+            request: &'a McpCallbackRequest,
+        ) -> BoxFuture<'a, String> {
+            self.host.write_gated_rows(orch, request)
+        }
+
+        fn stop_terminal_for_resolution<'a>(
+            &'a self,
+            orch: &'a Orchestrator,
+            session_id: &'a str,
+            resolution: Resolution,
+        ) -> BoxFuture<'a, Result<StopOutcome, String>> {
+            self.host
+                .stop_terminal_for_resolution(orch, session_id, resolution)
+        }
+
+        fn finalize_exited_terminal_capture<'a>(
+            &'a self,
+            orch: &'a Orchestrator,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<Option<String>, String>> {
+            self.host.finalize_exited_terminal_capture(orch, session_id)
+        }
+
+        fn stop_terminal_by_session<'a>(
+            &'a self,
+            orch: &'a Orchestrator,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<StopOutcome, String>> {
+            self.host.stop_terminal_by_session(orch, session_id)
+        }
+    }
+}
+
+fn count_replays() -> Arc<std::sync::atomic::AtomicUsize> {
+    let replays = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tripwires = cairn_core::surface_testing::tripwires();
+    cairn_core::surface_testing::install_surface_ports(cairn_core::internal::SurfacePorts {
+        callbacks: Arc::new(CountedReplays {
+            host: tripwires.callbacks.clone(),
+            replays: replays.clone(),
+        }),
+        ..tripwires
+    });
+    replays
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_answered_while_queued_is_delivered_once_after_a_restart_and_admission() {
+    use cairn_core::authorization::permission::{
+        resolve_permission_request, testing::desktop_approval, PermissionAnswer, PermissionDecision,
+    };
+    let replays = count_replays();
+    for decision in [PermissionDecision::Deny, PermissionDecision::Allow] {
+        let (orch, db, prompts, _backend) = host(&format!("queued-permission-{decision:?}")).await;
+        crate::unit_defaults(&orch);
+        seed_node_job(&db, "jp", 1, "active").await;
+        seed_pending_batch_permission(&db, "jp", "turn-jp", "toolu-guarded").await;
+        receive_batch(&db, "jp", "toolu-guarded").await;
+        fill_the_only_seat(&orch, &db, "jp").await;
+
+        resolve_permission_request(
+            &orch,
+            "perm-jp",
+            PermissionAnswer::from_operator(decision, desktop_approval()),
+        )
+        .await
+        .unwrap();
+        assert_answer_waits_for_its_seat(&db, "jp").await;
+        let results = results_for(&db, "toolu-guarded").await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        let result = results[0]["toolResult"].as_str().unwrap().to_string();
+        let approved = usize::from(matches!(decision, PermissionDecision::Allow));
+        assert_eq!(result.contains(REPLAYED), approved == 1, "{result}");
+
+        let (orch, _restarted, starts) = reboot_recording(&orch, prompts.clone(), 0, 0);
+        crate::unit_defaults(&orch);
+        set_seats(&orch, 1).await;
+        reconcile(&orch).await;
+        cairn_core::runs::durable_suspend::reconcile(&orch).await;
+        cairn_core::authorization::permission::recover_permission_answers(&orch, i64::MAX)
+            .await
+            .unwrap();
+        assert_answer_waits_for_its_seat(&db, "jp").await;
+        assert_eq!(prompts_carrying(&prompts, &result), 0);
+
+        let again = resolve_permission_request(
+            &orch,
+            "perm-jp",
+            PermissionAnswer::from_operator(decision, desktop_approval()),
+        )
+        .await
+        .unwrap();
+        assert!(again.duplicate, "an answered card cannot be answered again");
+        assert_eq!(batch_end(&orch, &db, "jp").await, None);
+
+        admit(&orch, "jp").await;
+        assert_delivered_once(&db, &prompts, &starts, "jp", &result).await;
+        assert_eq!(
+            batch_end(&orch, &db, "jp").await.as_deref(),
+            Some("resumed")
+        );
+        assert_eq!(results_for(&db, "toolu-guarded").await.len(), 1);
+        assert_eq!(
+            replays.load(std::sync::atomic::Ordering::SeqCst),
+            approved,
+            "the approved call runs once"
+        );
+    }
+}
+
+async fn seed_question_on(db: &LocalDb, job: &str) {
+    let turn = format!("turn-{job}");
+    seed_turn(
+        db,
+        &turn,
+        job,
+        Some(&format!("r-{job}")),
+        1,
+        "yielded",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute(
+        "UPDATE turns SET yield_reason = 'user_input' WHERE id = ?1",
+        params![turn.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO prompts (id, run_id, job_id, questions, created_at, turn_id, uri_segment, tool_use_id, background)
+         VALUES ('q-' || ?1, 'r-' || ?1, ?1, '[{\"question\":\"Which approach?\",\"options\":[]}]', 1, ?2, 'q-1', 'toolu-question', 0)",
+        params![job, turn.as_str()],
+    )
+    .await
+    .unwrap();
+}
+
+async fn answer_question(
+    orch: &Orchestrator,
+    job: &str,
+    text: &str,
+) -> cairn_core::internal::authorization::prompts::PromptAnswerOutcome {
+    use cairn_core::models::question::{PromptAnswers, QuestionAnswer};
+    cairn_core::internal::authorization::prompts::answer_prompt_id(
+        orch,
+        &format!("q-{job}"),
+        PromptAnswers::new(
+            1,
+            vec![QuestionAnswer {
+                index: 0,
+                answer: text.to_string(),
+                selections: Vec::new(),
+            }],
+        )
+        .unwrap(),
+        cairn_core::turns::queries::ResolutionProvenance {
+            id: "answer-resolution".to_string(),
+            surface: cairn_common::identity::AppearanceTransport::ResourcePatch,
+            provider: None,
+            conversation: None,
+            actor: Some("cairn://p/p/1/1/builder".to_string()),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_answered_while_queued_is_delivered_once_when_admitted() {
+    const ANSWER: &str = "take the narrow approach";
+    let (orch, db, prompts, starts, _backend) = host_recording("queued-question", false).await;
+    crate::unit_defaults(&orch);
+    seed_node_job(&db, "jq", 1, "active").await;
+    seed_question_on(&db, "jq").await;
+    fill_the_only_seat(&orch, &db, "jq").await;
+
+    let outcome = answer_question(&orch, "jq", ANSWER).await;
+    assert_answer_waits_for_its_seat(&db, "jq").await;
+    let summary = outcome.answered_summary("q-1");
+    assert!(summary.contains("queued"), "{summary}");
+    assert!(!summary.contains("could not"), "{summary}");
+    assert!(prompts.lock().unwrap().is_empty());
+
+    admit(&orch, "jq").await;
+    assert_delivered_once(&db, &prompts, &starts, "jq", ANSWER).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_whose_hold_is_released_before_its_caller_checks_is_not_queued_again() {
+    const ANSWER: &str = "take the narrow approach";
+    let (orch, db, prompts, starts, _backend) = host_recording("answer-claimed", false).await;
+    crate::unit_defaults(&orch);
+    seed_node_job(&db, "jq", 1, "active").await;
+    seed_question_on(&db, "jq").await;
+    fill_the_only_seat(&orch, &db, "jq").await;
+
+    let (entered, release) =
+        cairn_core::runs::host_wait_successor::testing::hold_refused_launch("q-jq");
+    let releasing = async {
+        entered.await.unwrap();
+        admit(&orch, "jq").await;
+        release.send(()).unwrap();
+    };
+    let (_, ()) = tokio::join!(answer_question(&orch, "jq", ANSWER), releasing);
+    assert_eq!(
+        db.query_opt_i64("SELECT COUNT(*) FROM queued_messages", ())
+            .await
+            .unwrap(),
+        Some(0),
+        "the released hold is the only copy"
+    );
+    assert_delivered_once(&db, &prompts, &starts, "jq", ANSWER).await;
+}
+
+// WHY: builds before the hold settled its own turn stored the turn's id in the hold, and could stop
+// before or after cancelling that turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_an_earlier_build_left_on_its_answer_turn_is_delivered_once() {
+    const RESULT: &str = "the lease was granted";
+    for turn_state in ["cancelled", "pending"] {
+        let (orch, db, prompts, _backend) = host(&format!("stuck-hold-{turn_state}")).await;
+        crate::unit_defaults(&orch);
+        // WHY: the answer's pending turn and the hold both ask for the seat, so it is taken first.
+        fill_the_only_seat(&orch, &db, "ja").await;
+        seed_node_job(&db, "ja", 1, "active").await;
+        let successor = seed_answered_batch_permission(
+            &db,
+            "ja",
+            "toolu-guarded",
+            &AnsweredBeforeRestart::ApprovedWithResult(RESULT),
+            "",
+            Card::Batch,
+        )
+        .await;
+        receive_batch(&db, "ja", "toolu-guarded").await;
+        if turn_state == "cancelled" {
+            db.execute(
+                "UPDATE turns SET state = 'cancelled', end_reason = 'permission_resume_refused', ended_at = 5 WHERE id = ?1",
+                params![successor.as_str()],
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "UPDATE permission_requests SET resume_error = 'Queued 6' WHERE id = 'perm-ja'",
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        let saved = serde_json::json!({
+            "cause": "addressed", "operator_goal": null,
+            "message": RESULT,
+            "suppress_user_event": true, "suppress_self_suspend_note": false,
+            "preclaimed_retry_turn_id": null, "preclaimed_successor_turn_id": successor,
+            "answers_open_tool_call": true, "goal_owner": ["user_input", "perm-ja"],
+            "force_digest_reseed": false, "reseed_reason": null, "supersede_pending_retry": false
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO provider_limit_holds(id,job_id,run_id,turn_id,backend,boundary_source,kind,subject,observed_text,resume_json,created_at,updated_at)
+             VALUES('stuck','ja','r-ja',?1,'claude','queue','resume','queue','Queued',?2,5,5)",
+            params![successor.as_str(), saved],
+        )
+        .await
+        .unwrap();
+
+        let (orch, _restarted, starts) = reboot_recording(&orch, prompts.clone(), 0, 0);
+        crate::unit_defaults(&orch);
+        set_seats(&orch, 1).await;
+        reconcile(&orch).await;
+        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(batch_end(&orch, &db, "ja").await, None, "{turn_state}");
+
+        admit(&orch, "ja").await;
+        assert_delivered_once(&db, &prompts, &starts, "ja", RESULT).await;
+        assert_eq!(
+            batch_end(&orch, &db, "ja").await.as_deref(),
+            Some("resumed"),
+            "{turn_state}: the recovered approval is not recorded as dropped"
+        );
+        assert_eq!(
+            text(
+                &db,
+                "SELECT resume_error FROM permission_requests WHERE id = ?1",
+                "perm-ja"
+            )
+            .await,
+            None,
+            "{turn_state}: the delivered answer is no longer shown as refused"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_that_joins_a_held_answer_arrives_with_it_even_from_an_older_read_of_the_hold() {
+    use cairn_attention::wakes::provider_limits::{active_supply_hold, claim_supply_hold};
+    use cairn_core::execution::jobs::{continue_job_impl, speech::ResumeMessage, WakeCause};
+    const ANSWER: &str = "take the narrow approach";
+    const MESSAGE: &str = "the base branch moved, rebase first";
+    let (orch, db, prompts, starts, _backend) =
+        host_recording("queued-answer-message", false).await;
+    crate::unit_defaults(&orch);
+    seed_node_job(&db, "jq", 1, "active").await;
+    seed_question_on(&db, "jq").await;
+    fill_the_only_seat(&orch, &db, "jq").await;
+    answer_question(&orch, "jq", ANSWER).await;
+    let read_before = active_supply_hold(&db, "jq").await.unwrap().unwrap();
+
+    let sender = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        continue_job_impl(
+            WakeCause::Addressed,
+            &sender,
+            "jq",
+            Some(ResumeMessage::cairn(MESSAGE)),
+            None,
+            None,
+        )
+        .map(|_| ())
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_answer_waits_for_its_seat(&db, "jq").await;
+    let joined = active_supply_hold(&db, "jq").await.unwrap().unwrap();
+    assert_eq!(joined.id, read_before.id, "the message joins the same hold");
+    let json = joined.resume_json.unwrap();
+    assert!(json.contains(ANSWER) && json.contains(MESSAGE), "{json}");
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(saved["answers_open_tool_call"], true, "{saved}");
+    assert_eq!(saved["goal_owner"][1], "q-jq", "{saved}");
+    assert_eq!(
+        saved["carried_turns"].as_array().map(Vec::len),
+        Some(1),
+        "{saved}"
+    );
+
+    let now = chrono::Utc::now().timestamp();
+    let recipients = Arc::new(cairn_core::attention_host::CoreRecipients);
+    assert!(
+        !claim_supply_hold(&db, recipients, &read_before, now)
+            .await
+            .unwrap(),
+        "a claim cannot take input its release never read"
+    );
+    assert_answer_waits_for_its_seat(&db, "jq").await;
+
+    set_seats(&orch, 4).await;
+    // WHY: the new seats also make the queue settle, so either release can be the one that delivers.
+    cairn_core::internal::orchestrator::wakes::provider_limits::release_on_supply_change(
+        &orch,
+        &read_before,
+        now,
+    )
+    .await
+    .unwrap();
+    await_prompts(&prompts, 1).await;
+    assert_eq!(prompts_carrying(&prompts, ANSWER), 1);
+    assert_eq!(prompts_carrying(&prompts, MESSAGE), 1);
+    let starts = starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert!(matches!(
+        starts[0],
+        cairn_core::internal::backends::SessionStart::Resume { .. }
+    ));
+    assert_eq!(starts[0].session_id(), "s-jq");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_whose_launch_finds_no_account_is_saved_once_and_delivered_once() {
+    const ANSWER: &str = "take the narrow approach";
+    let (orch, db, prompts, starts, _backend) = host_recording("answer-no-account", false).await;
+    crate::unit_defaults(&orch);
+    seed_node_job(&db, "jq", 1, "active").await;
+    seed_question_on(&db, "jq").await;
+    let accounts = orch
+        .edit_provider_metadata(|metadata| Ok((std::mem::take(&mut metadata.accounts), true)))
+        .unwrap();
+
+    answer_question(&orch, "jq", ANSWER).await;
+    assert_eq!(
+        text(
+            &db,
+            "SELECT t.state || '/' || COALESCE(t.end_reason, '-') || '/' || h.kind
+               FROM provider_limit_holds h JOIN turns t ON t.id = h.turn_id
+              WHERE h.job_id = ?1 AND h.state = 'active'",
+            "jq"
+        )
+        .await
+        .as_deref(),
+        Some("cancelled/launch_refused/resume")
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT resume_error FROM prompts WHERE job_id = ?1",
+            "jq"
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        db.query_opt_i64("SELECT COUNT(*) FROM queued_messages", ())
+            .await
+            .unwrap(),
+        Some(0),
+        "the hold is the only copy still to deliver"
+    );
+
+    orch.edit_provider_metadata(|metadata| {
+        metadata.accounts = accounts.clone();
+        Ok(((), true))
+    })
+    .unwrap();
+    cairn_core::internal::orchestrator::wakes::provider_limits::release_holds_on_supply_change(
+        &orch,
+        chrono::Utc::now().timestamp(),
+    )
+    .await;
+    await_prompts(&prompts, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(prompts_carrying(&prompts, ANSWER), 1);
+    assert_eq!(starts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_retry_that_meets_the_queue_runs_when_admitted() {
+    use cairn_core::execution::jobs::{
+        abandon_pending_retry_if_head_matches, claim_retry_successor_if_head_matches,
+    };
+    let (orch, db, prompts, _starts, _backend) = host_recording("queued-retry", false).await;
+    crate::unit_defaults(&orch);
+    seed_node_job(&db, "jr", 1, "active").await;
+    seed_turn(
+        &db,
+        "turn-jr",
+        "jr",
+        Some("r-jr"),
+        1,
+        "failed",
+        "initial",
+        None,
+    )
+    .await;
+    fill_the_only_seat(&orch, &db, "jr").await;
+    let retrying = (orch.clone(), db.clone());
+    let retry = tokio::task::spawn_blocking(move || {
+        let (orch, db) = retrying;
+        let retry =
+            claim_retry_successor_if_head_matches(&orch, db.clone(), "jr", "s-jr", "turn-jr")
+                .unwrap()
+                .expect("the failed head takes a retry");
+        cairn_core::execution::jobs::lifecycle::continue_automatic_retry(&orch, "jr", &retry)
+            .unwrap_err();
+        assert!(!abandon_pending_retry_if_head_matches(db, "jr", &retry).unwrap());
+        retry
+    })
+    .await
+    .unwrap();
+    assert_eq!(settlement(&db, &retry).await, "cancelled/launch_refused");
+    assert_answer_waits_for_its_seat(&db, "jr").await;
+
+    admit(&orch, "jr").await;
+    await_prompts(&prompts, 1).await;
+    assert_eq!(launched_runs(&db, "jr").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_that_loses_its_seat_as_it_resumes_is_held_by_its_own_id_and_delivered_once() {
+    use cairn_core::runs::durable_suspend::{resolve, testing::hold_owned_continuation, Record};
+    const RESULT: &str = "the waited result";
+    let (orch, db, prompts, starts, _backend) = host_recording("wait-loses-seat", false).await;
+    crate::unit_defaults(&orch);
+    seed_node_job(&db, "jb", 90, "active").await;
+    seed_turn(
+        &db,
+        "turn-jb",
+        "jb",
+        Some("r-jb"),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    cairn_core::execution::queue::testing::seed_stored_status(&db).await;
+    cairn_core::execution::queue::settle(&orch).await.unwrap();
+    seed_node_job(&db, "jw", 1, "active").await;
+    seed_turn(
+        &db,
+        "turn-jw",
+        "jw",
+        Some("r-jw"),
+        1,
+        "yielded",
+        "initial",
+        None,
+    )
+    .await;
+    let condition = serde_json::json!({"kind": "duration"});
+    db.execute(
+        "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,kind,state,resume_cause,created_at)
+         VALUES('w','jw','r-jw','s-jw','turn-jw','toolu-wait',?1,1,'duration','pending','system',1)",
+        params![condition.to_string()],
+    )
+    .await
+    .unwrap();
+    cairn_core::execution::queue::testing::seed_stored_status(&db).await;
+    let record = Record {
+        id: "w".into(),
+        job_id: "jw".into(),
+        run_id: "r-jw".into(),
+        session_id: "s-jw".into(),
+        turn_id: "turn-jw".into(),
+        tool_use_id: "toolu-wait".into(),
+        condition: serde_json::from_value(condition).unwrap(),
+        deadline: Some(1),
+        created: 1,
+    };
+
+    let (entered, release) = hold_owned_continuation(&record);
+    let losing_the_seat = async {
+        entered.await.unwrap();
+        set_seats(&orch, 1).await;
+        let seated = cairn_core::execution::queue::settle(&orch).await.unwrap();
+        assert!(!seated.runs("exec-jw"), "{seated:?}");
+        release.send(()).unwrap();
+    };
+    let (resolved, ()) = tokio::join!(resolve(&orch, &db, &record, RESULT, false), losing_the_seat);
+    resolved.unwrap();
+    assert_eq!(
+        text(
+            &db,
+            "SELECT h.resume_json || ' ' || t.state || ' ' || w.state
+               FROM provider_limit_holds h JOIN turns t ON t.id = h.turn_id
+               JOIN agent_waits w ON w.job_id = h.job_id AND w.successor_turn_id = t.id
+              WHERE h.job_id = ?1 AND h.state = 'active'",
+            "jw"
+        )
+        .await
+        .as_deref(),
+        Some(r#"{"durable_wait":"w"} pending resolving"#)
+    );
+    assert!(prompts.lock().unwrap().is_empty());
+
+    admit(&orch, "jw").await;
+    assert_delivered_once(&db, &prompts, &starts, "jw", RESULT).await;
+    assert_eq!(
+        text(&db, "SELECT state FROM agent_waits WHERE id = ?1", "w")
+            .await
+            .as_deref(),
+        Some("resolved")
+    );
+}

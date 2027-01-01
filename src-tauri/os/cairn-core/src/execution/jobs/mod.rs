@@ -33,6 +33,8 @@ mod child_tasks;
 pub mod config_loading;
 pub(crate) use config_loading::load_job_prompt_pins;
 mod goal_intent;
+mod held;
+pub(crate) use held::resume_held_continuation;
 mod inputs;
 pub mod launch_context;
 pub mod lifecycle;
@@ -124,7 +126,7 @@ pub(crate) use inputs::resolve_instruction_prompt_conn;
 pub(crate) use lifecycle::{
     continue_automatic_retry, continue_job_launch_locked_for_operator_compact,
     continue_job_launch_locked_for_recovery, continue_job_launch_locked_for_set_aside,
-    resume_held_continuation, OperatorBoundary, RecoveryContinuation,
+    OperatorBoundary, RecoveryContinuation,
 };
 
 #[doc(hidden)]
@@ -385,6 +387,23 @@ fn hold_unread_launch(
         refusal.reason
     );
     Ok(())
+}
+
+pub(crate) fn continuation_is_held(owning_db: &Arc<LocalDb>, job_id: &str, turn_id: &str) -> bool {
+    let (db, job, turn) = (owning_db.clone(), job_id.to_string(), turn_id.to_string());
+    run_db(async move {
+        cairn_attention::wakes::provider_limits::saved_continuation(
+            &db,
+            &job,
+            &turn,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+    })
+    .unwrap_or_else(|error| {
+        log::warn!("could not read whether a hold took job {job_id}'s continuation: {error}");
+        false
+    })
 }
 
 pub async fn mark_job_start_failed(

@@ -1154,3 +1154,110 @@ async fn an_unwritten_admission_release_does_not_stop_the_handoff_of_a_dead_proc
         Some("released")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failover_that_meets_the_queue_is_held_and_not_reported_as_failed() {
+    let (orch, db) =
+        seeded_orchestrator(three_provider_ladder(), &["codex", "claude", "ollama"]).await;
+    let snapshot = serde_json::json!({
+        "recipe": {
+            "id": "recipe", "name": "Recipe", "description": null, "trigger": "manual",
+            "nodes": [], "edges": []
+        },
+        "agents": {}, "skills": {},
+        "triggerContext": {"issueId": null, "projectId": "p", "triggerType": "manual"},
+        "delegatedPackets": [], "createdAt": 1
+    })
+    .to_string();
+    for (number, job) in [(7, "j-busy"), (1, "j-held")] {
+        let issue = format!("i-{job}");
+        db.execute_script(format!(
+            "INSERT OR IGNORE INTO workspaces(id,name,created_at,updated_at) VALUES('default','Default',1,1);
+             INSERT OR IGNORE INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','default','P','p','/tmp/p',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('{issue}','p',{number},'Issue','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot) VALUES('e-{job}','recipe','{issue}','p','running',1,1,'{snapshot}');"
+        ))
+        .await
+        .unwrap();
+        seed_job_with_run(
+            &orch,
+            &db,
+            SeedJob {
+                job_id: job,
+                issue_id: Some(&issue),
+                thread_id: None,
+                parent_job_id: None,
+                backend: "codex",
+                model: "gpt-5.6-sol",
+            },
+        )
+        .await;
+        db.execute(
+            "UPDATE jobs SET execution_id = 'e-' || id WHERE id = ?1",
+            (job.to_string(),),
+        )
+        .await
+        .unwrap();
+        cairn_core::execution::queue::testing::seed_stored_status(&db).await;
+        orch.update_settings(UpdateSettings {
+            max_concurrent_executions: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let seated = cairn_core::execution::queue::settle(&orch).await.unwrap();
+        assert!(seated.runs("e-j-busy"), "{seated:?}");
+    }
+    let identity = orch
+        .process_state
+        .capture_process_identity("r-j-held")
+        .unwrap();
+    let owner = orch
+        .process_state
+        .capture_turn_owner_for_identity(&identity)
+        .unwrap();
+
+    assert!(handle_provider_refusal(
+        &orch,
+        &db,
+        RefusedTurn {
+            run_id: "r-j-held",
+            session_id: Some("s-j-held"),
+            provider: "codex",
+            owner: &owner,
+            refusal: &ProviderRefusal::new(
+                ProviderRefusalKind::CodexCyberPolicy,
+                "This content was flagged for possible cybersecurity risk.",
+            ),
+            process: ProcessAfterTurn::Kept,
+        },
+    ));
+    let held =
+        "SELECT h.resume_json || ' ' || t.start_reason || ':' || t.state || ':' || t.end_reason
+                  FROM provider_limit_holds h JOIN turns t ON t.id = h.turn_id
+                 WHERE h.job_id = 'j-held' AND h.state = 'active' AND h.boundary_source = 'queue'";
+    let mut saved = None;
+    for _ in 0..1_000 {
+        saved = db.query_opt_text(held, ()).await.unwrap();
+        if saved.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let saved = saved.expect("the failover waits in a queue hold");
+    assert!(
+        saved.contains("without repeating tool calls")
+            && saved.ends_with("retry:cancelled:launch_refused"),
+        "{saved}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM events WHERE run_id = 'r-j-held' AND event_type = 'system:error'",
+            (),
+        )
+        .await
+        .unwrap(),
+        Some(0),
+        "a held failover is not reported as failed"
+    );
+}

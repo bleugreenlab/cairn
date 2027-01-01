@@ -358,6 +358,10 @@ pub async fn release_on_supply_change(
     resolve(orch, hold, now, Trigger::SupplyChanged).await
 }
 
+const MAX_CHANGED_HOLD_READS: usize = 4;
+
+// WHY: a message that joins the hold while it is being released leaves it active, and the event that
+// asked for this release may not come again, so the release starts over with what the hold now says.
 async fn resolve(
     orch: &Orchestrator,
     hold: &ProviderLimitHold,
@@ -367,7 +371,36 @@ async fn resolve(
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &hold.job_id)
         .await
         .map_err(|error| error.to_string())?;
-    if !owns_held_job(orch, &db, &hold.job_id).await? {
+    let mut hold = hold.clone();
+    for _ in 0..MAX_CHANGED_HOLD_READS {
+        if resolve_as_read(orch, &db, &hold, now, trigger).await? {
+            return Ok(true);
+        }
+        let id = hold.id.clone();
+        let current = db
+            .read(move |conn| Box::pin(async move { load_conn(conn, &id).await }))
+            .await
+            .map_err(|error| error.to_string())?;
+        match current {
+            Some(current)
+                if current.state == "active" && current.resume_json != hold.resume_json =>
+            {
+                hold = current;
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+async fn resolve_as_read(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    hold: &ProviderLimitHold,
+    now: i64,
+    trigger: Trigger,
+) -> Result<bool, String> {
+    if !owns_held_job(orch, db, &hold.job_id).await? {
         return Ok(false);
     }
     let ready = match trigger {
@@ -380,7 +413,7 @@ async fn resolve(
     if !ready || hold.launch_backoff_until().is_some_and(|at| at > now) {
         return Ok(false);
     }
-    if crate::execution::canonical::job_refusal(&db, &hold.job_id).is_some() {
+    if crate::execution::canonical::job_refusal(db, &hold.job_id).is_some() {
         let id = hold.id.clone();
         db.write(move |conn| {
             let id = id.clone();
@@ -392,29 +425,29 @@ async fn resolve(
     }
     if hold.kind == HoldKind::Yield
         && hold.is_queue_held()
-        && queue_yield_in_handoff(orch, &db, hold).await?
+        && queue_yield_in_handoff(orch, db, hold).await?
     {
         return Ok(false);
     }
-    if crate::orchestrator::wakes::recovery_keeps_hold(orch, &db, hold).await? {
+    if crate::orchestrator::wakes::recovery_keeps_hold(orch, db, hold).await? {
         return Ok(false);
     }
     if hold.is_provider_outage() {
-        if trigger == Trigger::Timer && older_outage_hold(&db, hold).await? {
-            rearm(&db, hold, None, None, None, now).await?;
+        if trigger == Trigger::Timer && older_outage_hold(db, hold).await? {
+            rearm(db, hold, None, None, None, now).await?;
             return Ok(false);
         }
-    } else if !hold_can_launch(orch, &db, hold, now).await? {
+    } else if !hold_can_launch(orch, db, hold, now).await? {
         return Ok(false);
     }
-    if queue_job_refusal(orch, &db, &hold.job_id).await?.is_some() {
-        hold_on_queue(&db, hold, QUEUED, now).await?;
+    if queue_job_refusal(orch, db, &hold.job_id).await?.is_some() {
+        hold_on_queue(db, hold, QUEUED, now).await?;
         return Ok(false);
     }
     match hold.kind {
-        HoldKind::Yield => resolve_yield(orch, &db, hold, now, trigger).await,
+        HoldKind::Yield => resolve_yield(orch, db, hold, now, trigger).await,
         HoldKind::Launch | HoldKind::Resume => {
-            resolve_supply_hold(orch, &db, hold, now, trigger).await
+            resolve_supply_hold(orch, db, hold, now, trigger).await
         }
     }
 }
@@ -485,6 +518,9 @@ async fn resolve_yield(
         }),
     );
     if let Err(error) = result {
+        if saved_continuation(db, &hold.job_id, &successor, now).await? {
+            return Ok(false);
+        }
         restore_after_launch_failure(db, &hold, &successor, now, &error).await?;
         crate::execution::advancement::recompute_job(orch, &hold.job_id)?;
         return Err(format!("Provider hold {} resume failed: {error}", hold.id));
@@ -505,7 +541,7 @@ async fn resolve_supply_hold(
         match crate::messages::delivery::held_delivery(db, &hold.job_id) {
             HeldDelivery::Ready(waiting) => cause = waiting,
             HeldDelivery::Nothing => {
-                give_up_resume_hold(db, &hold.id).await?;
+                give_up_hold_as_read(db, hold).await?;
                 return Ok(false);
             }
             HeldDelivery::Unreadable(error) => {

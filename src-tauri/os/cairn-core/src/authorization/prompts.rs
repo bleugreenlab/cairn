@@ -819,6 +819,9 @@ impl PromptAnswerOutcome {
         };
         match &self.continuation {
             None | Some(HostWaitContinuation::Driven) => done,
+            Some(HostWaitContinuation::Held) => {
+                format!("{done}; the agent is queued and receives the answer when it resumes")
+            }
             Some(HostWaitContinuation::Queued) => {
                 format!("{done}; the job was busy, so the answer was queued for its next turn")
             }
