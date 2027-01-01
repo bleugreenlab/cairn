@@ -41,7 +41,7 @@ pub async fn render(
     client_id: &str,
     since: Option<i64>,
     limit: Option<i64>,
-    limits: crate::resource_support::paging::ReadLimits,
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
 ) -> Result<String, String> {
     let client = match clients::find(&orch.db.local, client_id).await {
         Ok(Some(client)) => client,

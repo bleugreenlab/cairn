@@ -439,7 +439,7 @@ pub(super) async fn preview_change(
     request: &McpCallbackRequest,
     payload: &ChangePayload,
     effects: &super::file_mutations::ItemFileEffects,
-    store: Option<&cairn_core::internal::resource_support::values::ResourceStorePlan>,
+    store: Option<&cairn_core_base::resource_support::values::ResourceStorePlan>,
     scratch: &super::scratch::Plan,
 ) -> String {
     if payload
@@ -518,8 +518,7 @@ pub(super) async fn preview_change(
     }
     if !effects.is_empty() {
         target_hashes.push(
-            cairn_core::internal::resource_support::values::resource_file_effects_hash(effects)
-                .into(),
+            cairn_core_base::resource_support::values::resource_file_effects_hash(effects).into(),
         );
     }
     if let Some(plan) = store {
@@ -1055,8 +1054,7 @@ pub(super) async fn handle_apply_change(
             effects_hash
                 .clone()
                 .ok_or_else(|| "no project library effects are planned any more".to_string())
-        } else if expected.kind
-            == cairn_core::internal::resource_support::values::WORKSPACE_EFFECTS_KIND
+        } else if expected.kind == cairn_core_base::resource_support::values::WORKSPACE_EFFECTS_KIND
         {
             store_hash.clone().ok_or_else(|| {
                 "no Workspace configuration effects are planned any more".to_string()

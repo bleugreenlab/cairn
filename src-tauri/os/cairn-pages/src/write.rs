@@ -69,25 +69,24 @@ fn gate_write_targets(
             ));
             continue;
         }
-        let resolved =
-            if cairn_core::internal::resource_support::home::is_home_relative_target(target) {
-                match cairn_core::internal::resource_support::home::resolve_home_relative_against(
-                    &home, target,
-                ) {
-                    Some(resolved) => resolved,
-                    None => {
-                        refusals.push(format!(
-                            "{target}: could not resolve against the page's owner {home}"
-                        ));
-                        continue;
-                    }
+        let resolved = if cairn_core_base::resource_support::home::is_home_relative_target(target) {
+            match cairn_core_base::resource_support::home::resolve_home_relative_against(
+                &home, target,
+            ) {
+                Some(resolved) => resolved,
+                None => {
+                    refusals.push(format!(
+                        "{target}: could not resolve against the page's owner {home}"
+                    ));
+                    continue;
                 }
-            } else if target.starts_with("cairn://") {
-                target.to_string()
-            } else {
-                refusals.push(manifest_refusal(target));
-                continue;
-            };
+            }
+        } else if target.starts_with("cairn://") {
+            target.to_string()
+        } else {
+            refusals.push(manifest_refusal(target));
+            continue;
+        };
         let row_target = match row_writes::row_target(&resolved, target) {
             Ok(Some(row_target)) => row_target,
             Ok(None) => {

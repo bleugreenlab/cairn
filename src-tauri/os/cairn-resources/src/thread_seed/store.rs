@@ -48,14 +48,14 @@ pub(super) async fn thread_store_census(
     let Some(thread_id) = thread_id else {
         return String::new();
     };
-    let Ok(census) = cairn_core::threads::db_store::census(db, &thread_id).await else {
+    let Ok(census) = cairn_core_base::threads::db_store::census(db, &thread_id).await else {
         return String::new();
     };
     render_thread_store_census(&census, now)
 }
 
 pub(super) fn render_thread_store_census(
-    census: &cairn_core::threads::db_store::ThreadCensus,
+    census: &cairn_core_base::threads::db_store::ThreadCensus,
     now: i64,
 ) -> String {
     const MAX_TABLES: usize = 8;

@@ -4,11 +4,11 @@ use std::hash::{Hash, Hasher};
 use cairn_db::storage::{queue_external, ExternalDoc, ExternalEntry, ExternalOp, ExternalSource};
 
 use crate::search::catalog;
-use cairn_core::internal::resource_support::sql_schema::{
-    schema_projection, ForeignKey, TableProjection,
-};
 use cairn_core::models::SearchContentType;
 use cairn_core_base::projects::ownership::project_owned;
+use cairn_core_base::resource_support::sql_schema::{
+    schema_projection, ForeignKey, TableProjection,
+};
 use cairn_core_base::storage::{DbResult, LocalDb};
 
 pub const SOURCE: &str = "db_tables";

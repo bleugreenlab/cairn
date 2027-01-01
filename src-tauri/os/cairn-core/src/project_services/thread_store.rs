@@ -256,7 +256,7 @@ async fn write_conn(
         return Ok(Err(not_the_owner(&request.uri)));
     }
     let latest = latest_conn(conn, &request.thread_id, &request.name).await?;
-    let composed = match crate::resource_support::bundle::compose(
+    let composed = match cairn_core_base::resource_support::bundle::compose(
         latest.as_ref().map(|row| &row.data),
         &request.payload,
         request.is_patch,

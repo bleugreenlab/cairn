@@ -1,8 +1,9 @@
 use super::super::build_failure;
 use super::append_payload;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_tenets::{Amendment, Proposal, Proposer, TenetOrigin, TenetStatus};
 use cairn_uri::{build_project_tenets_uri, CairnResource};
 

@@ -4,13 +4,14 @@ use super::super::{
     authorize_account_change, authorize_sign_in, build_failure, parse_models_account_change,
     ModelAccountChange,
 };
+use cairn_common::contract::ChangeItem;
 use cairn_common::security::sanitize::clean_failure_text;
-use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::usage_refresh::{
     UsageMeasurement, UsageRefresh, UsageRefreshTarget,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_models::accounts::{CredentialAccess, RoutedProvider};
 use cairn_models::subscription::{SignInStart, SignInTarget, SubmitCodeResult};
 use cairn_uri::CairnResource;

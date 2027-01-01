@@ -2,7 +2,7 @@ use super::waits::CALL_WAIT_BUDGET;
 use super::{format_resolution_receipt, read_node_rows, read_task_rows, resume_refusal_line};
 
 use cairn_common::query::QueryParam;
-use cairn_core::internal::resource_support::values::QuestionRef;
+use cairn_core_base::resource_support::values::QuestionRef;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 fn summarize_questions_json(questions_json: &str) -> String {

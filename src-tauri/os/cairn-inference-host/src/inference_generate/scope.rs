@@ -5,9 +5,8 @@ use cairn_uri::CairnResource;
 use serde_json::Value;
 
 use super::pool_key;
-use cairn_core::internal::callback::types::{
-    ChangeItem, ChangeMode, ChangePayload, McpCallbackRequest,
-};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -483,9 +482,7 @@ fn classify_change(scope: &Scope, item: &ChangeItem) -> Result<(), String> {
         .home
         .as_deref()
         .and_then(|home| {
-            cairn_core::internal::resource_support::home::resolve_home_relative_against(
-                home, target,
-            )
+            cairn_core_base::resource_support::home::resolve_home_relative_against(home, target)
         })
         .unwrap_or_else(|| target.to_string());
     let Some(resource) = cairn_uri::parse_uri(&resolved) else {

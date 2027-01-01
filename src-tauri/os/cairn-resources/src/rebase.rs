@@ -15,12 +15,12 @@ use cairn_core::internal::orchestrator::replay_base::{
     load_base_candidates, resolve_base, BaseCandidates, BaseSource,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core_base::merge_requests::conflict::{immutable_store_read, StoreView};
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_core_base::services::terminal_checkout::TerminalCheckoutHold;
 use cairn_core_base::storage::RowExt;
 
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 
 const MAX_PATCH_LINES: usize = 400;
 const DEFAULT_PATCH_LINES: usize = 200;

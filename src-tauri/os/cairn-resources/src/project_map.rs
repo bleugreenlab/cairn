@@ -8,7 +8,7 @@ use cairn_core::projects::codemap::{self, CodeMap, CodeMapFile};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::common::{lookup_project_by_key, read_resource};
-use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_core_base::resource_support::paging::ReadLimits;
 
 const WAKE_SECONDS: i64 = 60 * 60;
 const DEFAULT_LINES: usize = 25;

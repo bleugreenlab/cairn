@@ -1,11 +1,11 @@
-use cairn_core::internal::resource_support::posts::{
+use cairn_core_base::resource_support::posts::{
     find_post_comment, render_comment, render_post, PostContext, PostForm,
 };
 
 use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core_base::storage::{LocalDb, PostScope};
 
 const DEFAULT_LIMIT: usize = 50;
@@ -161,9 +161,7 @@ pub(super) async fn posts_page(
                 body.push('\n');
             }
             body.push_str(&render_post(post, &context, PostForm::Read));
-            ends.push(cairn_core::internal::resource_support::paging::record_end(
-                &body,
-            ));
+            ends.push(cairn_core_base::resource_support::paging::record_end(&body));
         }
         (body, Some(ends))
     };

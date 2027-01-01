@@ -911,7 +911,7 @@ pub fn release_task_wait_for_message(
                 run_id,
                 session_id,
                 tool_use_id,
-                crate::resource_support::blocking::BlockingResult::from(text.clone()),
+                cairn_core_base::resource_support::blocking::BlockingResult::from(text.clone()),
                 false,
                 now,
                 Some(anchor_turn_id),
@@ -1707,7 +1707,7 @@ fn resume_parent_after_task_settled(
                 &tool_result.run_id,
                 &tool_result.session_id,
                 &tool_result.tool_use_id,
-                crate::resource_support::blocking::BlockingResult::from(
+                cairn_core_base::resource_support::blocking::BlockingResult::from(
                     tool_result.content.clone(),
                 ),
                 tool_result.is_error,

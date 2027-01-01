@@ -2,7 +2,7 @@ use cairn_config::library::{LibraryKind, Resolved};
 use cairn_core::config::addons::{self, FileAddon};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::{origin_lines, render_collection};
+use cairn_core_base::resource_support::library_listing::{origin_lines, render_collection};
 
 use crate::library_scope::LibraryScope;
 

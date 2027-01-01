@@ -1,3 +1,5 @@
+pub mod executors;
+
 use crate::{
     coalescing::{CoalescedDelivery, CoalescedSubscriber, CoalescingKey, PlacementDemand},
     queue,

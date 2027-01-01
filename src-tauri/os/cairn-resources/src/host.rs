@@ -2,16 +2,18 @@ use cairn_common::query::QueryParam;
 use cairn_common::references::ReferenceEntry;
 use cairn_platform::stack::BoxFuture;
 
+use cairn_common::blocking_append::BlockingKind;
+use cairn_common::contract::ChangeItem;
 use cairn_core::authorization::prepare::Prepared;
 use cairn_core::config::pack;
 use cairn_core::db_records::DbJob;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
-use cairn_core::internal::resource_support::blocking::{BlockingGroupOutcome, BlockingKind};
 use cairn_core::internal::resource_support::channels::ConversationRow;
 use cairn_core::internal::resource_support::port::{NormalizedPayloads, ResourcePort};
-use cairn_core::internal::resource_support::values::{
+use cairn_core_base::resource_support::blocking::BlockingGroupOutcome;
+use cairn_core_base::resource_support::values::{
     NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
     ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
     SeedPolicy, ThreadSeed,
@@ -84,7 +86,7 @@ impl ResourcePort for ResourcesHost {
     ) -> BoxFuture<
         'a,
         Result<
-            Option<cairn_core::internal::resource_support::values::ResourceFilePlan>,
+            Option<cairn_core_base::resource_support::values::ResourceFilePlan>,
             ResourceMutationFailure,
         >,
     > {
@@ -273,7 +275,7 @@ impl ResourcePort for ResourcesHost {
 
     fn run_condition_sql<'a>(
         &'a self,
-        db: &'a dyn cairn_core::threads::namespace::SqlSource,
+        db: &'a dyn cairn_core_base::threads::namespace::SqlSource,
         sql: &'a str,
     ) -> BoxFuture<'a, DbResult<(String, usize, Option<usize>)>> {
         Box::pin(crate::run_condition_sql(db, sql))
@@ -293,7 +295,7 @@ impl ResourcePort for ResourcesHost {
         orch: &'a Orchestrator,
         project: &'a str,
         home: &'a cairn_uri::ThreadHome,
-    ) -> BoxFuture<'a, Result<cairn_core::threads::db_store::ThreadStore, String>> {
+    ) -> BoxFuture<'a, Result<cairn_core_base::threads::db_store::ThreadStore, String>> {
         Box::pin(crate::open_thread_store(orch, project, home))
     }
 
@@ -301,12 +303,12 @@ impl ResourcePort for ResourcesHost {
         &'a self,
         orch: &'a Orchestrator,
         request: &'a McpCallbackRequest,
-        read: &'a cairn_core::internal::resource_support::sql_values::TypedSqlRead,
+        read: &'a cairn_core_base::resource_support::sql_values::TypedSqlRead,
     ) -> BoxFuture<
         'a,
         Result<
-            cairn_core::internal::resource_support::sql_values::TypedSqlRows,
-            cairn_core::internal::resource_support::sql_values::TypedSqlError,
+            cairn_core_base::resource_support::sql_values::TypedSqlRows,
+            cairn_core_base::resource_support::sql_values::TypedSqlError,
         >,
     > {
         Box::pin(crate::read_typed_sql(orch, request, read))
@@ -385,13 +387,13 @@ impl ResourcePort for ResourcesHost {
         orch: &'a Orchestrator,
         db: &'a LocalDb,
         job: &'a DbJob,
-        cut: &'a cairn_core::internal::resource_support::values::ReplacementCut,
+        cut: &'a cairn_core_base::resource_support::values::ReplacementCut,
         now: i64,
         policy: SeedPolicy,
         observer: &'a WorkObserver,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
-            use cairn_core::internal::resource_support::values::ReplacementBoundary;
+            use cairn_core_base::resource_support::values::ReplacementBoundary;
             let source = match &cut.boundary {
                 ReplacementBoundary::Before {
                     event_id,

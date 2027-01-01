@@ -3,10 +3,11 @@ use super::append_payload;
 use crate::channels::{
     admit_reached, check_send_length, patch_channels, reach_conversation, ChannelReader,
 };
+use cairn_common::contract::ChangeItem;
 use cairn_core::channels::{agent_message, provider_notify_fit};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 fn required_text<'a>(
@@ -198,7 +199,8 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::super::dispatch_resource_change;
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;

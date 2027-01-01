@@ -386,7 +386,7 @@ fn shed_affordances_before_content(
         .filter_map(|segment| segment.affordance.as_mut())
     {
         if let Some(pointer) =
-            cairn_core::internal::resource_support::affordance::pointer_affordance_block(affordance)
+            cairn_core_base::resource_support::affordance::pointer_affordance_block(affordance)
         {
             affordance.block = pointer;
         }
@@ -476,9 +476,8 @@ async fn produce_translated_segment(
         );
     }
     let requested_target = target;
-    let resolved = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
-    {
-        match cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+    let resolved = if cairn_core_base::resource_support::home::is_home_relative_target(target) {
+        match cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
             &orch.db, request, target,
         )
         .await
@@ -537,7 +536,7 @@ async fn produce_translated_segment(
         if let Some(affordance) = segment.affordance.as_mut() {
             affordance.full_requested = full_affordance;
         }
-        if cairn_core::internal::resource_support::home::is_home_relative_target(requested_target) {
+        if cairn_core_base::resource_support::home::is_home_relative_target(requested_target) {
             let identity = requested_target
                 .split('?')
                 .next()
@@ -796,9 +795,8 @@ fn target_family(target: &str) -> &'static str {
     if !is_cairn_resource_target(target) {
         return "other";
     }
-    let canonical = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
-    {
-        cairn_core::internal::resource_support::home::resolve_home_relative_against(
+    let canonical = if cairn_core_base::resource_support::home::is_home_relative_target(target) {
+        cairn_core_base::resource_support::home::resolve_home_relative_against(
             "cairn://p/family/1/1/node",
             target,
         )
@@ -840,9 +838,8 @@ pub(super) fn program_read_effect(target: &str) -> Option<&'static str> {
     if !is_cairn_resource_target(target) {
         return None;
     }
-    let canonical = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
-    {
-        cairn_core::internal::resource_support::home::resolve_home_relative_against(
+    let canonical = if cairn_core_base::resource_support::home::is_home_relative_target(target) {
+        cairn_core_base::resource_support::home::resolve_home_relative_against(
             "cairn://p/family/1/1/node",
             target,
         )
@@ -954,7 +951,7 @@ fn shorten_affordances(segments: &mut [ReadSegment], caller: &cairn_common::read
     {
         if let Some(spec) = &affordance.spec {
             affordance.block =
-                cairn_core::internal::resource_support::affordance::render_affordance_short(
+                cairn_core_base::resource_support::affordance::render_affordance_short(
                     spec,
                     caller,
                     &affordance.full_ref,
@@ -1046,9 +1043,8 @@ async fn produce_resource_segment(
     request: &McpCallbackRequest,
     target: &str,
 ) -> ReadSegment {
-    let absolute = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
-    {
-        match cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+    let absolute = if cairn_core_base::resource_support::home::is_home_relative_target(target) {
+        match cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
             &orch.db, request, target,
         )
         .await
@@ -1060,7 +1056,7 @@ async fn produce_resource_segment(
         target.to_string()
     };
     let Some((canonical, adjustment)) =
-        cairn_core::threads::aliases::canonical_target(&orch.db, &absolute).await
+        cairn_core_base::threads::aliases::canonical_target(&orch.db, &absolute).await
     else {
         return produce_resource_segment_at(orch, request, target).await;
     };
@@ -1075,8 +1071,8 @@ async fn produce_resource_segment_at(
     target: &str,
 ) -> ReadSegment {
     let resolved_target =
-        if cairn_core::internal::resource_support::home::is_home_relative_target(target) {
-            match cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+        if cairn_core_base::resource_support::home::is_home_relative_target(target) {
+            match cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
                 &orch.db, request, target,
             )
             .await
@@ -1098,14 +1094,14 @@ async fn produce_resource_segment_at(
         .filter(|_| {
             terminal_resource.is_some()
                 || classify_resource(&resolved_target).is_some_and(|(resource, _)| {
-                    cairn_core::internal::resource_support::paging::grep_offset_is_line_window(
+                    cairn_core_base::resource_support::paging::grep_offset_is_line_window(
                         resource.kind(),
                     )
                 })
         })
         .map(|note| note.to_string());
     if let Some(resource) = terminal_resource {
-        use cairn_core::internal::resource_support::affordance::{
+        use cairn_core_base::resource_support::affordance::{
             affordance_from_spec, affordance_spec_for_kind,
         };
 
@@ -1631,14 +1627,14 @@ mod tests {
         .await
         .unwrap();
 
-        let (canonical, adjustment) = cairn_core::threads::aliases::canonical_target(
+        let (canonical, adjustment) = cairn_core_base::threads::aliases::canonical_target(
             &orch.db,
             "cairn://p/rb/alpha/db/journal?limit=2",
         )
         .await
         .unwrap();
         assert_eq!(canonical, "cairn://p/rb/t/beta/db/journal?limit=2");
-        let (marked, _) = cairn_core::threads::aliases::canonical_target(
+        let (marked, _) = cairn_core_base::threads::aliases::canonical_target(
             &orch.db,
             "cairn://p/rb/t/alpha/db/journal?limit=2",
         )
@@ -1652,16 +1648,19 @@ mod tests {
             ) && line.contains("the thread was renamed"),
             "{line}"
         );
-        assert!(cairn_core::threads::aliases::canonical_target(
+        assert!(cairn_core_base::threads::aliases::canonical_target(
             &orch.db,
             "cairn://p/rb/t/beta/chat"
         )
         .await
         .is_none());
         assert!(
-            cairn_core::threads::aliases::canonical_target(&orch.db, "cairn://p/rb/t/beta/chat")
-                .await
-                .is_none(),
+            cairn_core_base::threads::aliases::canonical_target(
+                &orch.db,
+                "cairn://p/rb/t/beta/chat"
+            )
+            .await
+            .is_none(),
             "a spelling is not a former address, so it carries no adjustment"
         );
     }
@@ -1789,11 +1788,9 @@ mod tests {
     }
 
     fn full_affordance(kind: cairn_uri::ResourceKind, uri: &str) -> Affordance {
-        cairn_core::internal::resource_support::affordance::affordance_from_spec(
-            cairn_core::internal::resource_support::affordance::affordance_spec_for_kind(
-                kind, None,
-            )
-            .expect("a contract"),
+        cairn_core_base::resource_support::affordance::affordance_from_spec(
+            cairn_core_base::resource_support::affordance::affordance_spec_for_kind(kind, None)
+                .expect("a contract"),
             uri,
         )
     }
@@ -1837,7 +1834,7 @@ mod tests {
         );
         assert_eq!(
             segments[1].affordance.as_ref().unwrap().block,
-            cairn_core::internal::resource_support::affordance::affordance_for_kind(kind)
+            cairn_core_base::resource_support::affordance::affordance_for_kind(kind)
         );
     }
     #[tokio::test]

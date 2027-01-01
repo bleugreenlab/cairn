@@ -118,7 +118,7 @@ mod tests {
             origin: None,
             callback_id: None,
         };
-        let target = crate::resource_support::home::resolve_home_relative_resource_uri(
+        let target = cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
             &dbs,
             &request,
             "cairn:~/tasks",
@@ -127,8 +127,8 @@ mod tests {
         .unwrap();
         assert_eq!(target, "cairn://p/prj/t/channels/tasks");
         assert!(
-            crate::resource_support::blocking::blocking_append_kind(
-                &crate::callback::types::ChangeItem {
+            cairn_core_base::resource_support::blocking::blocking_append_kind(
+                &cairn_common::contract::ChangeItem {
                     target,
                     mode: crate::callback::types::ChangeMode::Append,
                     payload: Some(serde_json::json!({})),

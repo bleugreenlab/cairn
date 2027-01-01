@@ -6,10 +6,11 @@ use cairn_db::turso::params;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::callback::types::{ChangeItem, ChangeMode};
+use crate::callback::types::ChangeMode;
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend::{self, Condition, Record};
 use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
+use cairn_common::contract::ChangeItem;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub const RESUME_GATE_SUSPENDED_MARKER: &str =
@@ -23,14 +24,6 @@ static CHANGES: LazyLock<broadcast::Sender<String>> = LazyLock::new(|| broadcast
 
 pub(crate) fn gate_changed(job_id: &str) {
     let _ = CHANGES.send(job_id.to_string());
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResumeGateWrite {
-    pub job_id: String,
-    pub output_name: String,
-    pub version: i64,
-    pub artifact_uri: String,
 }
 
 pub async fn writes_resume_gate(orch: &Orchestrator, item: &ChangeItem) -> bool {

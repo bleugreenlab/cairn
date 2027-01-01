@@ -16,7 +16,7 @@ use cairn_core::config::{
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::{item_link, links, origin_lines};
+use cairn_core_base::resource_support::library_listing::{item_link, links, origin_lines};
 use cairn_mcp::handlers::skills_resources::{render_skill, SkillScopeUri};
 
 pub(crate) async fn read_pack_item(

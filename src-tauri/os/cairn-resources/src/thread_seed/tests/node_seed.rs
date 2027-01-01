@@ -1,4 +1,4 @@
-use cairn_core::internal::resource_support::values::{seed_tokens, SeedPolicy};
+use cairn_core_base::resource_support::values::{seed_tokens, SeedPolicy};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 

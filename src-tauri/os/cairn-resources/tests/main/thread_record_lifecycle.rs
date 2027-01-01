@@ -26,8 +26,8 @@ fn thread_id(run: &str) -> String {
 async fn store(
     db: &std::sync::Arc<LocalDb>,
     run: &str,
-) -> cairn_core::threads::db_store::ThreadStore {
-    cairn_core::threads::db_store::ThreadStore::open(db, &thread_id(run))
+) -> cairn_core_base::threads::db_store::ThreadStore {
+    cairn_core_base::threads::db_store::ThreadStore::open(db, &thread_id(run))
         .await
         .unwrap()
 }

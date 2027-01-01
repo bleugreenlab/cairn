@@ -204,7 +204,7 @@ async fn taking_a_former_address_retires_it_and_is_refused_while_a_channel_deliv
     let taken = update(&db, rename(&other.id, "alpha")).await.unwrap();
     assert_eq!(
         taken.took_former_address,
-        Some(cairn_core::threads::aliases::TakenAddress {
+        Some(cairn_core_base::threads::aliases::TakenAddress {
             address: former,
             former_of: current,
         })
@@ -516,7 +516,7 @@ async fn creation_writes_the_record_in_the_threads_own_transaction_and_no_file()
     seed_project(&db, "project-a").await;
 
     let thread = create(&db, input("project-a", "roadmap")).await.unwrap();
-    cairn_core::threads::db_store::require_record(&db, &thread.id)
+    cairn_core_base::threads::db_store::require_record(&db, &thread.id)
         .await
         .unwrap();
     let intent = db
@@ -540,7 +540,7 @@ async fn deleting_a_thread_drops_its_tables_and_leaves_another_threads_alone() {
         .unwrap();
     let kept = create(&db, input("project-a", "kept")).await.unwrap();
     for thread in [&doomed, &nested, &kept] {
-        cairn_core::threads::db_store::ThreadStore::open(&db, &thread.id)
+        cairn_core_base::threads::db_store::ThreadStore::open(&db, &thread.id)
             .await
             .unwrap()
             .execute_script(
@@ -575,7 +575,7 @@ async fn deleting_a_thread_drops_its_tables_and_leaves_another_threads_alone() {
         Some(0)
     );
     assert_eq!(count("SELECT COUNT(*) FROM thread_journal").await, Some(1));
-    let store = cairn_core::threads::db_store::ThreadStore::open(&db, &kept.id)
+    let store = cairn_core_base::threads::db_store::ThreadStore::open(&db, &kept.id)
         .await
         .unwrap();
     assert_eq!(

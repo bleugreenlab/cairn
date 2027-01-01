@@ -230,7 +230,7 @@ async fn ledger_db(name: &str) -> (LocalDb, WriteCall) {
     (db, delivered(IdentitySource::Carried, Some("digest-1")))
 }
 
-fn one_item() -> Vec<cairn_core::internal::callback::types::ChangeItem> {
+fn one_item() -> Vec<cairn_common::contract::ChangeItem> {
     serde_json::from_value::<ChangePayload>(json!({"changes": [file_edit()], "commit_msg": "m"}))
         .unwrap()
         .changes

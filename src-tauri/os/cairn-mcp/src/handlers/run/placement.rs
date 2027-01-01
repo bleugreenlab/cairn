@@ -365,13 +365,12 @@ pub(super) async fn prepare_bucket_projection(
 ) -> Result<cairn_common::executor_protocol::ProcessBucketProjection, String> {
     use cairn_common::executor_protocol::{ProcessBucketProjection, ProcessBucketProjectionFile};
     for bucket in &mut buckets {
-        bucket.uri =
-            cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
-                &orch.db,
-                request,
-                &bucket.uri,
-            )
-            .await?;
+        bucket.uri = cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
+            &orch.db,
+            request,
+            &bucket.uri,
+        )
+        .await?;
     }
     let actor = cairn_buckets::BucketActor::from_request(orch, request)
         .await

@@ -198,20 +198,21 @@ pub async fn attach_headlines(
     if entries.is_empty() {
         return;
     }
-    let about = match crate::threads::headlines::by_ref(db, &project.id, &project.key).await {
-        Ok(about) if !about.is_empty() => about,
-        Ok(_) => return,
-        Err(error) => {
-            log::warn!(
-                "notification headlines for {} unavailable: {error}",
-                project.key
-            );
-            return;
-        }
-    };
+    let about =
+        match cairn_core_base::threads::headlines::by_ref(db, &project.id, &project.key).await {
+            Ok(about) if !about.is_empty() => about,
+            Ok(_) => return,
+            Err(error) => {
+                log::warn!(
+                    "notification headlines for {} unavailable: {error}",
+                    project.key
+                );
+                return;
+            }
+        };
     for entry in entries.iter_mut().filter(|entry| entry.headline.is_none()) {
         entry.headline =
-            crate::threads::headlines::about(&about, &project.key, &[&entry.source_uri]);
+            cairn_core_base::threads::headlines::about(&about, &project.key, &[&entry.source_uri]);
     }
 }
 

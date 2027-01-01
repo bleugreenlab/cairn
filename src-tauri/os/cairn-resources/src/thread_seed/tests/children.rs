@@ -1,5 +1,5 @@
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
-use cairn_core::threads::compaction::EntrySource;
+use cairn_core_base::threads::compaction::EntrySource;
 use cairn_db::turso::params;
 
 use super::{

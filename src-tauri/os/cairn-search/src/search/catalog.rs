@@ -287,7 +287,7 @@ mod tests {
         let db = std::sync::Arc::new(
             cairn_core_base::storage::migrated_test_db("search-catalog-thread.db").await,
         );
-        let store = cairn_core::threads::testing::seed_record(&db, thread_id).await;
+        let store = cairn_core_base::threads::testing::seed_record(&db, thread_id).await;
         store
             .execute_script(
                 "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, note TEXT,
@@ -296,7 +296,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let source = cairn_core::threads::search_rows::ThreadStoreRows { db };
+        let source = cairn_core_base::threads::search_rows::ThreadStoreRows { db };
         let tables = source.tables(thread_id).await.unwrap();
         for starter in ["intent", "journal", "headlines"] {
             assert!(tables.iter().any(|table| table == starter), "{tables:?}");

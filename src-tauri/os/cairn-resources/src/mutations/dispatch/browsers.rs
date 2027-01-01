@@ -2,9 +2,10 @@ use super::super::browsers::{
     apply_browser_action, apply_browser_delete, apply_browser_ensure, BrowserInteractionArgs,
 };
 use super::super::{build_failure, payload_bool, payload_str, payload_trimmed_non_empty_str};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(

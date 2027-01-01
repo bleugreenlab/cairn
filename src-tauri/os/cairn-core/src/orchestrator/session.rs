@@ -3583,7 +3583,7 @@ fn role_prompt_head(
         if !content.is_empty() {
             content.push_str("\n\n");
         }
-        content.push_str(crate::threads::reporting::root_section());
+        content.push_str(cairn_core_base::threads::reporting::root_section());
     }
 
     if let Some(section) = db_context

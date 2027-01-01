@@ -1,10 +1,9 @@
 use cairn_common::protocol::ApiClientOrigin;
 use cairn_uri::{delegate_thread_descendant, parse_uri};
 
+use cairn_common::contract::ChangeItem;
 use cairn_core::internal::callback::api_client;
-use cairn_core::internal::callback::types::{
-    ChangeItem, ChangeMode, ChangePayload, McpCallbackRequest,
-};
+use cairn_core::internal::callback::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use cairn_core::internal::callback::write_report::{
     build_failure, empty_change_report, ChangeReport,
 };
@@ -55,7 +54,7 @@ fn item_refusal(
         return Some(refusal);
     }
     let mut probe = item.clone();
-    if let Err(error) = cairn_core::internal::resource_support::payload_keys::normalize_payload_keys(
+    if let Err(error) = cairn_core_base::resource_support::payload_keys::normalize_payload_keys(
         index, &mut probe, &resource,
     ) {
         return Some(error);
@@ -301,12 +300,11 @@ mod tests {
         let target = "cairn://p/cairn/t/general/messages";
         let agents = |payload: serde_json::Value| {
             let mut read = item(target, ChangeMode::Append, payload);
-            let verdict =
-                cairn_core::internal::resource_support::payload_keys::normalize_payload_keys(
-                    0,
-                    &mut read,
-                    &delegate_thread_descendant(parse_uri(target).unwrap()).unwrap(),
-                );
+            let verdict = cairn_core_base::resource_support::payload_keys::normalize_payload_keys(
+                0,
+                &mut read,
+                &delegate_thread_descendant(parse_uri(target).unwrap()).unwrap(),
+            );
             (read.payload, verdict)
         };
         let clients = |payload: serde_json::Value| {

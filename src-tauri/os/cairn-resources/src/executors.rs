@@ -9952,8 +9952,8 @@ pub(crate) mod tests {
         ToolchainProbe,
     };
 
-    pub(crate) use cairn_core::internal::resource_support::executors::testing::inspection;
-    use cairn_core::internal::resource_support::executors::testing::CAPTURED_AT;
+    pub(crate) use cairn_fleet::testing::executors::inspection;
+    use cairn_fleet::testing::executors::CAPTURED_AT;
 
     fn runner_event(
         id: &str,

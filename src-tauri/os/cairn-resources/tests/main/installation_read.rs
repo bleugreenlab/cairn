@@ -10,7 +10,7 @@ use cairn_common::requests::{RequestContribution, RequestKind, RequestRequiremen
 use cairn_common::wire_vocabulary::ResidentRelayId;
 use cairn_core::internal::callback::{api_client, types::McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::sql_values::{TypedSqlErrorKind, TypedSqlRead};
+use cairn_core_base::resource_support::sql_values::{TypedSqlErrorKind, TypedSqlRead};
 use cairn_db::storage::requests::{file_system_request, NormalizedRequest};
 use cairn_db::storage::served_api::ServedApiClient;
 use cairn_fleet::project_services::runs::{ServiceRun, ServiceRunRole};

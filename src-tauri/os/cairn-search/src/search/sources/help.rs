@@ -4,10 +4,8 @@ use cairn_common::contract::contract_for;
 use cairn_db::storage::{queue_external, ExternalDoc, ExternalEntry, ExternalOp, ExternalSource};
 use cairn_uri::ResourceKind;
 
-use cairn_core::internal::resource_support::affordance::{
-    is_shared_read_filter, shared_read_filters,
-};
 use cairn_core::models::SearchContentType;
+use cairn_core_base::resource_support::affordance::{is_shared_read_filter, shared_read_filters};
 use cairn_core_base::storage::{DbResult, LocalDb};
 
 pub const SOURCE: &str = "help";

@@ -1,6 +1,7 @@
+use cairn_common::blocking_append::BlockingKind;
+use cairn_common::contract::ChangeItem;
 use cairn_core::internal::callback::types::{
-    AskUserPayload, CallBranchMode, CallPayload, ChangeItem, McpCallbackRequest, TaskPayload,
-    TaskSessionMode,
+    AskUserPayload, CallBranchMode, CallPayload, McpCallbackRequest, TaskPayload, TaskSessionMode,
 };
 use cairn_core::internal::execution::delegation::{
     DelegatedCallPayload, DelegatedTaskPayload, DelegatedTaskSessionMode, SpawnCallPacketsInput,
@@ -8,8 +9,8 @@ use cairn_core::internal::execution::delegation::{
 };
 use cairn_core::internal::execution::jobs::{CallBranchPolicy, CreateChildTaskInput};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::blocking::{
-    BlockingApplied, BlockingGroupOutcome, BlockingKind, BlockingResult,
+use cairn_core_base::resource_support::blocking::{
+    BlockingApplied, BlockingGroupOutcome, BlockingResult,
 };
 use cairn_core_base::storage::LocalDb;
 use cairn_uri::{parse_uri, CairnResource};
@@ -2748,7 +2749,7 @@ mod blocking_group_tests {
         assert_eq!(delivery_tool_use_id(&request), Some("asserted-id"));
     }
     use cairn_core::internal::callback::types::ChangeMode;
-    use cairn_core::internal::resource_support::blocking::{
+    use cairn_core_base::resource_support::blocking::{
         blocking_append_kind, validate_blocking_group,
     };
 

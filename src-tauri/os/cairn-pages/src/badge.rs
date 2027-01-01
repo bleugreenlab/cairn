@@ -130,13 +130,14 @@ pub(crate) async fn evaluate(
         );
     }
     let owner_db = orch.db.for_project(subject.project_key).await;
-    let db = match cairn_core::threads::db_store::ThreadStore::open(&owner_db, thread_id).await {
+    let db = match cairn_core_base::threads::db_store::ThreadStore::open(&owner_db, thread_id).await
+    {
         Ok(db) => db,
         Err(error) => {
             return Some(fail(orch, subject, actor, state, Some(&table_uri), error).await)
         }
     };
-    match cairn_core::internal::resource_support::sql_rows::count_matching_rows(
+    match cairn_core_base::resource_support::sql_rows::count_matching_rows(
         &db,
         &badge.table,
         &badge.terms,
@@ -149,8 +150,7 @@ pub(crate) async fn evaluate(
             Some(state)
         }
         Ok(None) => {
-            let why =
-                cairn_core::internal::resource_support::sql_rows::no_table(&db_root, &badge.table);
+            let why = cairn_core_base::resource_support::sql_rows::no_table(&db_root, &badge.table);
             Some(fail(orch, subject, actor, state, Some(&table_uri), why).await)
         }
         Err(why) => Some(fail(orch, subject, actor, state, Some(&table_uri), why).await),

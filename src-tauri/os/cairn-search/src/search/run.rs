@@ -241,7 +241,7 @@ use cairn_uri::CairnResource;
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 
 pub enum SearchPlace<'a> {
     Here(&'a CairnResource),

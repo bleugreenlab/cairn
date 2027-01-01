@@ -5,8 +5,8 @@ use cairn_common::requests::{
 };
 use cairn_core::internal::fleet::OperatorActFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::operator_requests;
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core_base::run_context::InstallationReadAccess;
 use cairn_db::storage::RowExt;
 
@@ -625,9 +625,7 @@ pub(super) async fn list_page(
             "{}\n",
             render_summary(&request, now, stall.as_deref(), execution.as_deref())
         ));
-        unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
-            &body,
-        ));
+        unit_ends.push(cairn_core_base::resource_support::paging::record_end(&body));
     }
     if shown == 0 {
         body.push_str("\nNo matching operator requests.\n");

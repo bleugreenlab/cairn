@@ -1,9 +1,9 @@
 use super::common::{lookup_project_by_key, read_resource};
 use cairn_common::query::QueryParam;
-use cairn_core::internal::resource_support::paging::{sql_limit, ReadLimits};
 use cairn_core_base::storage::events::columns::PROSE_SHAPE;
 use cairn_core_base::storage::events::history::{EventFilter, HistoryReader, HotRow};
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core_base::{resource_support::paging::ReadLimits, storage::sql_limit};
 use serde::Serialize;
 use std::collections::HashMap;
 const DEFAULT_LIMIT: usize = 50;

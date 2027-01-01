@@ -3,8 +3,8 @@ use cairn_common::query::QueryParam;
 use cairn_core::config::{routes as cfg, ConfigResult};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::append_project_read_notice;
 use cairn_core::routes::{RouteDefinition, RouteNodeConfig, RouteSink};
+use cairn_core_base::resource_support::library_listing::append_project_read_notice;
 use cairn_uri::*;
 async fn scope_key(o: &Orchestrator, p: Option<&str>) -> Result<String, String> {
     let Some(p) = p else {

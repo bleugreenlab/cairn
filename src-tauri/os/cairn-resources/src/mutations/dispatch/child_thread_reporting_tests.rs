@@ -3,8 +3,8 @@ use super::issue_mutation_tests::{
     seeded_orch,
 };
 use super::*;
-use cairn_core::threads::headlines::{reporting_cursor, HeadlineReader};
 use cairn_core_base::storage::RowExt;
+use cairn_core_base::threads::headlines::{reporting_cursor, HeadlineReader};
 
 pub(super) const PARENT: &str = "cairn://p/cairn/t/execution";
 pub(super) const CHILD: &str = "cairn://p/cairn/t/execution/latency";
@@ -109,7 +109,7 @@ pub(super) fn seen(through: i64) -> ChangeItem {
 }
 
 async fn live_ids(tree: &Tree) -> Vec<i64> {
-    cairn_core::threads::db_store::ThreadStore::open(&tree.orch.db.local, &tree.child_id)
+    cairn_core_base::threads::db_store::ThreadStore::open(&tree.orch.db.local, &tree.child_id)
         .await
         .unwrap()
         .query_all(

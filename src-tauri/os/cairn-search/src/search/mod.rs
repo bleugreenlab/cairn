@@ -24,8 +24,8 @@ pub mod stored;
 
 pub use reads::{Carrier, SearchRecords};
 
-use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core::models::{Excerpt, SearchContentType, SearchFilters, SearchResult};
+use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
 use cairn_db::sql::IN_LIST_CHUNK;
 use cairn_db::turso::{Row, Value};

@@ -632,7 +632,7 @@ pub(crate) async fn read_log(
     thread: Option<&cairn_uri::ThreadHome>,
     service: &str,
     params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
 ) -> Result<String, String> {
     log_page(orch, project, thread, service, params, limits)
         .await
@@ -645,8 +645,8 @@ pub(crate) async fn log_page(
     thread: Option<&cairn_uri::ThreadHome>,
     service: &str,
     params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> Result<cairn_core::internal::resource_support::paging::RecordPage, String> {
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
+) -> Result<cairn_core_base::resource_support::paging::RecordPage, String> {
     let mut since = None;
     let mut offset = None;
     let mut limit = None;
@@ -733,14 +733,12 @@ pub(crate) async fn log_page(
     let mut ends = Vec::with_capacity(rows.len());
     for row in rows {
         out.push_str(&log_line(row));
-        ends.push(cairn_core::internal::resource_support::paging::record_end(
-            &out,
-        ));
+        ends.push(cairn_core_base::resource_support::paging::record_end(&out));
     }
     if let Some(last) = rows.last() {
         out.push_str(&format!("\nNewer rows: `?since={}`\n", last.created_at + 1));
     }
-    Ok(cairn_core::internal::resource_support::paging::RecordPage {
+    Ok(cairn_core_base::resource_support::paging::RecordPage {
         body: out,
         noun: "rows",
         offset: page.offset,

@@ -1,5 +1,5 @@
 use cairn_common::query::QueryParam;
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::rebuilds::RebuildRecord;
 use cairn_uri::build_rebuild_uri;
@@ -102,9 +102,7 @@ pub(super) async fn list_page(
             "stalled": row.stall.as_ref().map(|stall| &stall.reason),
             "ingestion_faults": row.faults
         })));
-        unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
-            &body,
-        ));
+        unit_ends.push(cairn_core_base::resource_support::paging::record_end(&body));
     }
     if shown == 0 {
         body.push_str("\nNo rebuilds recorded on this page.\n");

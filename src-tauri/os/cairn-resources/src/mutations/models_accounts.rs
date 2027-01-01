@@ -6,7 +6,8 @@ use cairn_models::subscription::PendingSignIn;
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::Value;
 
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::account_events::SignInInitiator;
 use cairn_core::internal::orchestrator::Orchestrator;
 

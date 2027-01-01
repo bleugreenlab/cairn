@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use cairn_core::internal::resource_support::values::seed_tokens;
+use cairn_core_base::resource_support::values::seed_tokens;
 use cairn_models::continuation::DigestOptions;
 use cairn_tokenize::Family;
 

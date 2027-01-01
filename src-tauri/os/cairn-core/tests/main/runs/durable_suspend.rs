@@ -1735,7 +1735,7 @@ async fn answer_latest_prompt(orch: &Orchestrator, answer: serde_json::Value) ->
         .unwrap();
     let _ = orch.prompt_responses.send((
         prompt_id.clone(),
-        cairn_core::internal::resource_support::values::AnsweredPrompt {
+        cairn_core_base::resource_support::values::AnsweredPrompt {
             resolution: cairn_core::models::question::PromptResolution::Answered(answers),
             rendered: encoded.clone(),
             framed: encoded,

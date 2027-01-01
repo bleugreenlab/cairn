@@ -1,10 +1,11 @@
 use super::super::build_failure;
 use super::append_payload;
+use cairn_common::contract::ChangeItem;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::posts::{PostTarget, PublishComment, PublishError, PublishPost};
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 fn content<'a>(
@@ -118,7 +119,7 @@ fn refused(
     index: usize,
     item: &ChangeItem,
     error: PublishError,
-) -> cairn_core::internal::resource_support::values::ResourceMutationFailure {
+) -> cairn_core_base::resource_support::values::ResourceMutationFailure {
     build_failure(index, item, error.to_string())
 }
 

@@ -28,22 +28,20 @@ use cairn_core::internal::orchestrator::base_advance::preparation::{
     prepare_branch, PreparationPurpose, PreparationRequest, PreparedBranch, PREPARATION_ATTEMPTS,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::blocking::blocking_append_kind;
-use cairn_core::internal::resource_support::blocking::validate_blocking_group;
+use cairn_core_base::resource_support::blocking::blocking_append_kind;
+use cairn_core_base::resource_support::blocking::validate_blocking_group;
 use cairn_core_base::storage::RowExt;
 use cairn_platform::stack::{off_frame, off_frame_typed};
 
 use cairn_common::call_shape::is_change_tool_name;
 
-fn rebase_item_index(
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
-) -> Option<usize> {
+fn rebase_item_index(changes: &[cairn_common::contract::ChangeItem]) -> Option<usize> {
     changes
         .iter()
         .position(|item| target_is_rebase(&item.target))
 }
 
-fn is_upstream_sync_patch(item: &cairn_core::internal::callback::types::ChangeItem) -> bool {
+fn is_upstream_sync_patch(item: &cairn_common::contract::ChangeItem) -> bool {
     item.mode == ChangeMode::Patch
         && matches!(
             cairn_uri::parse_uri(&item.target),
@@ -51,9 +49,7 @@ fn is_upstream_sync_patch(item: &cairn_core::internal::callback::types::ChangeIt
         )
 }
 
-fn pr_action_item_index(
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
-) -> Option<usize> {
+fn pr_action_item_index(changes: &[cairn_common::contract::ChangeItem]) -> Option<usize> {
     changes.iter().position(|item| {
         let Some(action) = item
             .payload
@@ -136,7 +132,7 @@ fn refused_raw_delivery(payload: &serde_json::Value, message: &str) -> String {
 }
 
 fn deny_change(
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
     index: usize,
     message: String,
 ) -> String {
@@ -186,7 +182,7 @@ fn separate_client_revokes(requests: &[(usize, AuthorityRequest)]) -> Option<(us
 }
 
 fn atomic_stop_report(
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
     applied: Vec<AppliedChange>,
     failure: ChangeFailure,
     commit: Option<CommitReport>,
@@ -214,7 +210,7 @@ fn atomic_stop_report(
 }
 
 fn withdraw_uncommitted(
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
     scratch_indices: &[usize],
     applied: &mut Vec<AppliedChange>,
     failure: &ChangeFailure,
@@ -488,7 +484,7 @@ pub async fn handle_inline_child_write(
 const INLINE_CHILD_SUSPENDED: &str = "Not applied: this change needs an approval that was not answered while the JavaScript cell could wait, so the request was withdrawn and nothing in this batch was applied. Make the change with a top-level write call, which waits for the answer.";
 
 fn suspended_answer(
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
     index: usize,
     marker: &str,
 ) -> String {
@@ -636,9 +632,8 @@ async fn normalize_write(
     // validation has yet to refuse.
     let misplaced = !cairn_common::call_shape::misplaced_change_keys(&normalized).is_empty();
     if let Some(raw_items) = normalized.get("changes").filter(|_| !misplaced).cloned() {
-        if let Ok(mut items) = serde_json::from_value::<
-            Vec<cairn_core::internal::callback::types::ChangeItem>,
-        >(raw_items)
+        if let Ok(mut items) =
+            serde_json::from_value::<Vec<cairn_common::contract::ChangeItem>>(raw_items)
         {
             let (mapped, failures) = orch
                 .resources()
@@ -684,7 +679,7 @@ async fn canonical_thread_target(
     let absolute = if target.starts_with("cairn://p/") {
         target.to_string()
     } else if target.starts_with("cairn:@") {
-        cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+        cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
             &orch.db, request, target,
         )
         .await
@@ -692,7 +687,7 @@ async fn canonical_thread_target(
     } else {
         return None;
     };
-    cairn_core::threads::aliases::canonical_target(&orch.db, &absolute).await
+    cairn_core_base::threads::aliases::canonical_target(&orch.db, &absolute).await
 }
 
 async fn serve_one_step(
@@ -1434,7 +1429,7 @@ async fn read_only_write_refusal(
     }) {
         return None;
     }
-    let file_effect = |item: &cairn_core::internal::callback::types::ChangeItem| {
+    let file_effect = |item: &cairn_common::contract::ChangeItem| {
         matches!(target_family(&item.target), Ok(TargetFamily::File))
             || matches!(item.mode, ChangeMode::Revert | ChangeMode::UnifiedPatch)
             || is_upstream_sync_patch(item)
@@ -2513,13 +2508,13 @@ async fn handle_write_attempt(
                 "file"
                     | "logical-tree"
                     | "resource-effects"
-                    | cairn_core::internal::resource_support::values::WORKSPACE_EFFECTS_KIND
+                    | cairn_core_base::resource_support::values::WORKSPACE_EFFECTS_KIND
             )
         }) {
             let actual = if expected.kind == "logical-tree" {
                 Ok(logical_snapshot::hash_namespace(&logical_snapshot))
             } else if expected.kind
-                == cairn_core::internal::resource_support::values::WORKSPACE_EFFECTS_KIND
+                == cairn_core_base::resource_support::values::WORKSPACE_EFFECTS_KIND
             {
                 store_plan
                     .as_ref()
@@ -2527,7 +2522,7 @@ async fn handle_write_attempt(
                     .ok_or_else(|| "no Workspace configuration effects are planned".to_string())
             } else if expected.kind == "resource-effects" {
                 Ok(
-                    cairn_core::internal::resource_support::values::resource_file_effects_hash(
+                    cairn_core_base::resource_support::values::resource_file_effects_hash(
                         &file_effects,
                     )
                     .into(),
@@ -3854,7 +3849,7 @@ async fn handle_write_attempt(
                             }
                             if let Some(gate) = change.resume_gate.clone() {
                                 report.blocking = Some(
-                                    cairn_core::internal::resource_support::blocking::BlockingResult {
+                                    cairn_core_base::resource_support::blocking::BlockingResult {
                                         text: cairn_core::internal::execution::gates::resume_gate::RESUME_GATE_SUSPENDED_MARKER
                                             .to_string(),
                                         artifact_uri: Some(gate.artifact_uri),
@@ -3977,7 +3972,7 @@ fn note_unclaimed_settled(
 }
 
 fn file_commit_indices(
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
     failures: &[ChangeFailure],
     scratch_indices: &[usize],
 ) -> Vec<usize> {
@@ -4060,7 +4055,8 @@ fn settle_deferred_pr_sync(applied: &mut [AppliedChange], index: usize, outcome:
 #[cfg(test)]
 mod pr_action_item_tests {
     use super::{pr_action_item_index, PrAction};
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::ChangeMode;
     use serde_json::json;
 
     fn item(target: &str, mode: ChangeMode, payload: serde_json::Value) -> ChangeItem {
@@ -4112,7 +4108,8 @@ mod change_preview_tests {
     };
     use super::preview::find_change_preview_in_assistant_rows;
     use super::*;
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::ChangeMode;
 
     #[derive(Default)]
     struct SnapshotFixture {
@@ -4187,7 +4184,7 @@ mod change_preview_tests {
 
     #[test]
     fn prepared_item_effects_replace_carrier_interpretation() {
-        use cairn_core::internal::resource_support::values::ResourceFileMutation;
+        use cairn_core_base::resource_support::values::ResourceFileMutation;
         let mut snapshot = SnapshotFixture::default();
         snapshot.insert("lib/a.bin", [1_u8, 2]);
         let carrier = ChangeItem {
@@ -4913,7 +4910,7 @@ mod change_preview_tests {
 pub fn advance_file_planning_bytes(
     cwd: &str,
     files: &mut std::collections::BTreeMap<String, Vec<u8>>,
-    item: &cairn_core::internal::callback::types::ChangeItem,
+    item: &cairn_common::contract::ChangeItem,
 ) -> Result<(), String> {
     use file_mutations::{prepare_file_changes_with_snapshot, PreparedChange};
     let worktree = std::path::Path::new(cwd);
@@ -4964,7 +4961,7 @@ pub fn advance_file_planning_bytes(
 pub fn library_planning_files(
     resolution: &cairn_core::internal::runs::branch::BranchResolution,
     request: &McpCallbackRequest,
-    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = std::collections::BTreeMap::new();
     let service = cairn_core_base::git::object_read::ObjectReadService::new(

@@ -1,6 +1,6 @@
-use cairn_core::threads::compaction::{self, ChildMark};
-use cairn_core::threads::record::{Intent, JournalRow, ThreadRecord};
+use crate::thread_record::{Intent, JournalRow, ThreadRecord};
 use cairn_core_base::storage::{migrated_test_db, LocalDb};
+use cairn_core_base::threads::{compaction, compaction::ChildMark};
 use cairn_db::turso::params;
 use cairn_tenets::{TenetOrigin, TenetStatus, TenetView};
 
@@ -91,7 +91,7 @@ fn record(tenets: Vec<TenetView>) -> ThreadRecord {
         journal_recent: Vec::new(),
         headlines: Vec::new(),
         headlines_live: 0,
-        headline_reader: cairn_core::threads::headlines::ReaderCursor::operator_unread(),
+        headline_reader: cairn_core_base::threads::headlines::ReaderCursor::operator_unread(),
         read_at: 0,
         tenets,
         thread_id: "thread".into(),
@@ -250,7 +250,7 @@ async fn mark_done_child(db: &LocalDb) {
 }
 
 async fn write_intent(fixture: &ThreadFixture, intent: &str) {
-    cairn_core::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
+    cairn_core_base::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
         .await
         .unwrap()
         .execute(
@@ -262,7 +262,7 @@ async fn write_intent(fixture: &ThreadFixture, intent: &str) {
 }
 
 async fn append_journal(fixture: &ThreadFixture, kind: &str, note: &str) {
-    cairn_core::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
+    cairn_core_base::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
         .await
         .unwrap()
         .execute(

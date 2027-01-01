@@ -23,7 +23,7 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
         ))
         .await
         .unwrap();
-    cairn_core::threads::testing::seed_record(&local, &thread_id)
+    cairn_core_base::threads::testing::seed_record(&local, &thread_id)
         .await
         .execute(
             "CREATE TABLE findings(id INTEGER PRIMARY KEY, ready INTEGER)",
@@ -76,15 +76,15 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
     .build();
     install_evaluator(orch);
 
-    cairn_core::threads::db_store::apply_write(
-        &cairn_core::threads::db_store::WriteScope {
+    cairn_core_base::threads::db_store::apply_write(
+        &cairn_core_base::threads::db_store::WriteScope {
             thread_id: thread_id.clone(),
             project_id: "p".into(),
             project: "p".into(),
             home: cairn_uri::ThreadHome::top("general"),
             attribution: None,
         },
-        vec![cairn_core::threads::db_store::WriteStatement {
+        vec![cairn_core_base::threads::db_store::WriteStatement {
             sql: "INSERT INTO findings(id, ready) VALUES(1, 1)".into(),
             params: Vec::new(),
             row: None,

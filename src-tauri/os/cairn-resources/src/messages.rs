@@ -1,9 +1,9 @@
 use super::common::{lookup_project_by_key, parse_optional_i64_param, read_resource};
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::storage::LocalDb;
 
 const DEFAULT_MESSAGE_LIMIT: i64 = 50;

@@ -4,7 +4,7 @@ use crate::library_scope::LibraryScope;
 use cairn_core::config::agents::{self as config_agents, FileAgent};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::{origin_lines, render_collection};
+use cairn_core_base::resource_support::library_listing::{origin_lines, render_collection};
 
 pub(crate) async fn read_agents_collection(
     orch: &Orchestrator,

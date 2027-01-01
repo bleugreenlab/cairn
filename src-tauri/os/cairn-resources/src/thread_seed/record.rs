@@ -1,7 +1,7 @@
-use cairn_core::internal::resource_support::values::seed_tokens;
-use cairn_core::threads::compaction::RecordSections;
-use cairn_core::threads::record::{HeadlineRow, Intent, JournalRow, ThreadRecord};
+use crate::thread_record::{HeadlineRow, Intent, JournalRow, ThreadRecord};
+use cairn_core_base::resource_support::values::seed_tokens;
 use cairn_core_base::storage::LocalDb;
+use cairn_core_base::threads::compaction::RecordSections;
 
 use super::tenets::{default_tenet_selector, render_tenets, RankedTenet, TenetSelection};
 use crate::db_rows::RowPointers;
@@ -27,7 +27,7 @@ const JOURNAL_NOTE_CHARS: usize = 400;
 pub(super) const POINTER_SCAN_BYTES: usize = 64 * 1024;
 
 pub(super) async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> RenderedRecord {
-    match cairn_core::threads::record::load(db, job_id).await {
+    match crate::thread_record::load(db, job_id).await {
         Ok(record) => {
             let ranked = default_tenet_selector()
                 .rank(
@@ -242,7 +242,7 @@ fn render_headlines(record: &ThreadRecord) -> String {
 
 fn headline_line(
     row: &HeadlineRow,
-    reader: &cairn_core::threads::headlines::ReaderCursor,
+    reader: &cairn_core_base::threads::headlines::ReaderCursor,
 ) -> String {
     let text = row.line.split_whitespace().collect::<Vec<_>>().join(" ");
     let mark = if reader.has_seen(row.id) {

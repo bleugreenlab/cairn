@@ -318,11 +318,12 @@ pub(crate) fn checks_coords(reference: &str, home: Option<&str>) -> Result<Check
     use cairn_uri::{parse_uri, CairnResource};
 
     let reference = reference.trim();
-    let expanded = if crate::resource_support::home::is_home_relative_target(reference) {
+    let expanded = if cairn_core_base::resource_support::home::is_home_relative_target(reference) {
         let home = home.ok_or("a cairn:~ or cairn:@ checks ref needs a resolvable home node")?;
-        crate::resource_support::home::resolve_home_relative_against(home, reference).ok_or_else(
-            || format!("checks ref '{reference}' cannot be resolved against home '{home}'"),
-        )?
+        cairn_core_base::resource_support::home::resolve_home_relative_against(home, reference)
+            .ok_or_else(|| {
+                format!("checks ref '{reference}' cannot be resolved against home '{home}'")
+            })?
     } else {
         reference.to_string()
     };

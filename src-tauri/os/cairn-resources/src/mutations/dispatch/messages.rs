@@ -1,10 +1,11 @@
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::messages::send as messages;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::messages::queued::DeliveryUrgency;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(

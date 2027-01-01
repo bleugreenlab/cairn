@@ -603,10 +603,10 @@ async fn thread_with_foldable_history(
         .unwrap();
     }
 
-    cairn_core::threads::compaction::mark_child_terminal(
+    cairn_core_base::threads::compaction::mark_child_terminal(
         &db,
         "j",
-        &cairn_core::threads::compaction::ChildMark {
+        &cairn_core_base::threads::compaction::ChildMark {
             child_issue_id: "child-41".to_string(),
             child_issue_uri: child_uri.to_string(),
             child_title: "Settled child".to_string(),
@@ -743,7 +743,7 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     ))
     .await
     .unwrap();
-    cairn_core::threads::testing::seed_record(&db, &thread)
+    cairn_core_base::threads::testing::seed_record(&db, &thread)
         .await
         .execute(
             "UPDATE intent SET working = 'Tracking cairn://p/p/77; measured in cairn://p/p/t/tracker/batches/159.' WHERE id = 1",

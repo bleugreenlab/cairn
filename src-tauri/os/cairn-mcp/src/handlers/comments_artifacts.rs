@@ -172,7 +172,7 @@ pub struct ArtifactWritten {
     pub summary: String,
     pub version: i32,
     pub deferred_pr_sync: Option<cairn_pr::actions::DeferredPrSync>,
-    pub resume_gate: Option<cairn_core::internal::execution::gates::resume_gate::ResumeGateWrite>,
+    pub resume_gate: Option<cairn_core_base::resource_support::values::ResumeGateWrite>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -645,7 +645,7 @@ pub async fn write_artifact_change(
     );
     let resume_gate =
         resume_gate.then(
-            || cairn_core::internal::execution::gates::resume_gate::ResumeGateWrite {
+            || cairn_core_base::resource_support::values::ResumeGateWrite {
                 job_id: job_id.clone(),
                 output_name: stored
                     .output_name

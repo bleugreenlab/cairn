@@ -351,7 +351,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         "an old batch number finds its call through the stored link: {old}"
     );
     let cancel = |segment: &str| {
-        let item = cairn_core::internal::callback::types::ChangeItem {
+        let item = cairn_common::contract::ChangeItem {
             target: format!("{home}/calls/{segment}"),
             mode: cairn_core::internal::callback::types::ChangeMode::Patch,
             payload: Some(serde_json::json!({"action": "cancel"})),

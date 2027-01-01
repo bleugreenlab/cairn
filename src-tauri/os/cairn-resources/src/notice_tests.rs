@@ -162,8 +162,9 @@ async fn live_notices_cross_resource_read_boundaries_and_expire() {
 async fn notice_mutation_attributes_operator_and_thread_and_rejects_unverified() {
     use super::mutations::dispatch::thread_adoption_tests::{add_thread, thread_run};
     use super::mutations::dispatch_resource_change;
+    use cairn_common::contract::ChangeItem;
     use cairn_common::protocol::DispatchOrigin;
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+    use cairn_core::internal::callback::types::ChangeMode;
 
     let env = env("notice-mutation-boundary.db").await;
     add_thread(&env, "notice-thread", "maintenance").await;

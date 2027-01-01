@@ -162,7 +162,7 @@ async fn job_context_uri_round_trips_through_parse_uri() {
 #[tokio::test(flavor = "current_thread")]
 async fn thread_jobs_resolve_thread_channel_and_canonical_uris() {
     let db = migrated_db().await;
-    let fixture = cairn_core::threads::testing::seed_thread_session(&db).await;
+    let fixture = cairn_core_base::threads::testing::seed_thread_session(&db).await;
 
     let session = lookup_job_context_async(&db, fixture.session_job_id)
         .await

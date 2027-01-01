@@ -1,5 +1,6 @@
+use cairn_common::contract::ChangeItem;
 use cairn_common::protocol::DispatchOrigin;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::services::testing::CapturingEmitter;
 use cairn_core_base::storage::RowExt;

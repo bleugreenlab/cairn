@@ -94,14 +94,15 @@ mod thread_mutation_tests;
 mod thread_opening_tests;
 
 use super::{build_failure, mode_name, target_resource_for_request};
+use cairn_common::contract::ChangeItem;
 use cairn_common::contract::{contract_for, KeyType, MutationSpec};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::payload_keys::{
+use cairn_core_base::resource_support::payload_keys::{
     candidate_specs, filed_recipe_refusal, normalize_payload_keys, retired_noop_keys,
 };
-use cairn_core::internal::resource_support::values::ResourceAppliedChange;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceAppliedChange;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_platform::stack::off_frame;
 use cairn_uri::CairnResource;
 use cairn_uri::ResourceKind;
@@ -156,9 +157,7 @@ fn append_payload(index: usize, item: &ChangeItem) -> ResourceMutationResult<&se
         .ok_or_else(|| build_failure(index, item, "mode=append requires payload"))
 }
 
-use cairn_core::internal::resource_support::affordance::{
-    mutation_example, thread_full_contract_ref,
-};
+use cairn_core_base::resource_support::affordance::{mutation_example, thread_full_contract_ref};
 
 fn render_unsupported(resource: &CairnResource, mode: ChangeMode) -> String {
     let kind = resource.kind();
@@ -374,10 +373,8 @@ pub(super) fn gate_resource_change(
     }
 
     let (_, spec, missing, unknown) = closest.expect("candidates is non-empty");
-    let full_ref = cairn_core::internal::resource_support::payload_keys::full_contract_ref(
-        resource,
-        &item.target,
-    );
+    let full_ref =
+        cairn_core_base::resource_support::payload_keys::full_contract_ref(resource, &item.target);
     let mut error = if missing.is_empty() {
         render_unknown_keys(resource, spec, &unknown, &full_ref)
     } else {
@@ -444,7 +441,7 @@ pub(crate) async fn normalize_resource_payloads(
     items: &mut [ChangeItem],
 ) -> (
     Vec<(usize, Adjustment)>,
-    Vec<cairn_core::internal::resource_support::values::ResourceMutationFailure>,
+    Vec<cairn_core_base::resource_support::values::ResourceMutationFailure>,
 ) {
     let mut adjustments = Vec::new();
     let mut failures = Vec::new();

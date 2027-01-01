@@ -1,4 +1,4 @@
-use cairn_core::internal::resource_support::values::seed_tokens;
+use cairn_core_base::resource_support::values::seed_tokens;
 use cairn_tenets::{TenetStatus, TenetView};
 
 use super::{record, tenet, with_recent_evidence};

@@ -29,7 +29,7 @@ pub(super) async fn refuse_retired_surface_targets(
         .filter_map(|item| item.target.as_deref())
     {
         let Ok(target) =
-            cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+            cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
                 &orch.db, request, raw_target,
             )
             .await

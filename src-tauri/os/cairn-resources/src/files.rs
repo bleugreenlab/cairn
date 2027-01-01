@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::common::{parse_optional_usize_param, read_resource, resolve_issue_id};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core_base::diff::NodeDiff;
+use cairn_core_base::resource_support::query::find_query_value;
 
 use cairn_common::query::QueryParam;
 use cairn_core_base::storage::{LocalDb, NodeDiffFile, RowExt};

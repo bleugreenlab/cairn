@@ -715,10 +715,10 @@ async fn post_comment_quotation(
     let db = &orch.db.local;
     let post = db.get_post(post_id).await.ok()??;
     let comment =
-        cairn_core::internal::resource_support::posts::find_post_comment(db, post_id, comment_id)
+        cairn_core_base::resource_support::posts::find_post_comment(db, post_id, comment_id)
             .await
             .ok()??;
-    let context = cairn_core::internal::resource_support::posts::PostContext::resolve(
+    let context = cairn_core_base::resource_support::posts::PostContext::resolve(
         db,
         std::slice::from_ref(&post),
     )

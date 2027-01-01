@@ -167,7 +167,7 @@ fn rev_parse(repo: &str, spec: &str) -> Result<String, String> {
 fn index_at(db: &Arc<LocalDb>, path: &Path) -> SearchIndex {
     let index = SearchIndex::open_or_create(path).unwrap();
     index.set_thread_row_source(Arc::new(
-        cairn_core::threads::search_rows::ThreadStoreRows { db: db.clone() },
+        cairn_core_base::threads::search_rows::ThreadStoreRows { db: db.clone() },
     ));
     index
 }

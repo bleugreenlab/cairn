@@ -9,7 +9,7 @@ fn store_census_bounds_and_flattens_hostile_table_names() {
         .collect::<Vec<_>>();
     tables[0].0 = "hostile\nname\rwith\tcontrols".to_string();
     let rendered = render_thread_store_census(
-        &cairn_core::threads::db_store::ThreadCensus {
+        &cairn_core_base::threads::db_store::ThreadCensus {
             tables,
             last_write: None,
         },

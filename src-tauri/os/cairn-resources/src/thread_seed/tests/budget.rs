@@ -1,7 +1,7 @@
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
-use cairn_core::internal::resource_support::values::{seed_tokens, SeedPolicy};
-use cairn_core::threads::compaction::{self, ChildMark};
+use cairn_core_base::resource_support::values::{seed_tokens, SeedPolicy};
 use cairn_core_base::storage::{migrated_test_db, LocalDb};
+use cairn_core_base::threads::{compaction, compaction::ChildMark};
 
 use super::{
     append_journal, make_open_child_live, mark_done_child, thread_fixture, turn, write_intent, NOW,

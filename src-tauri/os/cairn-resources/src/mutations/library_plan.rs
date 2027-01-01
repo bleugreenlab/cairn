@@ -1,12 +1,13 @@
 mod definitions;
 use super::RequestedLayer;
+use cairn_common::contract::ChangeItem;
 use cairn_config::library::{LibraryKind, LibraryKindLayout};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::{
+use cairn_core::internal::runs::branch;
+use cairn_core_base::resource_support::values::{
     ResourceFileMutation, ResourceFilePlan, ResourceMutationFailure,
 };
-use cairn_core::internal::runs::branch;
 use cairn_core_base::run_context;
 use cairn_uri::CairnResource;
 use std::collections::BTreeMap;
@@ -461,7 +462,7 @@ pub(crate) async fn plan(
             }
         }
         Some(
-            cairn_core::internal::resource_support::values::ResourceStorePlan {
+            cairn_core_base::resource_support::values::ResourceStorePlan {
                 project_id,
                 sha: snapshot.sha().to_string(),
                 mutations: std::mem::take(&mut mutations),
@@ -982,7 +983,7 @@ mod tests {
             ],
         )]);
         let digest = |effects: &BTreeMap<usize, Vec<ResourceFileMutation>>| {
-            cairn_core::internal::resource_support::values::resource_file_effects_hash(effects).hash
+            cairn_core_base::resource_support::values::resource_file_effects_hash(effects).hash
         };
         let original = digest(&binding);
         binding.get_mut(&0).unwrap()[1].after =

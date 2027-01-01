@@ -1,8 +1,9 @@
 use super::super::build_failure;
 use cairn_attention::wakes::metrics::{self, payload, Actor};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_fleet::project_services::runs::ServiceRunRole;
 use cairn_fleet::project_services::ServiceOwner;
 use cairn_uri::CairnResource;

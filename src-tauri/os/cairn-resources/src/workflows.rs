@@ -7,7 +7,7 @@ use cairn_config::workflows::{self as config_workflows, FileWorkflow};
 use cairn_core::config::ConfigResult;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::append_project_read_notice;
+use cairn_core_base::resource_support::library_listing::append_project_read_notice;
 use cairn_uri::{build_project_workflow_uri, build_workflow_uri};
 
 fn scope_label(workflow: &FileWorkflow) -> &'static str {

@@ -1,10 +1,11 @@
 use super::super::{build_failure, payload_non_empty_str, target_resource_for_request};
 use cairn_common::authorization::AuthorityDecision;
+use cairn_common::contract::ChangeItem;
 use cairn_core::authorization::normalize;
 use cairn_core::authorization::prepare::Prepared;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_core_base::storage::LocalDb;
 use cairn_uri::{AttachmentRef, AttachmentScopeRef, CairnResource};
 

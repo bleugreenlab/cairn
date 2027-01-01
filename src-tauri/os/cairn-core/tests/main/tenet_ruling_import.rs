@@ -37,8 +37,8 @@ async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_ruling
     ruling_row(&staged, "table-only", "Only in the table", "accepted", 10).await;
     drop(staged);
 
-    let mut intents = cairn_core::threads::intent_import::IntentImportReport::default();
-    cairn_core::threads::intent_import::import_database(&db, &mut intents).await;
+    let mut intents = cairn_core_base::threads::intent_import::IntentImportReport::default();
+    cairn_core_base::threads::intent_import::import_database(&db, &mut intents).await;
     assert!(intents.errors.is_empty(), "{:?}", intents.errors);
     assert_eq!((intents.intents, intents.questions), (1, 1));
     let store = cairn_core_base::threads::store::open("retry-f")

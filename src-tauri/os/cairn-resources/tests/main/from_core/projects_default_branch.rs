@@ -1,5 +1,6 @@
+use cairn_common::contract::ChangeItem;
 use cairn_core::config::project_source::live_config_path;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::StoreLockClass;
 use cairn_core::projects::default_branch::testing::*;
 use cairn_core_base::storage::RowExt;

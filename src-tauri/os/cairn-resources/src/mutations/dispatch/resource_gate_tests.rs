@@ -633,7 +633,7 @@ fn issue_artifact_refusals_keep_the_written_relative_contract_link() {
             assert!(refusal.contains(spec.example), "{refusal}");
         }
         assert_eq!(
-            cairn_core::internal::resource_support::payload_keys::full_contract_ref(
+            cairn_core_base::resource_support::payload_keys::full_contract_ref(
                 &resource,
                 &change.target
             ),

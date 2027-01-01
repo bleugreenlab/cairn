@@ -93,7 +93,7 @@ pub struct ThreadMove {
     pub previous: Thread,
     pub thread: Thread,
     pub parents: Vec<Thread>,
-    pub took_former_address: Option<super::aliases::TakenAddress>,
+    pub took_former_address: Option<cairn_core_base::threads::aliases::TakenAddress>,
     pub flat_address_notice: Option<String>,
     pub handover: Handover,
     mooted: crate::authorization::prompts::MootedForwards,
@@ -194,7 +194,7 @@ pub async fn move_thread(
     input: MoveThread,
 ) -> Result<ThreadMove, CairnError> {
     validate_requested_name(&input)?;
-    let newest = super::headlines::newest(db, &input.id).await?;
+    let newest = cairn_core_base::threads::headlines::newest(db, &input.id).await?;
     let now = chrono::Utc::now().timestamp();
     let process_state = orch.process_state.clone();
     let mut committed = db
@@ -225,7 +225,7 @@ pub async fn preview_move(
     input: MoveThread,
 ) -> Result<String, CairnError> {
     validate_requested_name(&input)?;
-    let newest = super::headlines::newest(db, &input.id).await?;
+    let newest = cairn_core_base::threads::headlines::newest(db, &input.id).await?;
     let now = chrono::Utc::now().timestamp();
     let process_state = orch.process_state.clone();
     let preview = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -420,9 +420,14 @@ async fn move_conn(
             Some(parent) => format!("{}/{name}", thread_uri_conn(conn, parent).await?),
         }
     };
-    let took_former_address =
-        super::aliases::claim_name_conn(conn, &previous.project_id, target, &name, &previous.id)
-            .await?;
+    let took_former_address = cairn_core_base::threads::aliases::claim_name_conn(
+        conn,
+        &previous.project_id,
+        target,
+        &name,
+        &previous.id,
+    )
+    .await?;
     conn.execute(
         "UPDATE threads SET parent_thread_id = ?1, name = ?2, updated_at = unixepoch() WHERE id = ?3",
         params![target, name.as_str(), previous.id.as_str()],
@@ -437,7 +442,7 @@ async fn move_conn(
             error.into()
         }
     })?;
-    super::aliases::record_conn(
+    cairn_core_base::threads::aliases::record_conn(
         conn,
         &previous.project_id,
         previous.parent_thread_id.as_deref(),
@@ -544,7 +549,7 @@ async fn hand_cursor_conn(
     newest: i64,
     now: i64,
 ) -> DbResult<Option<i64>> {
-    let operator = super::headlines::OPERATOR_READER;
+    let operator = cairn_core_base::threads::headlines::OPERATOR_READER;
     let through = match from {
         None => {
             conn.query(
@@ -725,8 +730,8 @@ pub async fn deliver_move_notices(orch: &Orchestrator, db: &LocalDb, move_id: &s
     };
     let own = charter(thread_id.clone()).await;
     let section = match &handover.to {
-        Reader::Operator => super::reporting::top_level_section().to_string(),
-        Reader::Thread { uri, id } => super::reporting::child_section(
+        Reader::Operator => cairn_core_base::threads::reporting::top_level_section().to_string(),
+        Reader::Thread { uri, id } => cairn_core_base::threads::reporting::child_section(
             &handover.new_uri,
             uri,
             own.as_deref(),

@@ -5,7 +5,7 @@ use cairn_common::query::QueryParam;
 use cairn_common::read::{Affordance, BodyFormat};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::RenderedResource;
+use cairn_core_base::resource_support::values::RenderedResource;
 use cairn_uri::OutputOwner;
 use serde::{Deserialize, Serialize};
 
@@ -489,7 +489,8 @@ pub async fn patch_pins_as_operator(
     uri: &str,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::ChangeMode;
     let Some(cairn_uri::CairnResource::ExecutionOutput { .. }) = cairn_uri::parse_uri(uri)
         .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
     else {

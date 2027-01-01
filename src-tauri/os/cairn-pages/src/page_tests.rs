@@ -3,7 +3,7 @@ use crate::log::{list, record_retaining, truncate_detail, PageCall, DETAIL_MAX_B
 use crate::read::{envelope_or_error, gate_targets};
 use crate::testing::*;
 use crate::*;
-use cairn_core::internal::resource_support::bundle::compose;
+use cairn_core_base::resource_support::bundle::compose;
 use serde_json::{json, Value};
 #[test]
 fn the_entry_must_be_a_js_module_among_the_files() {

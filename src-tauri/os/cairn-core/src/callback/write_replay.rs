@@ -365,7 +365,7 @@ impl Refusal {
 pub async fn answer_file_replay(
     db: &LocalDb,
     call: &WriteCall,
-    changes: &[crate::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
 ) -> String {
     let refuse = |refusal: Refusal| {
         crate::callback::write_report::refused_delivery(changes, &refusal.message())
@@ -652,7 +652,10 @@ pub fn change_identity(input: &serde_json::Value, home_uri: &str) -> Option<serd
     let mut payload = serde_json::from_value::<ChangePayload>(input).ok()?;
     for item in &mut payload.changes {
         if let Some(resolved) =
-            crate::resource_support::home::resolve_home_relative_against(home_uri, &item.target)
+            cairn_core_base::resource_support::home::resolve_home_relative_against(
+                home_uri,
+                &item.target,
+            )
         {
             item.target = resolved;
         }
@@ -761,7 +764,7 @@ pub(crate) async fn complete_blocking_report(
     db: &LocalDb,
     run_id: &str,
     tool_use_id: &str,
-    blocking: crate::resource_support::blocking::BlockingResult,
+    blocking: cairn_core_base::resource_support::blocking::BlockingResult,
 ) -> Result<String, String> {
     let original = db
         .query_opt_text(
@@ -784,7 +787,7 @@ pub fn blocking_checkpoint_report(report: &str) -> Option<&str> {
 #[doc(hidden)]
 pub fn replace_blocking_payload(
     original: Option<&str>,
-    blocking: crate::resource_support::blocking::BlockingResult,
+    blocking: cairn_core_base::resource_support::blocking::BlockingResult,
 ) -> Result<String, String> {
     let original = original.and_then(blocking_checkpoint_report);
     let (mut report, suffix) = match original {
@@ -2046,7 +2049,7 @@ pub mod testing {
         db: &LocalDb,
         run_id: &str,
         tool_use_id: &str,
-        blocking: crate::resource_support::blocking::BlockingResult,
+        blocking: cairn_core_base::resource_support::blocking::BlockingResult,
     ) -> Result<String, String> {
         super::complete_blocking_report(db, run_id, tool_use_id, blocking).await
     }

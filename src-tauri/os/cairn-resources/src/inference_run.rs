@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_inference_host::inference_run::{self as run, RunStage, RunView};
 
 fn reject(uri: &str, params: &[QueryParam]) -> Option<String> {

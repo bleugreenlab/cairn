@@ -15,6 +15,14 @@ pub enum ChangeMode {
     Revert,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChangeItem {
+    pub target: String,
+    pub mode: ChangeMode,
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
+}
+
 impl ChangeMode {
     pub const ALL: &'static [ChangeMode] = &[
         ChangeMode::Create,

@@ -288,7 +288,7 @@ struct ChangePath {
 }
 
 fn change_item_paths(
-    item: &crate::callback::types::ChangeItem,
+    item: &cairn_common::contract::ChangeItem,
     residence: &Path,
 ) -> Vec<ChangePath> {
     use cairn_core_base::git::file_targets::{
@@ -344,7 +344,7 @@ fn change_item_paths(
 pub fn structured_change_refusal(
     config_dir: &Path,
     residence: &Path,
-    item: &crate::callback::types::ChangeItem,
+    item: &cairn_common::contract::ChangeItem,
 ) -> Option<String> {
     change_item_paths(item, residence)
         .iter()
@@ -355,7 +355,7 @@ pub fn structured_change_refusal(
 pub fn preview_read_refusal(
     deny: &[PathBuf],
     residence: &Path,
-    item: &crate::callback::types::ChangeItem,
+    item: &cairn_common::contract::ChangeItem,
 ) -> Option<String> {
     change_item_paths(item, residence)
         .iter()
@@ -378,7 +378,8 @@ mod tests {
 
     #[test]
     fn rebuild_writes_are_non_grantable_including_patch_envelopes() {
-        use crate::callback::types::{ChangeItem, ChangeMode};
+        use crate::callback::types::ChangeMode;
+        use cairn_common::contract::ChangeItem;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("override-home");
         let root = config.join("rebuilds");
@@ -436,7 +437,8 @@ mod tests {
 
     #[test]
     fn agys_folders_are_refused_in_every_home_and_ordinary_edits_are_not() {
-        use crate::callback::types::{ChangeItem, ChangeMode};
+        use crate::callback::types::ChangeMode;
+        use cairn_common::contract::ChangeItem;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("override-home");
         let job = config.join("scratch/job");

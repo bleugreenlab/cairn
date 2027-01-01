@@ -26,19 +26,20 @@ use super::progress::read_node_progress;
 use super::rebase::read_node_rebase;
 use super::symbols::{read_node_symbols, read_project_symbols};
 use cairn_common::read::BodyFormat;
-use cairn_core::internal::resource_support::affordance::affordance_for_kind;
-use cairn_core::internal::resource_support::affordance::affordance_from_spec;
-use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
-use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
-use cairn_core::internal::resource_support::paging::{
-    self, grep_offset_is_line_window, ReadLimits, RecordPage,
-};
-use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core::internal::resource_support::sql_values::{
+use cairn_core_base::resource_support::affordance::affordance_for_kind;
+use cairn_core_base::resource_support::affordance::affordance_from_spec;
+use cairn_core_base::resource_support::affordance::affordance_spec_for_kind;
+use cairn_core_base::resource_support::home::resolve_home_relative_resource_uri;
+use cairn_core_base::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::sql_values::{
     enter_query_only, escape_sql_text, render_sql_value, sql_value_to_json, DB_SQL_DEFAULT_LIMIT,
     DB_SQL_MAX_LIMIT,
 };
-use cairn_core::internal::resource_support::values::RenderedResource;
+use cairn_core_base::resource_support::values::RenderedResource;
+use cairn_core_base::resource_support::{
+    paging,
+    paging::{grep_offset_is_line_window, ReadLimits, RecordPage},
+};
 use cairn_core_base::storage::{AdHoc, AdHocRead, LocalDb, SLOW_AD_HOC_READ};
 use cairn_core_base::text_content::{readable_text, ReadableText};
 use cairn_fleet::handle::DispatchFleetExt as _;
@@ -318,7 +319,7 @@ fn parse_db_sql_projection_with(
     })
 }
 
-use cairn_core::internal::resource_support::sql_policy::validate_read_only_sql;
+use cairn_core_base::resource_support::sql_policy::validate_read_only_sql;
 
 async fn produce_schema_overview(
     db: &dyn SqlSource,
@@ -350,8 +351,8 @@ async fn produce_schema_overview(
     };
     let limit = match limits.parse_limit(
         params,
-        cairn_core::internal::resource_support::sql_schema::OVERVIEW_DEFAULT_TABLES,
-        Some(cairn_core::internal::resource_support::sql_schema::OVERVIEW_MAX_TABLES),
+        cairn_core_base::resource_support::sql_schema::OVERVIEW_DEFAULT_TABLES,
+        Some(cairn_core_base::resource_support::sql_schema::OVERVIEW_MAX_TABLES),
     ) {
         Ok(value) => value,
         Err(error) => return sql_read_failure(error, wants_json(params), affordance),
@@ -368,14 +369,14 @@ async fn produce_schema_overview(
             )
         }
     };
-    let overview_params = cairn_core::internal::resource_support::sql_schema::OverviewParams {
+    let overview_params = cairn_core_base::resource_support::sql_schema::OverviewParams {
         table: find_query_value(params, "table").map(str::to_string),
         offset,
         limit,
         described: resource == "cairn://db",
     };
     let overview = if json {
-        cairn_core::internal::resource_support::sql_schema::overview_document(
+        cairn_core_base::resource_support::sql_schema::overview_document(
             db,
             &overview_params,
             resource,
@@ -383,8 +384,7 @@ async fn produce_schema_overview(
         )
         .await
     } else {
-        cairn_core::internal::resource_support::sql_schema::render_overview(db, &overview_params)
-            .await
+        cairn_core_base::resource_support::sql_schema::render_overview(db, &overview_params).await
     };
     let overview = match overview {
         Ok(overview) => overview,
@@ -548,7 +548,7 @@ async fn produce_sql_resource(
             format!(
                 "{} Narrow it (an indexed predicate, a LIMIT) so it finishes between folds, or \
                  run it against a clone (docs/retention.md, \"Taking a census\").",
-                cairn_core::internal::resource_support::sql_values::maintenance_interruption(
+                cairn_core_base::resource_support::sql_values::maintenance_interruption(
                     elapsed,
                     attempts,
                     still_closed_after,
@@ -568,9 +568,7 @@ async fn sql_read_notes(
 ) -> Vec<String> {
     let mut notes = Vec::new();
     if let Some(retry) = &read.retried {
-        notes.push(
-            cairn_core::internal::resource_support::sql_values::maintenance_retry_note(retry),
-        );
+        notes.push(cairn_core_base::resource_support::sql_values::maintenance_retry_note(retry));
     }
     if read.elapsed < SLOW_AD_HOC_READ {
         return notes;
@@ -614,10 +612,8 @@ async fn query_plan(db: &dyn SqlSource, sql: &str) -> Option<Vec<String>> {
                 let (sql, scope) = (sql.clone(), scope.clone());
                 Box::pin(async move {
                     enter_query_only(conn).await;
-                    cairn_core::internal::resource_support::sql_values::query_plan(
-                        conn, &scope, &sql,
-                    )
-                    .await
+                    cairn_core_base::resource_support::sql_values::query_plan(conn, &scope, &sql)
+                        .await
                 })
             },
         )
@@ -654,7 +650,7 @@ fn slow_read_hint(
         );
     }
     plan?.iter().find_map(|detail| {
-        let scanned = cairn_core::internal::resource_support::sql_values::unindexed_scan(detail)?;
+        let scanned = cairn_core_base::resource_support::sql_values::unindexed_scan(detail)?;
         let table = scanned.split_whitespace().next()?;
         Some(format!(
             "It scans {table}; filter on an indexed column ({resource}?table={table} lists \
@@ -663,9 +659,9 @@ fn slow_read_hint(
     })
 }
 
-use cairn_core::internal::resource_support::sql_policy;
-use cairn_core::threads::db_store::ThreadStore;
-use cairn_core::threads::namespace::SqlSource;
+use cairn_core_base::resource_support::sql_policy;
+use cairn_core_base::threads::db_store::ThreadStore;
+use cairn_core_base::threads::namespace::SqlSource;
 
 pub(crate) mod typed_sql;
 
@@ -991,10 +987,9 @@ async fn thread_db_grant_overview(
         )
         .await
         .map_err(|error| error.to_string())?;
-    let grants =
-        cairn_core::threads::db_grants::live_on_thread(&orch.db.local, &project_id, &thread_id)
-            .await
-            .map_err(|error| error.to_string())?;
+    let grants = crate::thread_db_grants::live_on_thread(&orch.db.local, &project_id, &thread_id)
+        .await
+        .map_err(|error| error.to_string())?;
     thread_db_grant_documents(store, grants)
         .await
         .map_err(|error| error.to_string())
@@ -1002,7 +997,7 @@ async fn thread_db_grant_overview(
 
 async fn thread_db_grant_documents(
     store: &ThreadStore,
-    grants: Vec<cairn_core::threads::db_grants::DbGrant>,
+    grants: Vec<crate::thread_db_grants::DbGrant>,
 ) -> cairn_core_base::storage::DbResult<Vec<serde_json::Value>> {
     if grants.is_empty() {
         return Ok(Vec::new());
@@ -1058,7 +1053,7 @@ async fn produce_thread_db_schema_resource(
         Ok(db) => db,
         Err(error) => return RenderedResource::failed(error, affordance),
     };
-    match cairn_core::internal::resource_support::sql_schema::render_source(&db).await {
+    match cairn_core_base::resource_support::sql_schema::render_source(&db).await {
         Ok(source) => RenderedResource::line(BodyFormat::Text, source, affordance, None, None),
         Err(error) => RenderedResource::failed(
             format!("Failed to inspect database schema: {error}"),
@@ -1263,7 +1258,7 @@ async fn run_sql_projection(
             Box::pin(async move {
                 enter_query_only(conn).await;
                 let plan = if check_scan {
-                    cairn_core::internal::resource_support::sql_values::guard_scan(
+                    cairn_core_base::resource_support::sql_values::guard_scan(
                         conn,
                         &scope,
                         &sql,
@@ -2774,7 +2769,7 @@ async fn grep_chat_transcript(
     resource: &CairnResource,
     params: &[QueryParam],
     payload: &cairn_mcp::handlers::search::GrepPayload,
-) -> Option<Result<cairn_core::internal::resource_support::values::GrepWindow, String>> {
+) -> Option<Result<cairn_core_base::resource_support::values::GrepWindow, String>> {
     if !matches!(
         resource,
         CairnResource::NodeChat { .. }
@@ -6212,7 +6207,7 @@ mod tests {
         let main = std::sync::Arc::new(
             cairn_core_base::storage::migrated_test_db("grant-overview.db").await,
         );
-        let db = cairn_core::threads::testing::seed_record(&main, "thread").await;
+        let db = cairn_core_base::threads::testing::seed_record(&main, "thread").await;
         db.execute_script(
             "CREATE TABLE notes(id INTEGER PRIMARY KEY);
              CREATE TABLE dropped(id INTEGER PRIMARY KEY);
@@ -6228,7 +6223,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let grant = cairn_core::threads::db_grants::DbGrant {
+        let grant = crate::thread_db_grants::DbGrant {
             id: "g".into(),
             thread_id: "thread".into(),
             issue_id: "issue".into(),
@@ -7240,7 +7235,7 @@ line2', X'0001020AFF', 2.5),
 
     #[test]
     fn a_retried_reads_note_says_what_the_fold_cost() {
-        let note = cairn_core::internal::resource_support::sql_values::maintenance_retry_note(
+        let note = cairn_core_base::resource_support::sql_values::maintenance_retry_note(
             &cairn_core_base::storage::MaintenanceRetry {
                 interrupted_after: std::time::Duration::from_millis(41_700),
                 added: std::time::Duration::from_secs(43),

@@ -390,8 +390,7 @@ fn a_drifted_floor_is_refused_until_the_executor_re_measures_it() {
             observed_at_unix_ms: 1,
         }],
     };
-    let mut desktop =
-        cairn_core::internal::resource_support::executors::testing::attached_machine("local", true);
+    let mut desktop = cairn_fleet::testing::executors::attached_machine("local", true);
     let capabilities = &mut std::sync::Arc::make_mut(&mut desktop.advertisement).capabilities;
     capabilities.os = "macos".into();
     capabilities.containment = Some(floor("before the mount", "after the mount"));

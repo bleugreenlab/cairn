@@ -1,9 +1,10 @@
 use super::super::{build_failure, payload_str};
 use cairn_common::authorization::AuthorityRequest;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::inference::{adopt, write_inventory, Authoring, Removals};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_db::storage::RowExt as _;
 use cairn_fleet::models::records as inference_records;
 use cairn_fleet::models::{self, PinTarget};

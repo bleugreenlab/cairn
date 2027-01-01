@@ -168,10 +168,6 @@ pub mod notify {
 pub mod orchestrator {
     pub use crate::orchestrator::settings::sandbox_deny_read_paths;
     pub use crate::orchestrator::*;
-
-    pub fn announce_stored_status(projection: &str, project_id: &str) {
-        crate::orchestrator::stored_status_announcements::announce(projection, project_id);
-    }
 }
 
 pub mod inference_port {

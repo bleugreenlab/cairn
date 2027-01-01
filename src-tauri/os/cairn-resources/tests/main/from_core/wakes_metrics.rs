@@ -306,7 +306,8 @@ async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
 
 #[tokio::test]
 async fn a_services_push_follows_its_owner_by_id_not_by_name() {
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::ChangeMode;
     use cairn_fleet::project_services::runs::{ServiceRun, ServiceRunRole};
     use cairn_fleet::project_services::ServiceOwner;
 
@@ -405,8 +406,9 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
 
 #[tokio::test]
 async fn only_the_desktop_operator_writes_without_a_run() {
+    use cairn_common::contract::ChangeItem;
     use cairn_common::protocol::DispatchOrigin;
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+    use cairn_core::internal::callback::types::ChangeMode;
 
     let (orch, db) = fixture("metrics-operator.db").await;
     let as_origin = |origin: Option<DispatchOrigin>| {

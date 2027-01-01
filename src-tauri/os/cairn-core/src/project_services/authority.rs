@@ -1,6 +1,6 @@
 use crate::orchestrator::Orchestrator;
-use crate::resource_support::home::resolve_home_relative_against;
 use cairn_common::protocol::CallbackRequest;
+use cairn_core_base::resource_support::home::resolve_home_relative_against;
 use cairn_fleet::project_services::authority;
 use cairn_fleet::project_services::runs::ServiceRun;
 

@@ -1,7 +1,7 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Listed};
 use std::path::{Path, PathBuf};
 
-use cairn_core::internal::resource_support::library_listing::render_collection;
+use cairn_core_base::resource_support::library_listing::render_collection;
 
 use cairn_config::skills as config_skills;
 use cairn_config::skills::FileSkill;

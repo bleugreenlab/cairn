@@ -1,9 +1,10 @@
 use cairn_common::query::QueryParam;
-use cairn_core::internal::resource_support::paging::{
-    record_end, sql_limit, sql_offset, ReadLimits, RecordPage,
-};
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core_base::{
+    resource_support::paging::{record_end, sql_offset, ReadLimits, RecordPage},
+    storage::sql_limit,
+};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 

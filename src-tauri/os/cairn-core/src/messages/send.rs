@@ -796,9 +796,10 @@ async fn resolve_cc_entry(
     request: &McpCallbackRequest,
     entry: &str,
 ) -> Result<DirectAddress, String> {
-    let uri =
-        crate::resource_support::home::resolve_home_relative_resource_uri(&orch.db, request, entry)
-            .await?;
+    let uri = cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
+        &orch.db, request, entry,
+    )
+    .await?;
     let resource =
         cairn_uri::parse_uri(&uri).ok_or_else(|| "is not a cairn:// address".to_string())?;
     let resource = cairn_uri::delegate_thread_descendant(resource)?;

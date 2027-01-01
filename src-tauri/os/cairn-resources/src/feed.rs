@@ -1,7 +1,7 @@
 use super::common::NodeCoordinate;
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::{
     FeedHome, FeedHomeKind, FeedPage, LocalDb, FEED_PAGE_DEFAULT, FEED_PAGE_MAX,
 };
@@ -125,7 +125,7 @@ async fn render_markdown(db: &LocalDb, uri: &str, page: &FeedPage) -> String {
         return format!("# Feed\n\n`{uri}`\n\n{}\n", header(0, 0));
     };
     let context =
-        cairn_core::internal::resource_support::posts::PostContext::resolve(db, &page.posts).await;
+        cairn_core_base::resource_support::posts::PostContext::resolve(db, &page.posts).await;
     let skip = if page.remaining > 0 {
         skip_instruction(uri, page.posts.len() as i64 + page.remaining)
     } else {
@@ -137,10 +137,10 @@ async fn render_markdown(db: &LocalDb, uri: &str, page: &FeedPage) -> String {
         page.posts
             .iter()
             .map(
-                |post| cairn_core::internal::resource_support::posts::render_post(
+                |post| cairn_core_base::resource_support::posts::render_post(
                     post,
                     &context,
-                    cairn_core::internal::resource_support::posts::PostForm::Read
+                    cairn_core_base::resource_support::posts::PostForm::Read
                 )
             )
             .collect::<Vec<_>>()

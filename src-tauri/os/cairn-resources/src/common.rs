@@ -1,6 +1,6 @@
-use cairn_core::internal::resource_support::affordance::{action_spec, filter_specs, link_specs};
 use cairn_core::internal::resource_support::node_owner::node_job_not_found_message;
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::affordance::{action_spec, filter_specs, link_specs};
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_db::storage::address_lookup;
 use cairn_db::turso::params;
 
@@ -295,7 +295,7 @@ fn artifact_affordance_with_schema(
     schema: &serde_json::Value,
 ) -> Option<String> {
     artifact_affordance_spec_with_schema(kind, addressed_name, borrowed_from, schema, None)
-        .map(|spec| cairn_core::internal::resource_support::affordance::render_affordance(&spec))
+        .map(|spec| cairn_core_base::resource_support::affordance::render_affordance(&spec))
 }
 
 fn schema_type_label(json_type: &str) -> &'static str {
@@ -720,11 +720,11 @@ pub(super) fn parse_optional_usize_param(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::resource_support::affordance::{
+    use cairn_core_base::resource_support::affordance::{
         affordance_for_kind, affordance_from_spec, affordance_spec_for_kind,
         pointer_affordance_block,
     };
-    use cairn_core::internal::resource_support::home::{
+    use cairn_core_base::resource_support::home::{
         resolve_home_relative_against, resolve_home_suffix,
     };
 

@@ -28,7 +28,7 @@ use cairn_common::identity::PrincipalRef;
 use cairn_core::internal::orchestrator::account_events::{
     CredentialEvent, CredentialEventKind, FailedSignIn,
 };
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_models::subscription::{PendingSignIn, SignInFailureKind};
 
 const INDEX: &[(&str, &str)] = &[
@@ -2352,7 +2352,7 @@ pub(crate) fn usage_history_query(
 pub(crate) fn render_usage_history(
     query: &UsageHistoryQuery,
     rows: &[cairn_db::storage::usage_readings::UsageWindowReadingRow],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
 ) -> String {
     let shown_per_window = limits.limit(None, USAGE_HISTORY_ROWS_SHOWN, None);
     if query.json {
@@ -2444,7 +2444,7 @@ pub(crate) fn render_usage_history(
 pub(crate) fn render_usage(
     facet: &dyn Models,
     params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
 ) -> Result<String, String> {
     const URI: &str = "cairn://models/usage";
     if let Some(key) = ["window", "format"]

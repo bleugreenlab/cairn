@@ -1,8 +1,9 @@
 use super::super::build_failure;
+use cairn_common::contract::ChangeItem;
 use cairn_core::authorization::revoke::{check_holder, Revoker};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(
@@ -15,7 +16,7 @@ pub(super) async fn dispatch(
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
         (CairnResource::Grant { id }, ChangeMode::Patch) => {
-            let stored_id = cairn_core::internal::resource_support::grants::stored_grant_id(id);
+            let stored_id = cairn_core_base::resource_support::grants::stored_grant_id(id);
             let payload = item
                 .payload
                 .as_ref()

@@ -1996,7 +1996,7 @@ async fn unavailable_managed_claude_profile_falls_back_to_anthropic_api_key() {
 #[tokio::test(flavor = "current_thread")]
 async fn standing_thread_sessions_do_not_receive_provider_goal_objectives() {
     let db = Arc::new(migrated_db().await);
-    let fixture = cairn_core::threads::testing::seed_thread_session(&db).await;
+    let fixture = cairn_core_base::threads::testing::seed_thread_session(&db).await;
     db.execute_script(format!(
             "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
                VALUES('thread-session', '{}', 'Codex', 'open', 1, 1, 1);
@@ -2018,7 +2018,7 @@ async fn standing_thread_sessions_do_not_receive_provider_goal_objectives() {
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration() {
     let db = Arc::new(migrated_db().await);
-    let fixture = cairn_core::threads::testing::seed_thread_session(&db).await;
+    let fixture = cairn_core_base::threads::testing::seed_thread_session(&db).await;
     let project = tempdir().unwrap();
     cairn_core::config::trust_for_test(project.path(), "project");
     std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
@@ -3415,7 +3415,7 @@ async fn injected_channels(db: &LocalDb, job_id: &str) -> InjectedChannels {
 #[tokio::test]
 async fn thread_jobs_inject_and_list_no_channel() {
     let db = migrated_db().await;
-    let fixture = cairn_core::threads::testing::seed_thread_session(&db).await;
+    let fixture = cairn_core_base::threads::testing::seed_thread_session(&db).await;
     db.execute_script(
         "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
              VALUES('thread-session', 'thread-session-job', 'claude', 'open', 1, 1, 1);
@@ -3506,7 +3506,7 @@ async fn issue_jobs_inject_and_list_their_issue_and_project_channels() {
     assert_eq!(contents_of(&pending), ["project note", "issue note"]);
     assert_eq!(contents_of(&pending), contents_of(&injected));
 
-    let fixture = cairn_core::threads::testing::seed_thread_session(&db).await;
+    let fixture = cairn_core_base::threads::testing::seed_thread_session(&db).await;
     assert_eq!(
         injected_channels(&db, fixture.child_issue_job_id).await,
         InjectedChannels::Issue {

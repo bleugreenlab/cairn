@@ -1,4 +1,4 @@
-use cairn_core::internal::resource_support::values::seed_tokens;
+use cairn_core_base::resource_support::values::seed_tokens;
 
 use super::recent::block_text;
 use crate::transcript::TurnBlock;
@@ -9,7 +9,7 @@ const NO_HISTORY_NOTICE: &str =
     "_Nothing has been compacted yet; the whole session so far is below._";
 
 pub(super) fn render_era_section(
-    eras: &[cairn_core::threads::eras::ThreadEra],
+    eras: &[cairn_core_base::threads::eras::ThreadEra],
     inline: usize,
     chat_uri: &str,
 ) -> String {

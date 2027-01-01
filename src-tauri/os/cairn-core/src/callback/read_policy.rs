@@ -18,7 +18,8 @@ pub fn is_run_less_readable(target: &str) -> bool {
 }
 
 pub fn is_cairn_resource_target(target: &str) -> bool {
-    target.starts_with("cairn://") || crate::resource_support::home::is_home_relative_target(target)
+    target.starts_with("cairn://")
+        || cairn_core_base::resource_support::home::is_home_relative_target(target)
 }
 
 #[cfg(test)]

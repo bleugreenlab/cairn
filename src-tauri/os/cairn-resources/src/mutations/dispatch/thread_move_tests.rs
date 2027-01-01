@@ -140,7 +140,7 @@ async fn a_move_keeps_the_threads_identity_and_bumps_all_three_rows() {
         "its issues stay its own"
     );
     let store =
-        cairn_core::threads::db_store::ThreadStore::open(&tree.orch.db.local, &tree.child_id)
+        cairn_core_base::threads::db_store::ThreadStore::open(&tree.orch.db.local, &tree.child_id)
             .await
             .unwrap();
     assert_eq!(
@@ -463,10 +463,12 @@ async fn the_former_address_after_a_move_resolves_with_the_moved_line() {
     as_operator(orch, &patch(CHILD, json!({"parent": null})))
         .await
         .unwrap();
-    let (canonical, adjustment) =
-        cairn_core::threads::aliases::canonical_target(&orch.db, &format!("{CHILD}/questions"))
-            .await
-            .expect("the former address resolves");
+    let (canonical, adjustment) = cairn_core_base::threads::aliases::canonical_target(
+        &orch.db,
+        &format!("{CHILD}/questions"),
+    )
+    .await
+    .expect("the former address resolves");
     assert_eq!(canonical, "cairn://p/cairn/t/latency/questions");
     assert!(
         adjustment.reason.starts_with("the thread moved"),

@@ -1,6 +1,7 @@
-use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceTargetHash;
+use cairn_core_base::resource_support::values::ResourceTargetHash;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_mcp::handlers::skills_resources;
@@ -69,7 +70,7 @@ pub(crate) async fn hash_resource_target(
     request: &McpCallbackRequest,
     item: &ChangeItem,
 ) -> Result<ResourceTargetHash, String> {
-    let target = cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+    let target = cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
         &orch.db,
         request,
         &item.target,

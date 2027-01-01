@@ -15,7 +15,7 @@ use cairn_core_base::run_context::project_id_by_key;
 use cairn_core::internal::execution::check_evidence::{
     reconcile_evidence, EvidenceClass, EvidenceInputs, EvidenceReconciliation,
 };
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;

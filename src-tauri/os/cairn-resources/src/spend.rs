@@ -4,7 +4,7 @@ use cairn_analytics::{Bucket, Scope, SpendByThread, SpendNode, SpendNodeKind, Ti
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 
 const URI: &str = "cairn://models/spend";
 const KEYS: &[&str] = &["by", "window", "thread", "project", "format"];

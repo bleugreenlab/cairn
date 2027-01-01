@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::data::{output_name, validate, validate_page_name, DEFAULT_ENTRY, PAGE_ARTIFACT_TYPE};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::bundle::compose;
+use cairn_core_base::resource_support::bundle::compose;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

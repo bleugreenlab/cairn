@@ -5,7 +5,7 @@ use tokio::sync::OnceCell;
 
 pub(crate) const THREAD_ROW_KIND: &str = "thread_row";
 
-pub(crate) use cairn_core::internal::resource_support::search_sql::THREAD_ROWS_REFUSAL;
+pub(crate) use cairn_core_base::resource_support::search_sql::THREAD_ROWS_REFUSAL;
 
 pub(crate) const FILE_KIND: &str = "file";
 

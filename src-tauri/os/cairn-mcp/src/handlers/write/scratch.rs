@@ -1,6 +1,7 @@
 use super::types::{mode_name, AppliedChange, TargetHash};
+use cairn_common::contract::ChangeItem;
 use cairn_common::executor_paths::parse_node_scratch_target;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::node_scratch::{
     owner::{self, NodeScratch},
     put::{

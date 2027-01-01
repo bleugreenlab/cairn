@@ -1,15 +1,16 @@
 use super::super::build_failure;
 use crate::previews::resolve_target;
 use base64::Engine;
+use cairn_common::contract::ChangeItem;
 use cairn_common::contract::{PREVIEW_LIVE_RETIRED, PREVIEW_RETIRED_KEYS};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::previews::screenshots::{self, Gallery, NewScreenshot, PublishMode, Viewport};
 use cairn_core_base::attachments::{
     resolve_attachment, store_attachment_bytes, AttachmentKind, AttachmentProvenance,
     AttachmentScope,
 };
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::{AttachmentRef, AttachmentScopeRef, CairnResource, ResourceKind};
 use std::fmt::Write as _;
 

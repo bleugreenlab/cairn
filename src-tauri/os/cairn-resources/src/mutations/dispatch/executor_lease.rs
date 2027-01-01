@@ -1,8 +1,9 @@
 use super::super::build_failure;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::leases::unquiet;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_db::storage::executor_leases::{CapacityReservation, LeaseState, ReleaseCause};
 use cairn_fleet::drain_projection::LeaseView;
 #[cfg(test)]

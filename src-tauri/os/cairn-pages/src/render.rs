@@ -9,7 +9,7 @@ use super::read::{is_page_read, PageReader};
 use super::store::{list_owner_pages, load_page, PageAddress, PageOwner, PageRow};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::LocalDb;
 
 const INDEX_DEFAULT_LIMIT: usize = 50;

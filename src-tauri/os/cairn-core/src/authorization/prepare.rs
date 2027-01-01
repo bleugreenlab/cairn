@@ -1,7 +1,8 @@
 use cairn_common::authorization::AuthorityRequest;
 
-use crate::callback::types::{ChangeItem, McpCallbackRequest};
+use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
+use cairn_common::contract::ChangeItem;
 
 // WHY: short-lived, one per batch item and almost always the request variant;
 // boxing would allocate per item to shrink a refusal.

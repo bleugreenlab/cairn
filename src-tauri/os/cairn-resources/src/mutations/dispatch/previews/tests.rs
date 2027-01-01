@@ -1,7 +1,7 @@
 use super::super::gate_resource_change;
 use super::*;
-use cairn_core::internal::resource_support::home::resolve_change_target_against_home;
 use cairn_core_base::db::DbState;
+use cairn_core_base::resource_support::home::resolve_change_target_against_home;
 use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use serde_json::{json, Value};

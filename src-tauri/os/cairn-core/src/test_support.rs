@@ -58,4 +58,4 @@ fn git_cannot_discover_a_repository_above_the_seal() {
     );
 }
 
-pub(crate) use crate::threads::testing::seed_thread_session;
+pub(crate) use cairn_core_base::threads::testing::seed_thread_session;

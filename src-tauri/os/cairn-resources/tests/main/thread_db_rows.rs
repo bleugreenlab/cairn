@@ -1191,7 +1191,7 @@ async fn a_rows_short_block_names_the_address_that_returns_its_full_block() {
     let spec = short.spec.as_ref().unwrap();
     assert_eq!(
         full.block,
-        cairn_core::internal::resource_support::affordance::render_affordance(spec)
+        cairn_core_base::resource_support::affordance::render_affordance(spec)
     );
     eprintln!(
         "thread-db row (schema-expanded): short {} bytes, full {} bytes",
@@ -1299,7 +1299,7 @@ async fn read_through(fixture: &Fixture, id: i64) {
 }
 
 async fn live_ids(fixture: &Fixture) -> Vec<i64> {
-    cairn_core::threads::db_store::ThreadStore::open(&fixture._db, &thread_id(fixture))
+    cairn_core_base::threads::db_store::ThreadStore::open(&fixture._db, &thread_id(fixture))
         .await
         .unwrap()
         .query_all(
@@ -1312,7 +1312,7 @@ async fn live_ids(fixture: &Fixture) -> Vec<i64> {
 }
 
 async fn store_text(fixture: &Fixture, sql: &str) -> String {
-    cairn_core::threads::db_store::ThreadStore::open(&fixture._db, &thread_id(fixture))
+    cairn_core_base::threads::db_store::ThreadStore::open(&fixture._db, &thread_id(fixture))
         .await
         .unwrap()
         .query_opt_text(sql, ())

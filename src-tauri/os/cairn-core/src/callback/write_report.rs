@@ -1,9 +1,10 @@
 use super::target::{target_family, TargetFamily};
-use crate::callback::types::{ChangeItem, ChangeMode};
-use crate::resource_support::blocking::BlockingResult;
-use crate::resource_support::values::ResourceAppliedChange;
-use crate::resource_support::values::ResourceMutationFailure;
-use crate::resource_support::values::ResourceTargetHash;
+use crate::callback::types::ChangeMode;
+use cairn_common::contract::ChangeItem;
+use cairn_core_base::resource_support::blocking::BlockingResult;
+use cairn_core_base::resource_support::values::ResourceAppliedChange;
+use cairn_core_base::resource_support::values::ResourceMutationFailure;
+use cairn_core_base::resource_support::values::ResourceTargetHash;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -223,7 +224,7 @@ pub fn build_failure(
 }
 
 pub fn report_unreported_items(
-    changes: &[crate::callback::types::ChangeItem],
+    changes: &[cairn_common::contract::ChangeItem],
     applied: &[AppliedChange],
     failures: &mut Vec<ChangeFailure>,
     reason: &str,
@@ -239,7 +240,7 @@ pub fn report_unreported_items(
     failures.sort_by_key(|failure| failure.index);
 }
 
-pub fn refused_delivery(changes: &[crate::callback::types::ChangeItem], message: &str) -> String {
+pub fn refused_delivery(changes: &[cairn_common::contract::ChangeItem], message: &str) -> String {
     let mut failures = Vec::new();
     report_unreported_items(changes, &[], &mut failures, message);
     serde_json::to_string(&empty_change_report(

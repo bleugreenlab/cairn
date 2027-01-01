@@ -1,4 +1,4 @@
-use cairn_core::threads::compaction::{ChildMark, EntrySource, TocEntry};
+use cairn_core_base::threads::compaction::{ChildMark, EntrySource, TocEntry};
 
 use super::mentions::Mentions;
 use crate::transcript::TurnBlock;

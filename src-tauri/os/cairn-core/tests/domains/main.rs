@@ -49,7 +49,6 @@ mod projects;
 #[cfg(target_os = "macos")]
 mod rebuilds;
 mod resource_notices;
-mod resource_support;
 mod responses;
 mod routes;
 mod runtime;

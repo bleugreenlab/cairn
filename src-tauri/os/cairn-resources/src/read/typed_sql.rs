@@ -1,13 +1,13 @@
 use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::sql_policy;
-use cairn_core::internal::resource_support::sql_values::{
+use cairn_core_base::resource_support::sql_policy;
+use cairn_core_base::resource_support::sql_values::{
     maintenance_interruption, maintenance_retry_note, read_sql_rows_window, TypedSqlError,
     TypedSqlErrorKind, TypedSqlRead, TypedSqlRows,
 };
-use cairn_core::threads::namespace::SqlSource;
 use cairn_core_base::storage::DbError;
+use cairn_core_base::threads::namespace::SqlSource;
 use cairn_uri::CairnResource;
 
 const DATABASE_TARGETS: &str =
@@ -119,7 +119,7 @@ pub(crate) async fn read_typed_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::resource_support::sql_values::{
+    use cairn_core_base::resource_support::sql_values::{
         SqlRowsCut, JS_SQL_ROW_LIMIT, TYPED_SQL_MAX_BYTES,
     };
     use cairn_db::turso::Value;

@@ -1,7 +1,7 @@
 use cairn_common::query::QueryParam;
 use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core_base::storage::LocalDb;
 use cairn_tenets::{
     Placement, RevisionState, TenetFilter, TenetPlace, TenetRevision, TenetStatus, TenetTree,
@@ -502,9 +502,7 @@ pub(crate) async fn collection_page(
             out.push('\n');
         }
         out.push_str(&summary(view));
-        unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
-            &out,
-        ));
+        unit_ends.push(cairn_core_base::resource_support::paging::record_end(&out));
     }
     Ok(page(out, Some(unit_ends)))
 }

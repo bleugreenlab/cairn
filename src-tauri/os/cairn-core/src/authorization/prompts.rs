@@ -5,8 +5,8 @@ use cairn_core_base::run_context;
 
 use crate::models::TurnYieldReason;
 use crate::orchestrator::Orchestrator;
-pub use crate::resource_support::values::{AnsweredPrompt, QuestionsOutcome};
 use cairn_common::ids;
+use cairn_core_base::resource_support::values::{AnsweredPrompt, QuestionsOutcome};
 use cairn_core_base::storage::{DbError, DbResult, RowExt};
 use cairn_db::turso::params;
 use serde::Deserialize;
@@ -2372,9 +2372,9 @@ async fn resume_answered_question(
                 &resume.run_id,
                 session_id,
                 tool_use_id,
-                crate::resource_support::blocking::BlockingResult::from(QuestionsOutcome::from(
-                    answered.clone(),
-                )),
+                cairn_core_base::resource_support::blocking::BlockingResult::from(
+                    QuestionsOutcome::from(answered.clone()),
+                ),
                 false,
                 now,
                 resume.predecessor_turn_id.as_deref(),
@@ -2442,7 +2442,7 @@ pub async fn get_question(
     uri: Option<&str>,
     prompt_id: Option<&str>,
 ) -> Result<Value, String> {
-    use crate::resource_support::values::QuestionRef;
+    use cairn_core_base::resource_support::values::QuestionRef;
     let reference = match (uri, prompt_id) {
         (Some(uri), None) => QuestionRef::Uri(uri),
         (None, Some(prompt_id)) => QuestionRef::Prompt(prompt_id),

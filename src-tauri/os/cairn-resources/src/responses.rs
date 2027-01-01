@@ -2,7 +2,7 @@ use crate::library_scope::LibraryScope;
 use cairn_core::config::{responses as cfg, ConfigResult};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::library_listing::append_project_read_notice;
+use cairn_core_base::resource_support::library_listing::append_project_read_notice;
 use cairn_uri::*;
 use std::collections::BTreeMap;
 async fn history_scope(o: &Orchestrator, project: Option<&str>) -> Result<String, String> {

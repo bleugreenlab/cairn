@@ -1,8 +1,11 @@
 use cairn_common::query::QueryParam;
 
-use cairn_core::internal::resource_support::paging::ReadLimits;
-use cairn_core::threads::headlines::{self, HeadlineFilter, MergedHeadline, MergedHeadlines};
+use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::LocalDb;
+use cairn_core_base::threads::{
+    headlines,
+    headlines::{HeadlineFilter, MergedHeadline, MergedHeadlines},
+};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;

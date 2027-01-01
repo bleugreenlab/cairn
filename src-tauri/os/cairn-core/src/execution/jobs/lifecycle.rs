@@ -1,10 +1,10 @@
 use super::speech::{ResumeMessage, Speaker, SpokenPrompt};
 use super::*;
 
-use crate::resource_support::values::VerbatimTurns;
 use crate::sessions::queries::RotationReason;
-use crate::threads::compaction::CompactionTrigger;
 use crate::threads::ThreadCompaction;
+use cairn_core_base::resource_support::values::VerbatimTurns;
+use cairn_core_base::threads::compaction::CompactionTrigger;
 use cairn_models::continuation::{
     decide_continue_action, prefix_cache_reading, price_cold_rebuild, prompt_cache_horizon_secs,
     reseed_step, window_pressure_reached, CacheDecision, ColdCause, ColdRebuild, ContinueAction,
@@ -3016,7 +3016,7 @@ pub(crate) fn compose_replacement_reseed(
         owning_db,
         job_id,
         predecessor,
-        crate::resource_support::values::ReplacementBoundary::Before {
+        cairn_core_base::resource_support::values::ReplacementBoundary::Before {
             event_id: event_id.to_string(),
             item_ordinal,
             cut_at,
@@ -3029,7 +3029,7 @@ pub(crate) fn compose_replacement_seed_at(
     owning_db: &Arc<LocalDb>,
     job_id: &str,
     predecessor: &Session,
-    boundary: crate::resource_support::values::ReplacementBoundary,
+    boundary: cairn_core_base::resource_support::values::ReplacementBoundary,
 ) -> Result<String, String> {
     let job = run_db(load_job(
         owning_db.clone(),
@@ -3038,7 +3038,7 @@ pub(crate) fn compose_replacement_seed_at(
     ))?;
     let thread = thread_compaction_capability(owning_db, job_id).is_enabled();
     let policy = seed_policy_for_job(orch, owning_db, &job);
-    let cut = crate::resource_support::values::ReplacementCut { boundary, thread };
+    let cut = cairn_core_base::resource_support::values::ReplacementCut { boundary, thread };
     let now = orch.services.clock.now();
     let body = {
         let db = owning_db.clone();
@@ -4980,7 +4980,9 @@ fn continue_job_launch_locked_inner(
                 &owning_db,
                 job_id,
                 &session,
-                crate::resource_support::values::ReplacementBoundary::ActiveTip { revision },
+                cairn_core_base::resource_support::values::ReplacementBoundary::ActiveTip {
+                    revision,
+                },
             )?;
             let launching_turn = precreated_turn_id
                 .as_deref()
@@ -6894,7 +6896,7 @@ pub fn rebuild_cause_line(cause: RebuildCause, seed: &str, verbatim: &VerbatimTu
             approx_tokens(window),
             threshold * 100.0,
             approx_tokens(used),
-            approx_tokens(crate::resource_support::values::seed_tokens(seed) as i64),
+            approx_tokens(cairn_core_base::resource_support::values::seed_tokens(seed) as i64),
         ),
         RebuildCause::HandoffReady { used, window } => format!(
             "the last request filled {}% of the {}-token context window and a handoff was ready, \
@@ -6902,7 +6904,7 @@ pub fn rebuild_cause_line(cause: RebuildCause, seed: &str, verbatim: &VerbatimTu
             used * 100 / window.max(1),
             approx_tokens(window),
             approx_tokens(used),
-            approx_tokens(crate::resource_support::values::seed_tokens(seed) as i64),
+            approx_tokens(cairn_core_base::resource_support::values::seed_tokens(seed) as i64),
         ),
         RebuildCause::PromptChanged => {
             "your instructions changed after this conversation opened, and Antigravity keeps the \
@@ -7107,7 +7109,7 @@ pub fn attempt_session_reseed(
             };
 
             let seed_tokens =
-                crate::resource_support::values::seed_tokens(composed.framed()) as i64;
+                cairn_core_base::resource_support::values::seed_tokens(composed.framed()) as i64;
             if window_pressure_reached(Some((seed_tokens, window)), threshold) {
                 refuse_window_rotation(
                     orch,
@@ -7413,12 +7415,12 @@ fn latest_run_for_session(owning_db: &Arc<LocalDb>, session_id: &str) -> Option<
 
 enum ComposedReseed {
     Thread {
-        seed: Box<crate::resource_support::values::ThreadSeed>,
+        seed: Box<cairn_core_base::resource_support::values::ThreadSeed>,
         idle_secs: Option<i64>,
         framed: String,
     },
     Node {
-        seed: crate::resource_support::values::NodeSeed,
+        seed: cairn_core_base::resource_support::values::NodeSeed,
         framed: String,
     },
 }
@@ -8180,7 +8182,7 @@ fn compose_thread_seed_blocking(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
-) -> Result<crate::resource_support::values::ThreadSeed, String> {
+) -> Result<cairn_core_base::resource_support::values::ThreadSeed, String> {
     let db = owning_db.clone();
     let job_id = job.id.clone();
     let now = orch.services.clock.now();
@@ -8207,7 +8209,7 @@ fn seed_policy_for_job(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
-) -> crate::resource_support::values::SeedPolicy {
+) -> cairn_core_base::resource_support::values::SeedPolicy {
     let settings = orch.get_settings();
     let snapshot_policy = match (job.execution_id.clone(), job.agent_config_id.clone()) {
         (Some(execution_id), Some(agent_config_id)) => run_db({
@@ -8223,7 +8225,7 @@ fn seed_policy_for_job(
         .flatten(),
         _ => None,
     };
-    crate::resource_support::values::SeedPolicy {
+    cairn_core_base::resource_support::values::SeedPolicy {
         budget_tokens: snapshot_policy
             .and_then(|(budget, _)| (budget > 0).then_some(budget))
             .unwrap_or(settings.seed_budget_tokens)
@@ -8359,7 +8361,7 @@ fn attempt_thread_compaction(
 }
 
 struct DecidedCompaction {
-    seed: crate::resource_support::values::ThreadSeed,
+    seed: cairn_core_base::resource_support::values::ThreadSeed,
     framed: String,
     trigger: CompactionTrigger,
     occupancy: Option<(i64, i64)>,
@@ -8384,7 +8386,7 @@ fn apply_thread_compaction(
     let seed_bytes = framed.len() as i64;
     let first_minted_seq = seed.eras_through_seq.unwrap_or(0) + 1;
     let minted_count = seed.minted_eras.len();
-    let applied = crate::threads::compaction::AppliedCompaction {
+    let applied = cairn_core_base::threads::compaction::AppliedCompaction {
         trigger,
         source_session_id: seed.source_session_id,
         entries: seed.entries,
@@ -8406,7 +8408,7 @@ fn apply_thread_compaction(
         let db = owning_db.clone();
         let job_id = job.id.clone();
         async move {
-            crate::threads::compaction::persist_generation(&db, &job_id, &applied, now)
+            cairn_core_base::threads::compaction::persist_generation(&db, &job_id, &applied, now)
                 .await
                 .map_err(|error| format!("Failed to persist a thread compaction: {error}"))
         }

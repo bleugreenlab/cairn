@@ -1,5 +1,5 @@
+use cairn_common::contract::ChangeItem;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 pub type McpCallbackRequest = cairn_common::protocol::CallbackRequest;
 pub type McpCallbackResponse = cairn_common::protocol::CallbackResponse;
@@ -34,14 +34,6 @@ pub enum IssueHistoryMode {
 }
 
 pub use cairn_common::contract::ChangeMode;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChangeItem {
-    pub target: String,
-    pub mode: ChangeMode,
-    #[serde(default)]
-    pub payload: Option<Value>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangePayload {

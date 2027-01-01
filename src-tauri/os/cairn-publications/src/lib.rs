@@ -291,7 +291,7 @@ async fn record_start(
 
 fn announce_settled(kind: &str, project_id: &str) {
     if kind == DESKTOP_RELEASE {
-        cairn_core::internal::orchestrator::announce_stored_status(
+        cairn_core_base::stored_status_announcements::announce(
             cairn_core::notifications::PROJECTION,
             project_id,
         );

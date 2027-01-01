@@ -4,7 +4,7 @@ use cairn_common::authorization::{
 };
 use serde_json::Value;
 
-use crate::callback::types::ChangeItem;
+use cairn_common::contract::ChangeItem;
 
 pub use cairn_common::shell_words::normalize_command;
 pub use cairn_core_base::labels::crud::DEFAULT_WORKSPACE_ID as WORKSPACE_ID;

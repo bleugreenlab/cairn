@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
 use cairn_common::authorization::{AuthorityMutation, AuthorityRequest};
+use cairn_common::contract::ChangeItem;
 use cairn_config::mcp_tools::{self, ToolScope};
 use cairn_core::config::mcp_servers::{
     self, delete_project_mcp_server, delete_workspace_mcp_server, upsert_project_mcp_server,
     upsert_workspace_mcp_server, McpServerConfig, OAuthServerConfig,
 };
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::security::mcp_oauth::store::{self as oauth_store, ProviderRevocation};
 use cairn_core_base::project_source_context::ProjectSourceContext;
@@ -645,7 +646,7 @@ pub(super) async fn apply_mcp_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::callback::types::ChangeItem;
+    use cairn_common::contract::ChangeItem;
 
     fn item(target: &str, mode: ChangeMode, payload: serde_json::Value) -> ChangeItem {
         ChangeItem {

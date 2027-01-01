@@ -24,6 +24,13 @@ taking a dependency on orchestration, delivery, or authorization policy.
 - [`merge_requests`](src/merge_requests/mod.rs) holds merge-request records: context
   lookups, the landing journal, submissions, cached conflict probes, and the
   main-checkout merge gate.
+- [`threads`](src/threads/mod.rs) holds thread databases: the SQL
+  [`namespace`](src/threads/namespace/mod.rs), the
+  [`db_store`](src/threads/db_store.rs) that applies writes, headlines,
+  aliases, eras, and compaction records.
+- [`resource_support`](src/resource_support/mod.rs) holds the SQL policy,
+  schema, paging, payload-key, and affordance helpers shared by the callback
+  host and the `cairn://` resource surface.
 
 ## Dependency boundaries
 

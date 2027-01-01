@@ -191,7 +191,7 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
     )
     .await
     .unwrap();
-    let store = cairn_core::threads::testing::seed_record(&db, "nh-thread").await;
+    let store = cairn_core_base::threads::testing::seed_record(&db, "nh-thread").await;
     for (ts, line, link) in [
         (
             "2026-11-10T01:00:00Z",
@@ -233,7 +233,7 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
     assert_eq!(by_key["pr:nh-unlinked"].summary, "Unlinked");
     assert_eq!(
         seven.headline,
-        Some(cairn_core::threads::headlines::HeadlineAbout {
+        Some(cairn_common::headlines::HeadlineAbout {
             line: "Merging #7 retires the old home.".into(),
             uri: "cairn://p/nh/t/coord/db/headlines/2".into(),
         })

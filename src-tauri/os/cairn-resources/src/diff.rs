@@ -11,13 +11,13 @@ use super::files::{
     binary_change_cell, dedupe_file_changes_by_path, push_file_change_table_with, FileChangeRow,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core_base::diff::ResolvedNodeRange;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_core_base::storage::{
     count_commits_ahead, list_range_commits, render_range_patch, ObjectStore, RangePatch, RowExt,
 };
 
-use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_core_base::resource_support::paging::ReadLimits;
 
 const FINDING_CAP: usize = 100;
 

@@ -1,5 +1,5 @@
-use cairn_core::threads::compaction;
 use cairn_core_base::storage::LocalDb;
+use cairn_core_base::threads::compaction;
 use cairn_db::turso::params;
 
 use super::{insert_event, mark_done_child, thread_fixture, write_intent, NOW, THREAD_JOB};

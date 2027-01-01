@@ -1,5 +1,5 @@
-use cairn_core::internal::resource_support::values::seed_tokens;
-use cairn_core::threads::record::Intent;
+use crate::thread_record::Intent;
+use cairn_core_base::resource_support::values::seed_tokens;
 use cairn_core_base::storage::migrated_test_db;
 use cairn_db::turso::params;
 use cairn_tenets::TenetStatus;
@@ -60,7 +60,7 @@ fn open_rows_past_the_read_or_the_budget_are_counted_on_one_line() {
 #[tokio::test]
 async fn a_stored_headline_five_hours_from_expiry_says_so_and_a_retired_one_is_gone() {
     let db = std::sync::Arc::new(migrated_test_db("seed-headlines.db").await);
-    let store = cairn_core::threads::testing::seed_record(&db, "seed-headlines").await;
+    let store = cairn_core_base::threads::testing::seed_record(&db, "seed-headlines").await;
     store
         .execute_script(
             "INSERT INTO headlines(line, ref, until) VALUES
@@ -72,7 +72,7 @@ async fn a_stored_headline_five_hours_from_expiry_says_so_and_a_retired_one_is_g
         )
         .await
         .unwrap();
-    let (headlines, live) = cairn_core::threads::record::read_headlines(&db, "seed-headlines")
+    let (headlines, live) = crate::thread_record::read_headlines(&db, "seed-headlines")
         .await
         .unwrap();
     assert_eq!(live, 2);
@@ -111,7 +111,7 @@ fn the_journal_budget_never_displaces_intent_or_tenets() {
 }
 
 async fn write_working(fixture: &ThreadFixture, working: &str) {
-    cairn_core::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
+    cairn_core_base::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
         .await
         .unwrap()
         .execute(
@@ -150,7 +150,7 @@ async fn the_seed_dates_the_addresses_its_record_names_tracked_ones_first() {
     )
     .await;
     let clipped = format!("{} cairn://p/prj/2145", "x".repeat(385));
-    cairn_core::threads::db_store::ThreadStore::open(&db.db, &db.thread_id)
+    cairn_core_base::threads::db_store::ThreadStore::open(&db.db, &db.thread_id)
         .await
         .unwrap()
         .execute(
@@ -258,7 +258,7 @@ async fn a_rebuilt_session_sees_what_the_other_threads_rows_say_now() {
     )
     .await
     .unwrap();
-    let other = cairn_core::threads::db_store::ThreadStore::open(&db.db, "other-id")
+    let other = cairn_core_base::threads::db_store::ThreadStore::open(&db.db, "other-id")
         .await
         .unwrap();
     other

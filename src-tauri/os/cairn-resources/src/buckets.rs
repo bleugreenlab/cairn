@@ -6,8 +6,8 @@ use cairn_common::buckets::{format_gib, BucketPath};
 use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core_base::attachments;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_core_base::text_content::readable_text;
 use cairn_uri::ThreadHome;
 

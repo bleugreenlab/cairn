@@ -9,7 +9,6 @@ use cairn_core::operator_requests::testing::*;
 use cairn_core::operator_requests::{
     accept, dispatch_accepted, file, get, list, refresh, wait, withdraw_with, WithdrawalInput,
 };
-use cairn_core::threads::headlines;
 use serde_json::json;
 
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
@@ -106,7 +105,7 @@ async fn a_request_carries_the_headline_written_about_it() {
     };
     assert_eq!(read(request.id.clone()).await, None);
 
-    let store = cairn_core::threads::testing::seed_record(&orch.db.local, "hl-writer").await;
+    let store = cairn_core_base::threads::testing::seed_record(&orch.db.local, "hl-writer").await;
     for (ts, line, link) in [
         ("2026-11-10T01:00:00Z", "Older word.", request.uri.as_str()),
         (
@@ -124,7 +123,7 @@ async fn a_request_carries_the_headline_written_about_it() {
             .await
             .unwrap();
     }
-    let expected = Some(headlines::HeadlineAbout {
+    let expected = Some(cairn_common::headlines::HeadlineAbout {
         line: "Rebuilding lands the drain fix.".into(),
         uri: "cairn://p/project/t/writer/db/headlines/2".into(),
     });

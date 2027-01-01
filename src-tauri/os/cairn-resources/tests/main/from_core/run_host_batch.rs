@@ -96,7 +96,7 @@ async fn cancel_through_write_with_reason(
     if let Some(reason) = reason {
         payload["reason"] = json!(reason);
     }
-    let item = cairn_core::internal::callback::types::ChangeItem {
+    let item = cairn_common::contract::ChangeItem {
         target: target.to_string(),
         mode: cairn_core::internal::callback::types::ChangeMode::Patch,
         payload: Some(payload),

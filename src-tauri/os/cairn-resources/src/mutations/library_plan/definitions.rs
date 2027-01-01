@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
+use cairn_common::contract::ChangeItem;
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_config::skill_markdown::{
     parse_skill_markdown, replace_section_in_prompt, validate_skill_name,
 };
 use cairn_core::agents::{agent_to_markdown, AgentExportData};
 use cairn_core::config::agents::FileAgent;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core::models::slugify;
 use serde_json::{json, Value};
 

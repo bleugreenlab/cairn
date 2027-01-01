@@ -2,12 +2,12 @@ use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::ExecutorSelector;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
 use cairn_core::internal::runs::batches::types::{RunPayload, ScopedToolSnapshot};
 use cairn_core::tools::access::ToolAccess;
 use cairn_core::tools::definition::ToolDefinition;
 use cairn_core::tools::params::{resolve_params, TOOL_BATCH_JSON_LIMIT};
 use cairn_core::tools::store::ToolAddress;
+use cairn_core_base::resource_support::home::resolve_home_relative_resource_uri;
 use cairn_uri::{delegate_thread_descendant, parse_uri};
 
 fn address(uri: &str) -> Option<ToolAddress> {

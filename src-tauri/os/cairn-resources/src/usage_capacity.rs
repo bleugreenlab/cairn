@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::models::{sorted_accounts, when};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 
 const URI: &str = "cairn://models/usage?capacity";
 const KEYS: &[&str] = &[

@@ -20,7 +20,7 @@ The subsystem has these homes:
 | Enrichment, spans, fusion | `src-tauri/os/cairn-search/src/search/mod.rs` | Resolve coordinates, merge hits into hotspots, fuse the lanes, build URIs |
 | The `search` verb | `src-tauri/os/cairn-common/src/search_call.rs`, `src-tauri/os/cairn-mcp/src/handlers/search_verb.rs` | An item's fields and defaults, the batch, and which engine answers |
 | Ranked search | `src-tauri/os/cairn-search/src/search/resource.rs` | Scopes, filters, the ranked rendering |
-| Search SQL | `src-tauri/os/cairn-search/src/search/sql.rs` | Search SQL execution, views, `hits()`, and lazy hydration; the shared planner lives in `cairn-core/src/resource_support/search_sql.rs` |
+| Search SQL | `src-tauri/os/cairn-search/src/search/sql.rs` | Search SQL execution, views, `hits()`, and lazy hydration; the shared planner lives in `cairn-core-base/src/resource_support/search_sql.rs` |
 | Grant | `src-tauri/os/cairn-search/src/search/grant.rs` | Which kinds a caller's reads may see |
 | Coverage catalog | `src-tauri/os/cairn-core-base/src/search_catalog.rs` | Every table described in a sentence and classified as indexed, within another kind or never indexed, held to the schema, the triggers and this document |
 | Backfills | `src-tauri/os/cairn-db/src/storage/search_index/backfill.rs` | Resumable re-queueing of rows indexed before a document's shape changed |

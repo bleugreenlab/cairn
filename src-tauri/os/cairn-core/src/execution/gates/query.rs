@@ -4,11 +4,11 @@ use cairn_core_base::storage::{AdHocRead, DbError, LocalDb};
 use cairn_db::storage::metrics::AlertOp;
 use cairn_db::turso::Value;
 
-use crate::resource_support::{
+use crate::routes::TriggerClause;
+use cairn_core_base::resource_support::{
     sql_policy::{parameter_count, sql_tokens, validate_read_only_sql},
     sql_values::enter_query_only,
 };
-use crate::routes::TriggerClause;
 
 const QUERY_BOUND: Duration = Duration::from_millis(250);
 const READ_DEADLINE: Duration = Duration::from_secs(1);

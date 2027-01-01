@@ -2,7 +2,7 @@ use cairn_common::query::QueryParam;
 use cairn_core::internal::authorization::protected::{read_guard, HostWalk};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::GrepWindow;
+use cairn_core_base::resource_support::values::GrepWindow;
 use cairn_symbols::search_util::{
     build_glob_matcher, order_grep_lines, render_grep_rows, GrepLine,
 };

@@ -761,10 +761,9 @@ fn object_target_kind(
 
 fn resolve_offset(offset: Option<i64>, total_lines: usize) -> usize {
     match offset.unwrap_or(0) {
-        raw if raw < 0 => cairn_core::internal::resource_support::paging::tail_start(
-            raw.unsigned_abs(),
-            total_lines,
-        ),
+        raw if raw < 0 => {
+            cairn_core_base::resource_support::paging::tail_start(raw.unsigned_abs(), total_lines)
+        }
         raw => (raw as usize).min(total_lines),
     }
 }

@@ -164,7 +164,7 @@ pub struct OperatorNotification {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub headline: Option<crate::threads::headlines::HeadlineAbout>,
+    pub headline: Option<cairn_common::headlines::HeadlineAbout>,
 }
 
 impl OperatorNotification {

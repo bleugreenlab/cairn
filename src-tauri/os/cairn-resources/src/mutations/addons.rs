@@ -1,11 +1,12 @@
+use cairn_common::contract::ChangeItem;
 use cairn_config::library::{located, LibraryKind, Origin};
 use cairn_core::config::addons;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::{
     addons::{addon_definition_path, write_addon_definition, AddonModelPins},
     Orchestrator,
 };
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 use serde_json::Value;
 

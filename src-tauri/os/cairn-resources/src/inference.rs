@@ -6,7 +6,7 @@ use cairn_common::query::QueryParam;
 use cairn_inference::{Engine, InferenceProfile, MachineName, MemoryPerMachine, Requirements};
 use cairn_inference_host::inference_wording::{duration, startup_phrase};
 
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_fleet::models::requests::RequestState;
 use cairn_fleet::models::store::ANSWERED_KEPT_MS;
 use cairn_fleet::models::{ModelsView, PoolView, ResidentView};

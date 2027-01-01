@@ -3,13 +3,14 @@ use super::super::{
 };
 use super::append_payload;
 use cairn_common::adjustment::{self, Adjustment};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::issues::mutations as issues;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::issues::comments;
 use cairn_core::issues::criteria::{self, payload::ParsedSuccess};
 use cairn_core::issues::filing_receipt;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use cairn_uri::CairnResource;
 
@@ -1081,7 +1082,7 @@ async fn confirm_report_for_done(
 }
 
 fn execution_keys() -> Vec<&'static cairn_common::contract::KeySpec> {
-    cairn_core::internal::resource_support::payload_keys::candidate_specs(
+    cairn_core_base::resource_support::payload_keys::candidate_specs(
         cairn_uri::ResourceKind::ProjectIssues,
         ChangeMode::Append,
     )

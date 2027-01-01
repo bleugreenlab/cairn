@@ -397,7 +397,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     let thread_id = format!("placement-{}", uuid::Uuid::new_v4());
     db.execute("INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES(?1,'p','direction',1,1)",
         params![thread_id.as_str()]).await.unwrap();
-    cairn_core::threads::testing::seed_record(&db, &thread_id).await;
+    cairn_core_base::threads::testing::seed_record(&db, &thread_id).await;
     queue::read(&orch).await.unwrap();
     let lease = lease(&orch, "a4").await;
 
@@ -486,7 +486,10 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
     assert_eq!(listed(&db).await, ["seat", "a1", "b1", "a4", "a3", "a2"]);
 
-    use cairn_core::threads::db_store::{self, WriteScope, WriteStatement};
+    use cairn_core_base::threads::{
+        db_store,
+        db_store::{WriteScope, WriteStatement},
+    };
     let scope = WriteScope {
         thread_id: thread_id.clone(),
         project_id: "p".into(),

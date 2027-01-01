@@ -1,6 +1,7 @@
 use super::logical_snapshot::LogicalSnapshot;
+use cairn_common::contract::ChangeItem;
 use cairn_core::config::agents as config_agents;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::callback::write_report::{
     build_failure, mode_name, AppliedChange, ChangeFailure, CommitReport, IndexedChange,
     IndexedFailure, IndexedResult, TargetHash,
@@ -499,7 +500,7 @@ pub(super) type PreparedFileChanges = (Vec<PreparedChange>, Vec<String>);
 
 pub(super) type ItemFileEffects = std::collections::BTreeMap<
     usize,
-    Vec<cairn_core::internal::resource_support::values::ResourceFileMutation>,
+    Vec<cairn_core_base::resource_support::values::ResourceFileMutation>,
 >;
 
 // WHY: set by a resource planner in another crate; the carrier envelope is
@@ -833,7 +834,7 @@ fn prepare_unified_patch_change(
 fn prepare_item_effects(
     change_pos: usize,
     change: &IndexedChange<'_>,
-    mutations: &[cairn_core::internal::resource_support::values::ResourceFileMutation],
+    mutations: &[cairn_core_base::resource_support::values::ResourceFileMutation],
     sinks: &mut PreparedSinks<'_>,
 ) -> IndexedResult<()> {
     let refuse = |error: String| build_failure(change.index, change.item, error);

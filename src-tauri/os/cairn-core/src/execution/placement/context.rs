@@ -48,7 +48,7 @@ impl ContextSnapshot {
         thread_id: Option<&str>,
     ) -> Result<Self, String> {
         let (source, direction) = if let Some(thread_id) = thread_id {
-            crate::threads::db_store::require_record(db, thread_id).await?;
+            cairn_core_base::threads::db_store::require_record(db, thread_id).await?;
             let direction = db
                 .query_opt(
                     "SELECT current_intent FROM thread_intent WHERE thread_id = ?1 AND id = 1",

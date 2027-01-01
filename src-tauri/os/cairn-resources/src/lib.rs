@@ -147,6 +147,8 @@ mod settings;
 mod spend;
 pub(crate) mod symbols;
 pub(crate) mod tenets;
+mod thread_db_grants;
+mod thread_record;
 mod thread_row_status;
 pub(crate) mod thread_seed;
 mod threads;

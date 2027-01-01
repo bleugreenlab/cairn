@@ -1,7 +1,7 @@
 pub(super) mod load;
 
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
-use cairn_core::internal::resource_support::values::seed_tokens;
+use cairn_core_base::resource_support::values::seed_tokens;
 use cairn_core_base::storage::LocalDb;
 
 use super::chapters::one_line;

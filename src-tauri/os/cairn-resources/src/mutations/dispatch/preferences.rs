@@ -1,7 +1,8 @@
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::operator_requests::project_preferences::{self, Edit};
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use cairn_uri::CairnResource;
 

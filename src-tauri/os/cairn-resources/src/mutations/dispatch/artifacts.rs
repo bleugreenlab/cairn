@@ -1,9 +1,10 @@
 use super::super::{build_failure, mode_name, payload_str};
 use super::pr_actions;
+use cairn_common::contract::ChangeItem;
 use cairn_common::pr_action::PrAction;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_db::turso::params;
 use cairn_mcp::handlers::comments_artifacts;
 use cairn_uri::CairnResource;
@@ -165,7 +166,7 @@ async fn missing_payload(
     index: usize,
     item: &ChangeItem,
     place: comments_artifacts::ArtifactPlace<'_>,
-) -> cairn_core::internal::resource_support::values::ResourceMutationFailure {
+) -> cairn_core_base::resource_support::values::ResourceMutationFailure {
     let is_patch = item.mode == ChangeMode::Patch;
     let refusal =
         comments_artifacts::missing_payload_refusal(orch, place, &item.target, is_patch).await;
@@ -182,7 +183,7 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
     held_store: Option<&cairn_core::internal::orchestrator::JjStoreGuard>,
     deferred_pr_sync: &mut Option<cairn_pr::actions::DeferredPrSync>,
-    resume_gate: &mut Option<cairn_core::internal::execution::gates::resume_gate::ResumeGateWrite>,
+    resume_gate: &mut Option<cairn_core_base::resource_support::values::ResumeGateWrite>,
     replaced: bool,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {

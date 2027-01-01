@@ -1,10 +1,10 @@
 use cairn_attention::wakes::DeferUntil;
 use cairn_attention::wakes::StableRecipient;
-use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core::routes::worker::fixture::*;
 use cairn_core::routes::worker::testing::*;
 use cairn_core::routes::worker::*;
 use cairn_core::routes::{Mint, Presence};
+use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::route_state;
 use serde_json::Value;
 

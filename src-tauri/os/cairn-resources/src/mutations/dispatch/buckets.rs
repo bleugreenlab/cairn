@@ -3,11 +3,12 @@ use cairn_buckets::{BucketActor, BucketError};
 use cairn_common::authorization::AuthorityMutation;
 use cairn_common::bucket_place::BucketAct;
 use cairn_common::buckets::{BucketPath, RetentionPolicy, Sensitivity};
+use cairn_common::contract::ChangeItem;
 use cairn_common::protocol::{BUCKET_MULTIPART_CAPABILITY, CALLBACK_ORIGIN_KEY};
 use cairn_core::authorization::prepare::Prepared;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::{CairnResource, ThreadHome};
 
 use super::super::{build_failure, payload_str, target_resource_for_request};

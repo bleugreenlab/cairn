@@ -81,33 +81,6 @@ pub mod testing {
     }
 
     #[doc(hidden)]
-    pub fn remote_appearance(principal: PrincipalRef) -> AppearanceSnapshot {
-        use cairn_common::identity::{
-            Address, AppearanceEvidence, AppearanceTransport, CredentialRef, KeyBacking,
-            KeyBackingEvidence, VerificationRecord,
-        };
-
-        let verification = VerificationRecord::enrolled_device_credential(
-            "test-enrollment".into(),
-            "2".into(),
-            CredentialRef::new("remote-client:test-enrollment").unwrap(),
-            KeyBackingEvidence::new(KeyBacking::OsBacked, KeyBacking::OsBacked),
-            10,
-        )
-        .unwrap();
-        let evidence = AppearanceEvidence::new(
-            AppearanceTransport::RemoteClient,
-            Address::Device {
-                enrollment_id: "test-enrollment".into(),
-            },
-            verification,
-            10,
-            None,
-        )
-        .unwrap();
-        AppearanceSnapshot::new(principal, evidence, Vec::new(), None).unwrap()
-    }
-
     pub fn by(verdict: Verdict, principal: PrincipalRef) -> Answer {
         at_revision(verdict, principal, 1)
     }

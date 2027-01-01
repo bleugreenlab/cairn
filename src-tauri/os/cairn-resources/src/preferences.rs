@@ -68,7 +68,8 @@ mod tests {
     use super::*;
     use crate::mutations::dispatch::dispatch_resource_change;
     use crate::read::produce_cairn_resource;
-    use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::McpCallbackRequest;
 
     const URI: &str = "cairn://p/project/preferences";
 

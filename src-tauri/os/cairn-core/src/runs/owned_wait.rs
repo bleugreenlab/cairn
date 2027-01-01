@@ -57,11 +57,13 @@ pub async fn check_requests_condition(
 ) -> Result<Option<Condition>, String> {
     use crate::execution::checks::requests;
     let reference = reference.trim();
-    let expanded = if crate::resource_support::home::is_home_relative_target(reference) {
+    let expanded = if cairn_core_base::resource_support::home::is_home_relative_target(reference) {
         let Some(home) = home else {
             return Ok(None);
         };
-        match crate::resource_support::home::resolve_home_relative_against(home, reference) {
+        match cairn_core_base::resource_support::home::resolve_home_relative_against(
+            home, reference,
+        ) {
             Some(expanded) => expanded,
             None => return Ok(None),
         }
@@ -258,11 +260,11 @@ pub async fn resolve_batch_handle(
     use cairn_db::storage::address_numbers::{resolve, Numbered};
     let (takes, nothing_done) = (used_by.takes(), used_by.nothing_done());
     let reference = reference.trim();
-    let expanded = if crate::resource_support::home::is_home_relative_target(reference) {
+    let expanded = if cairn_core_base::resource_support::home::is_home_relative_target(reference) {
         let home = home.ok_or_else(|| {
             format!("`{reference}` is relative to a home this call has none of; name the batch by its full address")
         })?;
-        crate::resource_support::home::resolve_home_relative_against(home, reference)
+        cairn_core_base::resource_support::home::resolve_home_relative_against(home, reference)
             .ok_or_else(|| format!("`{reference}` does not resolve against `{home}`"))?
     } else {
         reference.to_string()

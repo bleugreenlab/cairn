@@ -100,7 +100,6 @@ pub mod startup_readiness;
 pub use startup_readiness::StartupReadiness;
 #[doc(hidden)]
 pub mod store_lock;
-pub(crate) mod stored_status_announcements;
 mod sweep_tick;
 pub(crate) use store_lock::branch_preparation_operation;
 pub use store_lock::describe_preparation_wait;
@@ -182,7 +181,10 @@ pub struct OrchestratorBuilder {
     repl_state: Arc<crate::execution::repl::state::ReplState>,
     permission_responses: broadcast::Sender<(String, String)>,
     run_completions: broadcast::Sender<String>,
-    prompt_responses: broadcast::Sender<(String, crate::resource_support::values::AnsweredPrompt)>,
+    prompt_responses: broadcast::Sender<(
+        String,
+        cairn_core_base::resource_support::values::AnsweredPrompt,
+    )>,
     browser_bridge_responses: broadcast::Sender<(String, String)>,
     browser_nav_events: broadcast::Sender<cairn_core_base::browsers::BrowserNavEvent>,
     trigger_events: broadcast::Sender<TriggerEvent>,
@@ -405,7 +407,7 @@ impl OrchestratorBuilder {
         );
         let _ = pending_deliveries_cache_slot.set(Arc::downgrade(&pending_deliveries_cache));
         let context_lists = Arc::new(config_resource::ContextListCache::default());
-        stored_status_announcements::install(&db, &services.emitter);
+        cairn_core_base::stored_status_announcements::install(&db, &services.emitter);
         let services = Arc::new(Services {
             process: services.process.clone(),
             git: services.git.clone(),
@@ -585,7 +587,7 @@ impl OrchestratorBuilder {
         mut self,
         prompt_responses: broadcast::Sender<(
             String,
-            crate::resource_support::values::AnsweredPrompt,
+            cairn_core_base::resource_support::values::AnsweredPrompt,
         )>,
     ) -> Self {
         self.prompt_responses = prompt_responses;
@@ -1603,8 +1605,10 @@ pub struct Orchestrator {
     #[doc(hidden)]
     pub permission_responses: broadcast::Sender<(String, String)>,
     pub run_completions: broadcast::Sender<String>,
-    pub prompt_responses:
-        broadcast::Sender<(String, crate::resource_support::values::AnsweredPrompt)>,
+    pub prompt_responses: broadcast::Sender<(
+        String,
+        cairn_core_base::resource_support::values::AnsweredPrompt,
+    )>,
 
     pub browser_bridge_responses: broadcast::Sender<(String, String)>,
 

@@ -1,7 +1,10 @@
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
-use cairn_core::internal::resource_support::values::SeedPolicy;
-use cairn_core::threads::compaction::{self, EntrySource, RecordSections, TocEntry};
+use cairn_core_base::resource_support::values::SeedPolicy;
 use cairn_core_base::storage::LocalDb;
+use cairn_core_base::threads::{
+    compaction,
+    compaction::{EntrySource, RecordSections, TocEntry},
+};
 use cairn_db::turso::params;
 
 use super::{node_fixture, node_job, thread_fixture, write_intent, NOW, THREAD_JOB};
@@ -156,7 +159,7 @@ async fn a_thread_seed_never_reuses_cached_context_that_spans_a_replaced_message
         .entries
         .iter()
         .any(|entry| entry.overview.contains("CANARY")));
-    let audit = cairn_core::threads::eras::list_eras(&db, THREAD_JOB, 10, 0)
+    let audit = cairn_core_base::threads::eras::list_eras(&db, THREAD_JOB, 10, 0)
         .await
         .unwrap();
     assert_eq!(audit.len(), 2, "superseded eras remain the audit record");

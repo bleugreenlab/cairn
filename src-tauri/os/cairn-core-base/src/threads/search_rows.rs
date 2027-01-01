@@ -1,0 +1,208 @@
+use std::sync::Arc;
+
+use cairn_db::storage::{
+    ThreadRowDoc, ThreadRowSource, TrackedConnection, THREAD_ROWS_OUTBOX_TABLE,
+};
+use cairn_db::turso::Value;
+
+use crate::resource_support::sql_rows::coerce_for_column;
+use crate::resource_support::sql_rows::load_shape;
+use crate::resource_support::sql_rows::pk_segment;
+use crate::storage::{DbResult, LocalDb, RowExt};
+use crate::threads::db_store::ThreadStore;
+use cairn_db::storage::census::{quote_identifier, CATALOG_TABLE_PREDICATE};
+
+const KEY_CHUNK: usize = 500;
+
+pub struct ThreadStoreRows {
+    pub db: Arc<LocalDb>,
+}
+
+impl ThreadStoreRows {
+    fn store(&self, thread_id: &str) -> ThreadStore {
+        ThreadStore {
+            thread_id: thread_id.to_string(),
+            db: self.db.clone(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ThreadRowSource for ThreadStoreRows {
+    async fn tables(&self, thread_id: &str) -> DbResult<Vec<String>> {
+        let db = self.store(thread_id);
+        let names = db
+            .query_all(
+                format!(
+                    "SELECT name FROM sqlite_schema
+                     WHERE {CATALOG_TABLE_PREDICATE} AND substr(name, 1, 8) <> '__turso_'
+                     ORDER BY name"
+                ),
+                (),
+                |row| row.text(0),
+            )
+            .await?;
+        let mut tables = Vec::with_capacity(names.len());
+        for name in names {
+            if load_shape(&db, &name)
+                .await?
+                .is_some_and(|shape| shape.primary_key().is_some())
+            {
+                tables.push(name);
+            }
+        }
+        Ok(tables)
+    }
+
+    async fn rows(
+        &self,
+        thread_id: &str,
+        table: &str,
+        pks: Option<&[String]>,
+    ) -> DbResult<Vec<ThreadRowDoc>> {
+        let db = self.store(thread_id);
+        let Some(shape) = load_shape(&db, table).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(pk) = shape.primary_key().cloned() else {
+            return Ok(Vec::new());
+        };
+        let time = shape
+            .column("ts")
+            .or_else(|| shape.column("created_at"))
+            .map(|column| column.name.clone());
+        let mut columns = vec![pk.name.clone()];
+        columns.extend(time.clone());
+        columns.extend(
+            shape
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .filter(|name| *name != pk.name && Some(name) != time.as_ref()),
+        );
+        let select = format!(
+            "SELECT {} FROM {}",
+            columns
+                .iter()
+                .map(|name| quote_identifier(name))
+                .collect::<Vec<_>>()
+                .join(", "),
+            quote_identifier(table)
+        );
+        let body_from = 1 + usize::from(time.is_some());
+        let read = |sql: String, params: Vec<Value>| {
+            let columns = columns.clone();
+            let table = table.to_string();
+            let has_time = time.is_some();
+            db.query_all(sql, params, move |row| {
+                let Some(pk) = pk_segment(&row.get_value(0)?) else {
+                    return Ok(None);
+                };
+                let created_at = if has_time {
+                    parse_time(&row.get_value(1)?)
+                } else {
+                    None
+                };
+                let mut body = Vec::new();
+                for (index, name) in columns.iter().enumerate().skip(body_from) {
+                    if let Value::Text(text) = row.get_value(index)? {
+                        body.push(format!("{name}: {text}"));
+                    }
+                }
+                Ok(Some(ThreadRowDoc {
+                    table: table.clone(),
+                    pk,
+                    body: body.join("\n"),
+                    created_at,
+                }))
+            })
+        };
+        let mut rows = Vec::new();
+        match pks {
+            None => rows.extend(read(select, Vec::new()).await?.into_iter().flatten()),
+            Some(pks) => {
+                for chunk in pks.chunks(KEY_CHUNK) {
+                    let placeholders = (1..=chunk.len())
+                        .map(|index| format!("?{index}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "{select} WHERE {} IN ({placeholders})",
+                        quote_identifier(&pk.name)
+                    );
+                    let params = chunk
+                        .iter()
+                        .map(|key| coerce_for_column(&pk.decl_type, key))
+                        .collect();
+                    rows.extend(read(sql, params).await?.into_iter().flatten());
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
+fn parse_time(value: &Value) -> Option<i64> {
+    use cairn_db::storage::epoch_seconds;
+    match value {
+        Value::Integer(value) => Some(epoch_seconds(*value)),
+        Value::Real(value) => Some(epoch_seconds(*value as i64)),
+        Value::Text(text) => {
+            let text = text.trim();
+            text.parse::<i64>()
+                .ok()
+                .map(epoch_seconds)
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(text)
+                        .ok()
+                        .map(|time| time.timestamp())
+                })
+                .or_else(|| {
+                    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+                        .iter()
+                        .find_map(|format| chrono::NaiveDateTime::parse_from_str(text, format).ok())
+                        .map(|time| time.and_utc().timestamp())
+                })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RowIndexing {
+    entries: Vec<(String, &'static str)>,
+}
+
+impl RowIndexing {
+    pub(super) fn row(&mut self, thread_id: &str, table: &str, key: &str, deleted: bool) {
+        self.push(
+            format!("{thread_id}:{table}:{key}"),
+            if deleted { "delete" } else { "upsert" },
+        );
+    }
+
+    pub(super) fn table(&mut self, thread_id: &str, table: &str) {
+        self.push(format!("{thread_id}:{table}"), "resync");
+    }
+
+    pub(super) fn thread(&mut self, thread_id: &str) {
+        self.push(thread_id.to_string(), "resync");
+    }
+
+    fn push(&mut self, source_id: String, op: &'static str) {
+        self.entries.retain(|(seen, _)| *seen != source_id);
+        self.entries.push((source_id, op));
+    }
+
+    pub(super) async fn enqueue_conn(self, conn: &TrackedConnection) -> DbResult<()> {
+        for (source_id, op) in self.entries {
+            conn.execute(
+                "INSERT INTO search_outbox(id, source_table, source_id, content_type, op, status, created_at)
+                 VALUES (lower(hex(randomblob(16))), ?1, ?2, 'thread_row', ?3, 'pending', unixepoch())",
+                cairn_db::turso::params![THREAD_ROWS_OUTBOX_TABLE, source_id, op],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}

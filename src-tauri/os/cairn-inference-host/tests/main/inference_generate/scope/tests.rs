@@ -1,4 +1,5 @@
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core_base::db::DbState;
 use cairn_fleet::models::records::{GenerationRow, RUNNING};
 use cairn_inference_host::inference_generate::scope::testing::*;

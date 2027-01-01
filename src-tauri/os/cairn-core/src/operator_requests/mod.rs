@@ -42,9 +42,9 @@ use serde_json::{json, Value};
 
 use crate::orchestrator::Orchestrator;
 use crate::security::Sanitizer;
-use crate::threads::headlines;
 use cairn_common::adjustment::Adjustment;
 use cairn_core_base::storage::RowExt;
+use cairn_core_base::threads::headlines;
 use cairn_domain::commit_refusal::{commit_revision, not_reachable_on_main};
 pub use operator_origin::{InvokeAuthority, OperatorOrigin};
 use registry::{ActorFacts, ConsumerReport, RequestConsumer};
@@ -165,7 +165,7 @@ async fn attach_headlines(orch: &Orchestrator, requests: &mut [OperatorRequest])
 
 type HeadlineIndex = (
     String,
-    std::collections::HashMap<String, headlines::HeadlineAbout>,
+    std::collections::HashMap<String, cairn_common::headlines::HeadlineAbout>,
 );
 
 async fn headline_index(orch: &Orchestrator, key: &str) -> Option<HeadlineIndex> {

@@ -148,12 +148,12 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
     )
     .await
     .unwrap();
-    cairn_core::threads::testing::seed_record(&db, "th-a").await;
+    cairn_core_base::threads::testing::seed_record(&db, "th-a").await;
 
     let index_dir = tempfile::tempdir().unwrap();
     let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
     index.set_thread_row_source(Arc::new(
-        cairn_core::threads::search_rows::ThreadStoreRows { db: db.clone() },
+        cairn_core_base::threads::search_rows::ThreadStoreRows { db: db.clone() },
     ));
     cairn_search::sources::register(&index);
     index.add_external_source(Arc::new(OneOfEachLibraryKind));

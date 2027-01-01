@@ -2,7 +2,7 @@ use super::*;
 use cairn_config::library::test_support::{install_pack_lock, pack_root};
 use cairn_config::library::Listed;
 use cairn_core::internal::library::LibraryContext;
-use cairn_core::internal::resource_support::library_listing::render_collection;
+use cairn_core_base::resource_support::library_listing::render_collection;
 use tempfile::tempdir;
 
 fn write_agent(root: &Path, id: &str, name: &str) {

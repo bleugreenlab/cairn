@@ -2,11 +2,12 @@ use std::time::Duration;
 
 use super::super::{build_failure, mode_name, payload_str};
 use super::append_payload;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::supervisor;
 use cairn_core::internal::project_services::thread_store;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_fleet::project_services::boot::{self, Deleted};
 use cairn_fleet::project_services::protocol::{CallerFrame, CallerKind};
 use cairn_fleet::project_services::state::ServiceRef;

@@ -3,7 +3,7 @@ use cairn_common::contract::ChangeMode;
 use cairn_common::query::QueryParam;
 use cairn_common::read::BodyFormat;
 use cairn_common::read::{ActionSpec, Affordance, AffordanceSpec, KeyInfo, NaturalUnit};
-use cairn_core::internal::resource_support::sql_rows::{
+use cairn_core_base::resource_support::sql_rows::{
     coerce_for_column, count_sql, describe_filters, equality_sql, has_no_affinity, load_shape,
     match_values, no_column, no_table, parse_filters, pk_segment, run_count, sql_param, where_sql,
     Column, Filter, PayloadUse, TableShape, COLUMN_MAPPED, COLUMN_REASSIGNED, WHERE_FORMS,
@@ -15,19 +15,22 @@ use cairn_uri::{
     ResourceKind, RESERVED_TABLE_SEGMENT,
 };
 
-use cairn_core::internal::resource_support::affordance::affordance_from_spec;
-use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
-use cairn_core::internal::resource_support::paging::{sql_limit, sql_offset, ReadLimits};
-use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core::internal::resource_support::sql_values::enter_query_only;
-use cairn_core::internal::resource_support::sql_values::render_sql_value;
-use cairn_core::internal::resource_support::sql_values::sql_value_to_json;
-use cairn_core::internal::resource_support::sql_values::DB_SQL_DEFAULT_LIMIT;
-use cairn_core::internal::resource_support::sql_values::DB_SQL_MAX_LIMIT;
-use cairn_core::internal::resource_support::values::RenderedResource;
-use cairn_core::threads::namespace::{SqlScope, SqlSource};
+use cairn_core_base::resource_support::affordance::affordance_from_spec;
+use cairn_core_base::resource_support::affordance::affordance_spec_for_kind;
+use cairn_core_base::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::sql_values::enter_query_only;
+use cairn_core_base::resource_support::sql_values::render_sql_value;
+use cairn_core_base::resource_support::sql_values::sql_value_to_json;
+use cairn_core_base::resource_support::sql_values::DB_SQL_DEFAULT_LIMIT;
+use cairn_core_base::resource_support::sql_values::DB_SQL_MAX_LIMIT;
+use cairn_core_base::resource_support::values::RenderedResource;
 use cairn_core_base::storage::DbResult;
 use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
+use cairn_core_base::threads::namespace::{SqlScope, SqlSource};
+use cairn_core_base::{
+    resource_support::paging::{sql_offset, ReadLimits},
+    storage::sql_limit,
+};
 use cairn_db::storage::census::quote_identifier;
 
 const CELL_MAX_CHARS: usize = 120;

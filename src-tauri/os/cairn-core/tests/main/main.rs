@@ -78,7 +78,6 @@ mod tenets;
 #[cfg(unix)]
 mod test_litter;
 mod thread_dormancy;
-mod threads;
 mod todos;
 mod transitions;
 mod watch_attention;

@@ -1,8 +1,9 @@
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::callback::write_report::AppliedChange;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::home::is_home_relative_target;
-use cairn_core::internal::resource_support::home::resolve_change_target_against_home;
+use cairn_core_base::resource_support::home::is_home_relative_target;
+use cairn_core_base::resource_support::home::resolve_change_target_against_home;
 use cairn_uri::{canonicalize_uri_identity, parse_uri};
 
 #[derive(Clone)]

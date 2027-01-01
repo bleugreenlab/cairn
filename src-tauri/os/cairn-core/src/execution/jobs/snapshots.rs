@@ -1433,7 +1433,7 @@ pub(crate) fn store_blocking_write_result_with_resolution(
     run_id: &str,
     session_id: &str,
     tool_use_id: &str,
-    blocking: crate::resource_support::blocking::BlockingResult,
+    blocking: cairn_core_base::resource_support::blocking::BlockingResult,
     is_error: bool,
     now: i32,
     turn_id: Option<&str>,

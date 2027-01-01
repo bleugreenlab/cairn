@@ -603,7 +603,7 @@ fn to_json(value: &impl Serialize) -> String {
 mod tests {
     use super::*;
     use cairn_common::executor_protocol::{DiskHealthStatus, MachineVolume, RemoteLinkState};
-    use cairn_core::internal::resource_support::executors::testing::{inspection, CAPTURED_AT};
+    use cairn_fleet::testing::executors::{inspection, CAPTURED_AT};
     use serde_json::Value;
 
     const GIB: u64 = 1024 * 1024 * 1024;

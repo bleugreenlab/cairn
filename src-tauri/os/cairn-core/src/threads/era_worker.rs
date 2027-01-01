@@ -89,7 +89,7 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job.job_id)
         .await
         .map_err(|error| error.to_string())?;
-    let Some(era) = crate::threads::eras::get_era(&db, &job.job_id, job.seq)
+    let Some(era) = cairn_core_base::threads::eras::get_era(&db, &job.job_id, job.seq)
         .await
         .map_err(|error| error.to_string())?
     else {
@@ -111,7 +111,7 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
         .resources()
         .era_source_digest(&db, &job.job_id, era.start_block, era.end_block)
         .await?;
-    let children = crate::threads::eras::era_children(&db, &job.job_id, job.seq)
+    let children = cairn_core_base::threads::eras::era_children(&db, &job.job_id, job.seq)
         .await
         .map_err(|error| error.to_string())?;
     let child_context = children

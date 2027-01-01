@@ -132,8 +132,8 @@ pub(super) async fn reusable_eras(
     job_id: &str,
     reuse: &CacheReuse<'_, '_>,
     limit: usize,
-) -> Result<Vec<cairn_core::threads::eras::ThreadEra>, String> {
-    let mut eras = cairn_core::threads::eras::list_eras(db, job_id, i64::MAX, 0)
+) -> Result<Vec<cairn_core_base::threads::eras::ThreadEra>, String> {
+    let mut eras = cairn_core_base::threads::eras::list_eras(db, job_id, i64::MAX, 0)
         .await
         .map_err(|error| format!("Failed to load thread eras: {error}"))?;
     eras.reverse();

@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
-use cairn_core::internal::resource_support::values::{
+use cairn_core_base::resource_support::values::{
     seed_tokens, SeedPolicy, ThreadSeed, VerbatimTurns,
 };
-use cairn_core::threads::compaction::{self, ChildMark, EntrySource, TocEntry};
 use cairn_core_base::storage::LocalDb;
+use cairn_core_base::threads::{
+    compaction,
+    compaction::{ChildMark, EntrySource, TocEntry},
+};
 
 use super::chapters::{build_entry, plan_chapters};
 use super::children::load::{hydrate_armed_merges, load_children};
@@ -276,7 +279,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
             end_at,
             child_text
         );
-        minted_eras.push(cairn_core::threads::compaction::EraMint {
+        minted_eras.push(cairn_core_base::threads::compaction::EraMint {
             start_block: live_start as i64,
             end_block: end_index as i64,
             started_at: start_at,

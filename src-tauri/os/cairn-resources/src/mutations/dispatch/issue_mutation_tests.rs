@@ -4317,7 +4317,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         &orch.db.local,
         PostScope::Corpus,
         &params,
-        cairn_core::internal::resource_support::paging::ReadLimits::Paged,
+        cairn_core_base::resource_support::paging::ReadLimits::Paged,
     )
     .await
     .unwrap();
@@ -4334,7 +4334,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
             key: "search".into(),
             value: "needle".into(),
         }],
-        cairn_core::internal::resource_support::paging::ReadLimits::Paged,
+        cairn_core_base::resource_support::paging::ReadLimits::Paged,
     )
     .await
     .unwrap_err();
@@ -4583,7 +4583,7 @@ async fn the_headlines_seen_patch_is_refused_to_every_resource_caller() {
         assert!(
             refusal
                 .error
-                .contains(cairn_core::threads::headlines::OPERATOR_ONLY_REFUSAL),
+                .contains(cairn_core_base::threads::headlines::OPERATOR_ONLY_REFUSAL),
             "{}",
             refusal.error
         );

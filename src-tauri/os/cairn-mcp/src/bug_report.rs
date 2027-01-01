@@ -245,8 +245,8 @@ async fn lookup_agent_type_for_run(db: &LocalDb, run_id: &str) -> DbResult<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::threads::testing::seed_thread_session;
     use cairn_core_base::storage::migrated_test_db;
+    use cairn_core_base::threads::testing::seed_thread_session;
 
     async fn fixture(
         status: axum::http::StatusCode,

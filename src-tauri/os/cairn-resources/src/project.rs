@@ -1,8 +1,11 @@
 use cairn_db::turso::params;
 
 use super::common::{lookup_project_by_key, read_resource, storage_error};
-use cairn_core::internal::resource_support::paging::{sql_limit, sql_offset, ReadLimits};
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
+use cairn_core_base::{
+    resource_support::paging::{sql_offset, ReadLimits},
+    storage::sql_limit,
+};
 
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;

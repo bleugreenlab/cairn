@@ -1,6 +1,6 @@
 use cairn_common::protocol::CallbackRequest;
 use cairn_core::internal::project_services::authority::*;
-use cairn_core::internal::resource_support::home::resolve_home_relative_against;
+use cairn_core_base::resource_support::home::resolve_home_relative_against;
 use cairn_fleet::project_services::authority;
 use cairn_fleet::project_services::runs::ServiceRun;
 use cairn_fleet::project_services::runs::{DelegatedScope, ServiceRunRole};

@@ -4,9 +4,10 @@ use super::super::projects::{
     apply_project_reference_patch, apply_project_settings_patch, apply_projects_create,
     resolve_project,
 };
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use cairn_core::internal::callback::read_policy::target_refusal;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::home::{
+use cairn_core_base::resource_support::home::{
     is_home_relative_target, resolve_home_relative_against, resolve_home_relative_resource_uri,
 };
 use cairn_db::storage::address_lookup::{lookup, KeyStep, Lookup, PROJECT_BY_KEY};
@@ -1761,7 +1761,7 @@ mod tests {
         let suffix = pointer_suffix(&orch, &viewer, None, project, row).await;
         assert!(suffix.contains("`cairn:@/2` · Private fact"), "{suffix}");
         let targets = ["cairn://db/projects/p", "cairn://p/prj/3"];
-        let thread = cairn_core::threads::testing::seed_record(&orch.db.local, "secret").await;
+        let thread = cairn_core_base::threads::testing::seed_record(&orch.db.local, "secret").await;
         thread
             .execute(
                 "INSERT INTO journal(kind, note) VALUES ('watch', 'Private')",

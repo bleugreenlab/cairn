@@ -43,11 +43,19 @@ cairn-platform = { path = "../cairn-platform" }
 cairn-common = { path = "../cairn-common", features = ["pq-sig"] }
 serde_json = "1.0"
 cairn-db = { path = "../cairn-db" }
+cairn-packs = { path = "../cairn-packs" }
+cairn-tokenize = { path = "../cairn-tokenize" }
+# The namespace parser must match the dialect executed by cairn-db.
+turso_ast = { git = "https://github.com/bleugreen/turso", rev = "05de0f336d682a789710f85f5e18bb1aa6659439" }
+turso_parser = { git = "https://github.com/bleugreen/turso", rev = "05de0f336d682a789710f85f5e18bb1aa6659439" }
+unigram = "0.2"
 
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
+cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
+ctor = { version = "1", default-features = false }
 cairn-storage = { path = "../cairn-storage", features = ["test-utils"] }
 cairn-session = { path = "../cairn-session" }
 cairn-common = { path = "../cairn-common", features = ["test-utils"] }
@@ -61,6 +69,10 @@ tokio = { version = "1", features = ["macros", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+[[test]]
+name = "main"
+required-features = ["test-utils"]
 
 [features]
 test-utils = ["dep:mockall", "cairn-platform/test-utils", "cairn-db/test-utils", "cairn-codec/test-utils", "cairn-storage/test-utils", "cairn-vcs/test-utils"]

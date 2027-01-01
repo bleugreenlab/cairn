@@ -34,9 +34,10 @@ pub(crate) use models_accounts::{
 };
 pub(crate) use projects::project_write_crossing_path;
 
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationFailure;
+use cairn_core_base::resource_support::values::ResourceMutationFailure;
 use cairn_uri::{classify_uri, CairnResource};
 
 pub(super) fn mode_name(mode: ChangeMode) -> &'static str {
@@ -228,7 +229,7 @@ pub(crate) async fn resource_for_request(
     request: &McpCallbackRequest,
     address: &str,
 ) -> Result<CairnResource, String> {
-    let target = cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
+    let target = cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
         &orch.db, request, address,
     )
     .await?;

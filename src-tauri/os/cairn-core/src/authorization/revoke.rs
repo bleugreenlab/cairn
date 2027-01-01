@@ -184,7 +184,7 @@ pub async fn revoke_as_operator(
     grant_id: &str,
     operator: &str,
 ) -> Result<AuthorityGrant, OperatorRevokeRefusal> {
-    let stored = crate::resource_support::grants::stored_grant_id(grant_id);
+    let stored = cairn_core_base::resource_support::grants::stored_grant_id(grant_id);
     let grant = super::get_grant(db, &stored)
         .await
         .map_err(OperatorRevokeRefusal::Storage)?

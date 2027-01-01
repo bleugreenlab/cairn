@@ -1,4 +1,4 @@
-use cairn_core::ReadLimits;
+use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::{LocalDb, MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
 use cairn_embeddings::embedder::Corpus;
 use cairn_embeddings::gateway_embedder;

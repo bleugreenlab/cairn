@@ -8,8 +8,8 @@ use cairn_uri::{
 use serde_json::Value;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::routes::FactRegistry;
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core_base::storage::{FactFilter, FactRow, FactScope, FactWake, RouteFiringRecord};
 
 const DEFAULT_LIMIT: usize = 50;
@@ -507,9 +507,7 @@ pub(crate) async fn list_page(
             routes_segment(&keys, row, &firings),
             row.record_ref,
         ));
-        unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
-            &out,
-        ));
+        unit_ends.push(cairn_core_base::resource_support::paging::record_end(&out));
     }
     if let Some(note) = scan_note {
         out.push_str(&note);
@@ -742,7 +740,7 @@ const FEEDBACK_OUTCOMES: [&str; 6] = [
 pub(crate) fn feedback_query(
     project: &str,
     params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
 ) -> Result<FeedbackQuery, String> {
     use cairn_core_base::storage::route_feedback::{Engagement, RouteFeedbackFilter};
     let mut filter = RouteFeedbackFilter {
@@ -768,10 +766,10 @@ pub(crate) fn feedback_query(
                 })?;
                 (requested, limit_note) = if asked < 1 {
                     let shown = match limits {
-                        cairn_core::internal::resource_support::paging::ReadLimits::Paged => {
+                        cairn_core_base::resource_support::paging::ReadLimits::Paged => {
                             format!("this page shows the default {FEEDBACK_DEFAULT_LIMIT}")
                         }
-                        cairn_core::internal::resource_support::paging::ReadLimits::Whole => "this read shows every row".to_string(),
+                        cairn_core_base::resource_support::paging::ReadLimits::Whole => "this read shows every row".to_string(),
                     };
                     (
                         None,
@@ -779,7 +777,7 @@ pub(crate) fn feedback_query(
                     )
                 } else {
                     let asked = usize::try_from(asked).unwrap_or(usize::MAX);
-                    let held = limits == cairn_core::internal::resource_support::paging::ReadLimits::Paged
+                    let held = limits == cairn_core_base::resource_support::paging::ReadLimits::Paged
                         && asked > FEEDBACK_MAX_LIMIT;
                     (
                         Some(asked),
@@ -937,7 +935,7 @@ pub async fn render_feedback(
     orch: &Orchestrator,
     project: &str,
     params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
 ) -> Result<String, String> {
     feedback_page(orch, project, params, limits)
         .await
@@ -948,8 +946,8 @@ pub(crate) async fn feedback_page(
     orch: &Orchestrator,
     project: &str,
     params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> Result<cairn_core::internal::resource_support::paging::RecordPage, String> {
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
+) -> Result<cairn_core_base::resource_support::paging::RecordPage, String> {
     let FeedbackQuery {
         filter,
         offset,
@@ -981,11 +979,9 @@ pub(crate) async fn feedback_page(
         out.push('\n');
         out.push_str(&render_feedback_row(row));
         out.push('\n');
-        ends.push(cairn_core::internal::resource_support::paging::record_end(
-            &out,
-        ));
+        ends.push(cairn_core_base::resource_support::paging::record_end(&out));
     }
-    Ok(cairn_core::internal::resource_support::paging::RecordPage {
+    Ok(cairn_core_base::resource_support::paging::RecordPage {
         body: out,
         noun: "rows",
         offset: usize::try_from(offset).unwrap_or(0),

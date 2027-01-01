@@ -1,15 +1,16 @@
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::thread_name::validate_thread_name;
 use cairn_uri::CairnResource;
 
 use super::headlines;
 use crate::db_rows;
-use cairn_core::internal::resource_support::sql_rows::PayloadUse;
-use cairn_core::internal::resource_support::sql_rows::TableShape;
+use cairn_core_base::resource_support::sql_rows::PayloadUse;
+use cairn_core_base::resource_support::sql_rows::TableShape;
 
 fn thread_model_selection(
     value: &serde_json::Value,
@@ -45,7 +46,7 @@ fn thread_model_selection(
         cairn_core::models::Model::new(model),
     ))
 }
-use cairn_core::threads::db_store::{
+use cairn_core_base::threads::db_store::{
     apply_write, police, split_write_sql, RowAction, RowKey, RowTarget, ThreadStore, WriteScope,
     WriteStatement,
 };
@@ -63,7 +64,7 @@ fn thread_db_refusal(project: &str, home: &cairn_uri::ThreadHome, issue: Option<
 
 enum Writer {
     Owner,
-    Grantee(cairn_core::threads::db_grants::DbGrant),
+    Grantee(crate::thread_db_grants::DbGrant),
 }
 
 impl Writer {
@@ -72,7 +73,7 @@ impl Writer {
             return Ok(());
         };
         let key = table.to_ascii_lowercase();
-        if !cairn_core::internal::resource_support::sql_schema::is_cairn_owned(&key) {
+        if !cairn_core_base::resource_support::sql_schema::is_cairn_owned(&key) {
             if let Some(id) = grant.table_grant_ids.get(&key) {
                 scope
                     .attribution
@@ -160,7 +161,7 @@ fn statement_params(
 }
 
 fn sql_param(value: &serde_json::Value) -> Result<cairn_db::turso::Value, String> {
-    cairn_core::internal::resource_support::sql_rows::sql_param(value)
+    cairn_core_base::resource_support::sql_rows::sql_param(value)
         .map_err(|error| format!("payload.params: {error}"))
 }
 
@@ -209,7 +210,7 @@ async fn thread_write_scope(
         if let Ok((context, _)) = lookup_run_routed(&orch.db, request).await {
             if cairn_uri::canonical_project(&context.project_key) == scope.project {
                 issue_number = context.issue_number;
-                if let Some(grant) = cairn_core::threads::db_grants::live_for_run(
+                if let Some(grant) = crate::thread_db_grants::live_for_run(
                     &orch.db.local,
                     &scope.project_id,
                     &scope.thread_id,
@@ -219,12 +220,13 @@ async fn thread_write_scope(
                 .map_err(|e| e.to_string())?
                 {
                     let node = lookup_home_uri_routed(&orch.db, request).await?;
-                    scope.attribution = Some(cairn_core::threads::db_store::GrantAttribution {
-                        grant_id: grant.id.clone(),
-                        issue: grant.issue_uri.clone(),
-                        node,
-                        run_id: request.run_id.clone(),
-                    });
+                    scope.attribution =
+                        Some(cairn_core_base::threads::db_store::GrantAttribution {
+                            grant_id: grant.id.clone(),
+                            issue: grant.issue_uri.clone(),
+                            node,
+                            run_id: request.run_id.clone(),
+                        });
                     return Ok((scope, Writer::Grantee(grant)));
                 }
             }
@@ -523,10 +525,10 @@ async fn write_target_shape(
         return Err(cairn_uri::reserved_table_segment_refusal(&root));
     }
     let db = ThreadStore::open(&orch.db.local, &scope.thread_id).await?;
-    cairn_core::internal::resource_support::sql_rows::load_shape(&db, table)
+    cairn_core_base::resource_support::sql_rows::load_shape(&db, table)
         .await
         .map_err(cairn_core_base::threads::store::sanitize_error)?
-        .ok_or_else(|| cairn_core::internal::resource_support::sql_rows::no_table(&root, table))
+        .ok_or_else(|| cairn_core_base::resource_support::sql_rows::no_table(&root, table))
 }
 
 pub(super) async fn project_id(
@@ -547,7 +549,7 @@ async fn mutate_db_grant(
     payload: &serde_json::Map<String, serde_json::Value>,
     dry_run: bool,
 ) -> ResourceMutationResult<String> {
-    use cairn_core::threads::db_grants;
+    use crate::thread_db_grants;
     let granting = payload.contains_key("grant");
     let operation = if granting { "grant" } else { "revoke" };
     let body = payload
@@ -637,7 +639,7 @@ async fn mutate_db_grant(
                     .ok_or_else(|| {
                         build_failure(index, item, "each table must be a non-empty string")
                     })?;
-                if cairn_core::internal::resource_support::sql_schema::is_cairn_owned(
+                if cairn_core_base::resource_support::sql_schema::is_cairn_owned(
                     &table.to_ascii_lowercase(),
                 ) {
                     return Err(build_failure(index, item, format!(
@@ -678,7 +680,7 @@ async fn mutate_db_grant(
             .map_err(|error| build_failure(index, item, error))?
     };
     let result = if granting {
-        db_grants::grant(
+        thread_db_grants::grant(
             &orch.db.local,
             &scope.project_id,
             &scope.thread_id,
@@ -689,7 +691,7 @@ async fn mutate_db_grant(
         .await
         .map(|_| ())
     } else {
-        db_grants::revoke(
+        thread_db_grants::revoke(
             &orch.db.local,
             &scope.project_id,
             &scope.thread_id,
@@ -1014,7 +1016,7 @@ pub(super) async fn dispatch(
                 .map_err(|error| build_failure(index, item, error))?;
             let scoped = format!(
                 "{collection}{}",
-                cairn_core::internal::resource_support::sql_rows::describe_filters(&filters)
+                cairn_core_base::resource_support::sql_rows::describe_filters(&filters)
             );
             let verb = if action == RowAction::Update {
                 "Updated"

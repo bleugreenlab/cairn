@@ -55,7 +55,7 @@ async fn thread_name(db: &LocalDb) -> String {
 
 async fn written_intent(db: &std::sync::Arc<LocalDb>, run: &str) -> Option<String> {
     let thread_id = format!("thread-{run}");
-    let store = cairn_core::threads::db_store::ThreadStore::open(db, &thread_id)
+    let store = cairn_core_base::threads::db_store::ThreadStore::open(db, &thread_id)
         .await
         .unwrap();
     store

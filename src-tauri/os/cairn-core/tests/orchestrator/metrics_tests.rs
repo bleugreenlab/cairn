@@ -979,17 +979,15 @@ async fn documented_queue_metrics_read_through_the_typed_evaluator() {
     let read = |sql: String| {
         let db = db.clone();
         async move {
-            cairn_core::internal::resource_support::sql_policy::validate_read_only_sql(&sql)
-                .unwrap();
+            cairn_core_base::resource_support::sql_policy::validate_read_only_sql(&sql).unwrap();
             let read = cairn_core_base::storage::AdHocRead {
                 bound: std::time::Duration::from_secs(5),
                 on_behalf_of: None,
             };
-            let rows = cairn_core::internal::resource_support::sql_values::read_typed_rows(
-                &db, read, &sql, 1,
-            )
-            .await
-            .unwrap();
+            let rows =
+                cairn_core_base::resource_support::sql_values::read_typed_rows(&db, read, &sql, 1)
+                    .await
+                    .unwrap();
             reading_from_rows(&rows).unwrap()
         }
     };

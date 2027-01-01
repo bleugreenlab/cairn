@@ -26,7 +26,7 @@ pub fn target_is_rebase(target: &str) -> bool {
 }
 
 pub(crate) fn recorded_target_is_rebase(target: &str) -> bool {
-    match crate::resource_support::home::resolve_home_relative_against(
+    match cairn_core_base::resource_support::home::resolve_home_relative_against(
         "cairn://p/any/1/1/any",
         target,
     ) {

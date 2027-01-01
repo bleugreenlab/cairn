@@ -1,12 +1,13 @@
 use super::super::{build_failure, payload_non_empty_str, payload_str};
 use cairn_common::authorization::AuthorityLifetimeKind;
+use cairn_common::contract::ChangeItem;
 use cairn_core::internal::authorization::permission::{
     AnswerSurface, PermissionAnswer, PermissionDecision, PermissionScope, ResolveOutcome,
 };
 use cairn_core::internal::authorization::prompts as planning;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 fn keep_last_answer_per_question(

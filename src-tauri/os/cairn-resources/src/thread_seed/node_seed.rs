@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use cairn_core::internal::resource_support::values::{seed_tokens, NodeSeed, VerbatimTurns};
-use cairn_core::threads::compaction::TocEntry;
+use cairn_core_base::resource_support::values::{seed_tokens, NodeSeed, VerbatimTurns};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::threads::compaction::TocEntry;
 use cairn_db::storage::events::history::statements::JOB_RUN_ORDINALS;
 use cairn_db::storage::message_replacements::JournalPosition;
 use cairn_db::storage::session_rollovers::{seeding_handoff, unseen_runs, Rollover};

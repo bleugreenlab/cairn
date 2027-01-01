@@ -1,5 +1,6 @@
+use cairn_common::contract::ChangeItem;
 use cairn_common::protocol::DispatchOrigin;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core::routes::feedback::testing::*;
@@ -748,7 +749,7 @@ async fn the_read_filters_and_refuses_unknown_values() {
                 &orch,
                 "cairn",
                 &params,
-                cairn_core::internal::resource_support::paging::ReadLimits::Paged,
+                cairn_core_base::resource_support::paging::ReadLimits::Paged,
             )
             .await
         }

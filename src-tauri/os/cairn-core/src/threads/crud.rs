@@ -371,7 +371,7 @@ pub(crate) async fn birth_conn(
         touch_hierarchy_conn(conn, parent_id).await?;
     }
     if birth.refuse_former_address {
-        if let Some((_, holder)) = super::aliases::alias_in_scope_conn(
+        if let Some((_, holder)) = cairn_core_base::threads::aliases::alias_in_scope_conn(
             conn,
             &input.project_id,
             input.parent_thread_id.as_deref(),
@@ -388,7 +388,7 @@ pub(crate) async fn birth_conn(
                         )));
         }
     }
-    super::aliases::claim_name_conn(
+    cairn_core_base::threads::aliases::claim_name_conn(
         conn,
         &input.project_id,
         input.parent_thread_id.as_deref(),
@@ -449,7 +449,7 @@ pub struct ThreadUpdate {
     pub thread: Thread,
     pub previous: Thread,
     pub closed_children: Vec<(Thread, Thread)>,
-    pub took_former_address: Option<super::aliases::TakenAddress>,
+    pub took_former_address: Option<cairn_core_base::threads::aliases::TakenAddress>,
     pub renamed_children: Vec<(Thread, Thread)>,
 }
 
@@ -544,7 +544,7 @@ pub async fn update_by(
             let renamed = name != previous.name;
             let parent = previous.parent_thread_id.as_deref();
             let took_former_address = if renamed {
-                super::aliases::claim_name_conn(conn, &previous.project_id, parent, &name, &id)
+                cairn_core_base::threads::aliases::claim_name_conn(conn, &previous.project_id, parent, &name, &id)
                     .await?
             } else {
                 None
@@ -569,7 +569,7 @@ pub async fn update_by(
                 }
             })?;
             if renamed {
-                super::aliases::record_conn(
+                cairn_core_base::threads::aliases::record_conn(
                     conn,
                     &previous.project_id,
                     parent,

@@ -257,7 +257,7 @@ pub(super) async fn read_thread(
                 "- [intent]({canonical}/db/intent/1) · [journal]({canonical}/db/journal)\n"
             ));
             let read_through =
-                match cairn_core::threads::headlines::reporting_cursor_conn(conn, &id).await {
+                match cairn_core_base::threads::headlines::reporting_cursor_conn(conn, &id).await {
                     Ok(reader) => reader.read_through_line(chrono::Utc::now().timestamp()),
                     Err(error) => format!("How far its reader has read is unknown: {error}"),
                 };

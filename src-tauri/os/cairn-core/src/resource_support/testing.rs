@@ -3,22 +3,24 @@ use cairn_common::references::ReferenceEntry;
 
 use cairn_platform::stack::BoxFuture;
 
-use super::blocking::{BlockingGroupOutcome, BlockingKind};
 use super::channels::ConversationRow;
 use super::port::{NormalizedPayloads, ResourcePort};
-use super::values::{
-    NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
-    ResourceAppliedChange, ResourceMutationResult, ResourceTargetHash, SeedPolicy, ThreadSeed,
-};
 use crate::authorization::prepare::Prepared;
-use crate::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use crate::callback::types::{ChangeMode, McpCallbackRequest};
 use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
-use crate::threads::db_store::ThreadStore;
-use crate::threads::namespace::SqlSource;
+use cairn_common::blocking_append::BlockingKind;
+use cairn_common::contract::ChangeItem;
+use cairn_core_base::resource_support::blocking::BlockingGroupOutcome;
+use cairn_core_base::resource_support::values::{
+    NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
+    ResourceAppliedChange, ResourceMutationResult, ResourceTargetHash, SeedPolicy, ThreadSeed,
+};
 use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
+use cairn_core_base::threads::db_store::ThreadStore;
+use cairn_core_base::threads::namespace::SqlSource;
 
 pub(crate) struct ResourceTripwire;
 
@@ -151,12 +153,12 @@ impl ResourcePort for ResourceTripwire {
         &'a self,
         _: &'a Orchestrator,
         _: &'a McpCallbackRequest,
-        _: &'a crate::resource_support::sql_values::TypedSqlRead,
+        _: &'a cairn_core_base::resource_support::sql_values::TypedSqlRead,
     ) -> BoxFuture<
         'a,
         Result<
-            crate::resource_support::sql_values::TypedSqlRows,
-            crate::resource_support::sql_values::TypedSqlError,
+            cairn_core_base::resource_support::sql_values::TypedSqlRows,
+            cairn_core_base::resource_support::sql_values::TypedSqlError,
         >,
     > {
         tripped("read_typed_sql")
@@ -216,7 +218,7 @@ impl ResourcePort for ResourceTripwire {
         _: &'a Orchestrator,
         _: &'a LocalDb,
         _: &'a DbJob,
-        _: &'a crate::resource_support::values::ReplacementCut,
+        _: &'a cairn_core_base::resource_support::values::ReplacementCut,
         _: i64,
         _: SeedPolicy,
         _: &'a WorkObserver,
@@ -385,12 +387,12 @@ impl ResourcePort for EventSeedResourcePort {
         &'a self,
         orch: &'a Orchestrator,
         req: &'a McpCallbackRequest,
-        read: &'a crate::resource_support::sql_values::TypedSqlRead,
+        read: &'a cairn_core_base::resource_support::sql_values::TypedSqlRead,
     ) -> BoxFuture<
         'a,
         Result<
-            crate::resource_support::sql_values::TypedSqlRows,
-            crate::resource_support::sql_values::TypedSqlError,
+            cairn_core_base::resource_support::sql_values::TypedSqlRows,
+            cairn_core_base::resource_support::sql_values::TypedSqlError,
         >,
     > {
         ResourceTripwire.read_typed_sql(orch, req, read)
@@ -456,7 +458,7 @@ impl ResourcePort for EventSeedResourcePort {
             }
             Ok(Some(NodeSeed {
                 content: lines.join("\n"),
-                verbatim: super::values::VerbatimTurns {
+                verbatim: cairn_core_base::resource_support::values::VerbatimTurns {
                     kept: vec![0],
                     total: 1,
                 },
@@ -488,7 +490,7 @@ impl ResourcePort for EventSeedResourcePort {
         orch: &'a Orchestrator,
         db: &'a LocalDb,
         job: &'a DbJob,
-        cut: &'a crate::resource_support::values::ReplacementCut,
+        cut: &'a cairn_core_base::resource_support::values::ReplacementCut,
         now: i64,
         policy: SeedPolicy,
         observer: &'a WorkObserver,

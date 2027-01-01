@@ -1,4 +1,4 @@
-use cairn_core::internal::resource_support::values::PackMutationResult;
+use cairn_core_base::resource_support::values::PackMutationResult;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

@@ -195,7 +195,7 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
     )
     .await
     .unwrap();
-    let import = cairn_core::threads::store_import::import_stores(&db, &stores, |_, _| {})
+    let import = cairn_core_base::threads::store_import::import_stores(&db, &stores, |_, _| {})
         .await
         .unwrap();
     assert!(import.held.is_empty(), "{:?}", import.held);
@@ -217,7 +217,7 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
     )
     .await
     .unwrap();
-    cairn_core::threads::testing::seed_record(&db, "thread-export")
+    cairn_core_base::threads::testing::seed_record(&db, "thread-export")
         .await
         .execute_script(format!(
             "INSERT INTO journal(kind, note) VALUES ('event', 'ordinary entry {secret}');

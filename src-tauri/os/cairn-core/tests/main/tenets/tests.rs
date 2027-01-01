@@ -120,7 +120,7 @@ async fn yes_approves_the_statement_and_records_the_answerers_appearance() {
     assert_eq!(tenet.statement, "X is done via Y, not Z.");
     assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 1);
 
-    let appearance = remote_appearance(human());
+    let appearance = cairn_common::identity::testing::remote_appearance(human());
     let answered = answer_with(
         &db,
         tenet.number,
@@ -915,7 +915,7 @@ async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
         .unwrap_err();
     assert!(stale.contains("reworded again"), "{stale}");
 
-    let appearance = remote_appearance(human());
+    let appearance = cairn_common::identity::testing::remote_appearance(human());
     let answered = answer_with(
         &db,
         1,

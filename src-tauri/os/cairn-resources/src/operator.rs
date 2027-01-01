@@ -4,7 +4,7 @@ use cairn_core::channels::{
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_core_base::resource_support::paging::ReadLimits;
 
 use crate::channels::{
     at_ms, bounded_limit, delivery_state, outbound_sender, provider_named, transport_status,

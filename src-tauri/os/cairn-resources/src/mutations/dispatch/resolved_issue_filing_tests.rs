@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use super::thread_adoption_tests::{add_issue, request};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core::internal::execution::gates::sweep::testing::{count, env, execution, Env};
 
 async fn file(env: &Env, number: i32, dry_run: bool) -> Result<String, String> {

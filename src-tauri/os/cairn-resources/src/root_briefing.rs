@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use cairn_core::internal::resource_support::values::seed_tokens;
-use cairn_core::threads::headlines::{self, HeadlineFilter};
+use cairn_core_base::resource_support::values::seed_tokens;
+use cairn_core_base::threads::{headlines, headlines::HeadlineFilter};
 use cairn_db::models::Thread;
 use cairn_db::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;

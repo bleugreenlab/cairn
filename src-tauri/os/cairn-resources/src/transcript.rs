@@ -1390,8 +1390,8 @@ pub(super) fn grep_transcript_content(
     opts: &DigestOptions,
     payload: &cairn_mcp::handlers::search::GrepPayload,
     raw_uri: &str,
-) -> Result<cairn_core::internal::resource_support::values::GrepWindow, String> {
-    use cairn_core::internal::resource_support::values::GrepWindow;
+) -> Result<cairn_core_base::resource_support::values::GrepWindow, String> {
+    use cairn_core_base::resource_support::values::GrepWindow;
     use cairn_mcp::handlers::search::grep_materialized_body;
 
     grep_materialized_body("", payload)?;

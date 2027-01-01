@@ -108,9 +108,9 @@ impl MeasurementHost for CoreAttentionHost {
     }
     fn validate_statement(&self, source: &str, statement: &str) -> Result<(), String> {
         if source != APP_DB_SOURCE {
-            return crate::resource_support::search_sql::validate(statement);
+            return cairn_core_base::resource_support::search_sql::validate(statement);
         }
-        crate::resource_support::sql_policy::validate_read_only_sql(statement)
+        cairn_core_base::resource_support::sql_policy::validate_read_only_sql(statement)
     }
     fn read_measure<'a>(
         &'a self,
@@ -329,8 +329,8 @@ async fn read_metric_rows(
     sql: &str,
 ) -> Result<TypedRows, String> {
     let statement = sql.trim().trim_end_matches(';').trim().to_string();
-    crate::resource_support::sql_policy::refuse_retired_rulings(&statement)?;
-    crate::resource_support::sql_policy::validate_read_only_sql(&statement)?;
+    cairn_core_base::resource_support::sql_policy::refuse_retired_rulings(&statement)?;
+    cairn_core_base::resource_support::sql_policy::validate_read_only_sql(&statement)?;
     let params = [cairn_common::query::QueryParam {
         key: "sql".to_string(),
         value: statement.clone(),
@@ -339,22 +339,27 @@ async fn read_metric_rows(
         .resources()
         .agent_sql_read(orch, request, &params)
         .await;
-    crate::resource_support::sql_values::read_typed_rows(&orch.db.local, read, &statement, 1)
-        .await
-        .map_err(|error| match error {
-            DbError::ReadBoundExceeded { bound, elapsed, .. } => format!(
-                "the query was cut after {elapsed:.1?}: cairn://db reads are bounded at {bound:?}"
-            ),
-            DbError::ReadInterruptedForMaintenance {
-                elapsed,
-                attempts,
-                still_closed_after,
-                ..
-            } => crate::resource_support::sql_values::maintenance_interruption(
-                elapsed,
-                attempts,
-                still_closed_after,
-            ),
-            other => format!("SQL query failed: {other}"),
-        })
+    cairn_core_base::resource_support::sql_values::read_typed_rows(
+        &orch.db.local,
+        read,
+        &statement,
+        1,
+    )
+    .await
+    .map_err(|error| match error {
+        DbError::ReadBoundExceeded { bound, elapsed, .. } => format!(
+            "the query was cut after {elapsed:.1?}: cairn://db reads are bounded at {bound:?}"
+        ),
+        DbError::ReadInterruptedForMaintenance {
+            elapsed,
+            attempts,
+            still_closed_after,
+            ..
+        } => cairn_core_base::resource_support::sql_values::maintenance_interruption(
+            elapsed,
+            attempts,
+            still_closed_after,
+        ),
+        other => format!("SQL query failed: {other}"),
+    })
 }

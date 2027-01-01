@@ -823,7 +823,8 @@ async fn apply_sync(
     target: &str,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::ChangeMode;
 
     cairn_resources::testing::mutations::dispatch_resource_change(
         &fx.orch,

@@ -3,7 +3,7 @@ use cairn_common::read::{ReadSegment, SegmentKind};
 use super::reads;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::home::{
+use cairn_core_base::resource_support::home::{
     is_home_relative_target, resolve_home_relative_against,
 };
 

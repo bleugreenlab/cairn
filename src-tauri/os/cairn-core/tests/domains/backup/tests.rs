@@ -244,7 +244,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     )
     .await
     .unwrap();
-    cairn_core::threads::testing::seed_record(&orch.db.local, "backup-thread")
+    cairn_core_base::threads::testing::seed_record(&orch.db.local, "backup-thread")
         .await
         .execute_script(
             "INSERT INTO journal(kind, note) VALUES ('decision', 'kept');
@@ -390,7 +390,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         Some("shared"),
     );
     let restored = Arc::new(restored);
-    let record = cairn_core::threads::db_store::ThreadStore::open(&restored, "backup-thread")
+    let record = cairn_core_base::threads::db_store::ThreadStore::open(&restored, "backup-thread")
         .await
         .unwrap();
     assert_eq!(

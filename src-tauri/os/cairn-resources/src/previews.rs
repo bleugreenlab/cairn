@@ -3,9 +3,9 @@ use crate::common::{
 };
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core::previews::card::{self, PreviewCard, PreviewScreenshot};
 use cairn_core::previews::screenshots;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_core_base::storage::RowExt;
 use cairn_uri::CairnResource;
 use serde::Serialize;

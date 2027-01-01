@@ -9,8 +9,8 @@ use crate::transcript::{
 };
 
 use cairn_common::query::QueryParam;
-use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core::internal::resource_support::values::GrepWindow;
+use cairn_core_base::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::values::GrepWindow;
 use cairn_core_base::storage::LocalDb;
 use cairn_mcp::handlers::search::GrepPayload;
 use cairn_models::continuation::DigestOptions;

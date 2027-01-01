@@ -258,7 +258,8 @@ async fn a_comment_reads_at_its_own_uri_under_its_post() {
 
 #[tokio::test]
 async fn a_scoped_comment_watch_delivers_once_and_obeys_its_lifecycle() {
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
     use cairn_resources::testing::mutations::dispatch_resource_change;
     use serde_json::json;
 

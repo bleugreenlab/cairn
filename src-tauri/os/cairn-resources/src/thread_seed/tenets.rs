@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use cairn_core::internal::resource_support::values::seed_tokens;
-use cairn_core::threads::record::ThreadRecord;
+use crate::thread_record::ThreadRecord;
+use cairn_core_base::resource_support::values::seed_tokens;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_platform::stack::BoxFuture;

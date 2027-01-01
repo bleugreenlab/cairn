@@ -93,7 +93,7 @@ impl AttentionHost for CoreAttentionHost {
         condition: &'a WakeCondition,
     ) -> BoxFuture<'a, ConditionOutcome> {
         Box::pin(async move {
-            let db = match crate::threads::db_store::ThreadStore::open(
+            let db = match cairn_core_base::threads::db_store::ThreadStore::open(
                 &self.0.db.local,
                 &condition.home_id,
             )
@@ -247,7 +247,7 @@ impl AttentionHost for CoreAttentionHost {
                 Ok(Some(title)) => title,
                 _ => child_issue_uri.to_string(),
             };
-            let mark = crate::threads::compaction::ChildMark {
+            let mark = cairn_core_base::threads::compaction::ChildMark {
                 child_issue_id: child_issue_id.to_string(),
                 child_issue_uri: child_issue_uri.to_string(),
                 child_title: title,
@@ -255,7 +255,8 @@ impl AttentionHost for CoreAttentionHost {
                 marked_at: chrono::Utc::now().timestamp(),
             };
             if let Err(error) =
-                crate::threads::compaction::mark_child_terminal(db, recipient, &mark).await
+                cairn_core_base::threads::compaction::mark_child_terminal(db, recipient, &mark)
+                    .await
             {
                 log::warn!(
                     "thread chapter mark for {} on {child_issue_uri} failed: {error}",

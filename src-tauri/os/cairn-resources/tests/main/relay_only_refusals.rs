@@ -1,5 +1,5 @@
 use crate::mcp_run_execution_fixtures::{agent_snapshot, request, run_text, setup_with_agent};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_common::contract::{ChangeItem, ChangeMode};
 use cairn_core::models::AgentNetwork;
 use cairn_mcp::handlers::run::{handle_run, host_batch_testing as batches};
 use serde_json::json;

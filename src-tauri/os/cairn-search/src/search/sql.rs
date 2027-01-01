@@ -12,11 +12,14 @@ use super::resource::{
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
-use cairn_core::internal::resource_support::search_sql::{self, rewrite, Plan};
-use cairn_core::internal::resource_support::sql_rows::coerce_for_column;
-use cairn_core::internal::resource_support::sql_rows::load_shape;
-use cairn_core::internal::resource_support::sql_rows::pk_segment;
+use cairn_core_base::resource_support::paging::{record_end, ReadLimits, RecordPage};
+use cairn_core_base::resource_support::sql_rows::coerce_for_column;
+use cairn_core_base::resource_support::sql_rows::load_shape;
+use cairn_core_base::resource_support::sql_rows::pk_segment;
+use cairn_core_base::resource_support::{
+    search_sql,
+    search_sql::{rewrite, Plan},
+};
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::storage::census::quote_identifier;
 
@@ -138,7 +141,7 @@ async fn execute(
     db.read_ad_hoc(read, move |conn| {
         let sql = sql.clone();
         Box::pin(async move {
-            cairn_core::internal::resource_support::sql_values::enter_query_only(conn).await;
+            cairn_core_base::resource_support::sql_values::enter_query_only(conn).await;
             let mut rows = conn.query(&sql, ()).await?;
             let columns = rows.column_names();
             let mut skipped = 0;
@@ -215,7 +218,7 @@ async fn thread_rows_json(db: &Arc<LocalDb>, keys: &BTreeSet<String>) -> HashMap
     }
     let mut out = HashMap::new();
     for ((thread_id, table), members) in groups {
-        let db = cairn_core::threads::db_store::ThreadStore {
+        let db = cairn_core_base::threads::db_store::ThreadStore {
             thread_id: thread_id.to_string(),
             db: db.clone(),
         };
@@ -262,7 +265,7 @@ async fn thread_rows_json(db: &Arc<LocalDb>, keys: &BTreeSet<String>) -> HashMap
                 for (index, name) in columns.iter().enumerate() {
                     object.insert(
                         name.clone(),
-                        cairn_core::internal::resource_support::sql_values::sql_value_to_json(
+                        cairn_core_base::resource_support::sql_values::sql_value_to_json(
                             row.get_value(index)?,
                         ),
                     );
@@ -424,7 +427,7 @@ pub(super) async fn run(
     params: &[QueryParam],
     started: Instant,
 ) -> Result<RecordPage, String> {
-    use cairn_core::internal::resource_support::sql_policy;
+    use cairn_core_base::resource_support::sql_policy;
     let error = match run_statement(orch, request, scope, grant, sql, params, started).await {
         Ok(page) => return Ok(page),
         Err(error)
@@ -480,7 +483,7 @@ fn search_read_failure(error: DbError) -> String {
             "{} Narrow it so it finishes between folds: push text matching and dates into \
              hits('query', 'kind=...&since=...') and filter on an indexed column (project, \
              issue, thread, created_at).",
-            cairn_core::internal::resource_support::sql_values::maintenance_interruption(
+            cairn_core_base::resource_support::sql_values::maintenance_interruption(
                 elapsed,
                 attempts,
                 still_closed_after
@@ -597,9 +600,7 @@ async fn run_statement(
         started.elapsed().as_millis()
     );
     if let Some(retry) = &read.retried {
-        out.push_str(
-            &cairn_core::internal::resource_support::sql_values::maintenance_retry_note(retry),
-        );
+        out.push_str(&cairn_core_base::resource_support::sql_values::maintenance_retry_note(retry));
         out.push('\n');
     }
     out.push_str(&page.columns.join("\t"));
@@ -609,9 +610,7 @@ async fn run_statement(
         out.push_str(
             &row.into_iter()
                 .map(|value| {
-                    cairn_core::internal::resource_support::sql_values::render_sql_value(
-                        value, limits,
-                    )
+                    cairn_core_base::resource_support::sql_values::render_sql_value(value, limits)
                 })
                 .collect::<Vec<_>>()
                 .join("\t"),

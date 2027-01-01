@@ -1,11 +1,12 @@
 use super::super::{build_failure, payload_non_empty_str};
 use super::Writer;
+use cairn_common::contract::ChangeItem;
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::check_placement::CheckPlacementOverride;
 use cairn_core::internal::execution::checks::requests::{self, CheckRequestSpec};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_core_base::storage::LocalDb;
 use cairn_uri::CairnResource;
 use serde::Deserialize;

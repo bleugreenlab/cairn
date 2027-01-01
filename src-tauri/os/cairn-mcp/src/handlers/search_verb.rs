@@ -8,7 +8,7 @@ use cairn_common::search_call::{
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
+use cairn_core_base::resource_support::home::resolve_home_relative_resource_uri;
 use cairn_search::{Answer, Carrier, SearchBatch, SearchPlace, TreeEngine, TreeSearch};
 use cairn_uri::legacy::Legacy;
 use cairn_uri::CairnResource;

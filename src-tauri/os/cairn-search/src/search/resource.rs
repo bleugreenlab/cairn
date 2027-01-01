@@ -20,8 +20,8 @@ use super::{
 use cairn_core::internal::authorization::protected::ProjectReads;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core::models::{Excerpt, SearchContentType, SearchFilters};
+use cairn_core_base::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
 

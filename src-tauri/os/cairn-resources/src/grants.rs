@@ -1,4 +1,4 @@
-use cairn_core::internal::resource_support::grants::stored_grant_id;
+use cairn_core_base::resource_support::grants::stored_grant_id;
 use std::collections::HashMap;
 
 use cairn_common::authorization::{

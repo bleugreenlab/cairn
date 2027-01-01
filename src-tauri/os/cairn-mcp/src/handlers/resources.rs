@@ -1352,7 +1352,7 @@ mod tests {
 #[cfg(test)]
 mod task_home_coverage_tests {
     use super::resource_uri_hint;
-    use cairn_core::internal::resource_support::home::resolve_home_relative_against;
+    use cairn_core_base::resource_support::home::resolve_home_relative_against;
     use cairn_uri::{delegate_thread_descendant, parse_uri, CairnResource, ResourceKind};
     use std::collections::BTreeSet;
 

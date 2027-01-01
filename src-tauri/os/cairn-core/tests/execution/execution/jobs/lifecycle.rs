@@ -209,7 +209,7 @@ mod prepared_launch_author_tests {
 
 mod rebuild_cause_tests {
     use super::{rebuild_cause_line, RebuildCause};
-    use cairn_core::internal::resource_support::values::{seed_tokens, VerbatimTurns};
+    use cairn_core_base::resource_support::values::{seed_tokens, VerbatimTurns};
 
     #[test]
     fn an_idle_rebuild_names_the_horizon_the_sizes_and_the_verbatim_turns() {

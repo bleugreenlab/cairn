@@ -144,11 +144,9 @@ cairn-cell = { path = "../cairn-cell" }
 # sole owner of the turso + rustls edges: cairn-core reaches every `turso::` type
 # and the `params!` macro through the `cairn_db::turso` re-export (and its rustls
 # crypto-provider install through `storage::install_crypto_provider`), so it no
-# longer names either crate in this manifest.
+# longer names either crate in this manifest. The turso_ast and turso_parser
+# pins, which must match cairn-db's revision, are in cairn-core-base.
 cairn-db = { path = "../cairn-db" }
-# The namespace parser must match the dialect executed by cairn-db.
-turso_ast = { git = "https://github.com/bleugreen/turso", rev = "05de0f336d682a789710f85f5e18bb1aa6659439" }
-turso_parser = { git = "https://github.com/bleugreen/turso", rev = "05de0f336d682a789710f85f5e18bb1aa6659439" }
 
 # Optional: test utilities (mocking)
 mockall = { version = "0.13", optional = true }

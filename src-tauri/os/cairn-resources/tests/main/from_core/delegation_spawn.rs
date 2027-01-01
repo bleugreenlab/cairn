@@ -121,14 +121,13 @@ async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
         origin: None,
         callback_id: None,
     };
-    let collection =
-        cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
-            &orch.db,
-            &request,
-            "cairn:~/tasks",
-        )
-        .await
-        .unwrap();
+    let collection = cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
+        &orch.db,
+        &request,
+        "cairn:~/tasks",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         collection,
         "cairn://p/prj/7/1/builder/task/bound-final/tasks"

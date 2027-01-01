@@ -12,12 +12,12 @@ use cairn_core::internal::callback::read_policy::{
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::sql_policy::{
+use cairn_core_base::resource_support::sql_policy::{
     referenced_tables, sql_identifiers, validate_read_only_sql, CatalogEntry,
 };
-use cairn_core::threads::namespace::{query_all, SqlSource};
 use cairn_core_base::run_context::{project_installation_read_access, InstallationReadAccess};
 use cairn_core_base::storage::RowExt;
+use cairn_core_base::threads::namespace::{query_all, SqlSource};
 use turso_ast::{Cmd, Stmt};
 use turso_parser::parser::Parser;
 
@@ -380,15 +380,14 @@ fn gate_target(
     has_thread: bool,
     target: &str,
 ) -> Result<PageTarget, String> {
-    let resolved = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
-    {
+    let resolved = if cairn_core_base::resource_support::home::is_home_relative_target(target) {
         if !has_thread && target.starts_with("cairn:~/db") {
             return Err(
                 "a draft page has no thread database; its thread adopts it first, and then cairn:~/db is that thread's"
                     .to_string(),
             );
         }
-        cairn_core::internal::resource_support::home::resolve_home_relative_against(home, target)
+        cairn_core_base::resource_support::home::resolve_home_relative_against(home, target)
             .ok_or_else(|| format!("could not resolve against the page's owner {home}"))?
     } else {
         target.to_string()

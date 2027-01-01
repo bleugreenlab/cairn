@@ -3,10 +3,11 @@ use cairn_uri::CairnResource;
 use super::super::build_failure;
 use super::append_payload;
 use crate::channels::check_send_length;
+use cairn_common::contract::ChangeItem;
 use cairn_core::channels::{agent_message, provider_notify_fit, ConversationProvider};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -131,7 +132,8 @@ async fn send(
 mod tests {
     use super::super::dispatch_resource_change;
     use super::agent_message;
-    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+    use cairn_common::contract::ChangeItem;
+    use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
@@ -415,7 +417,7 @@ mod tests {
             &reader,
             "imessage",
             &[],
-            cairn_core::internal::resource_support::paging::ReadLimits::for_request(&reader),
+            cairn_core_base::resource_support::paging::ReadLimits::for_request(&reader),
         )
         .await
         .unwrap();
@@ -435,7 +437,7 @@ mod tests {
             &other_reader,
             "imessage",
             &[],
-            cairn_core::internal::resource_support::paging::ReadLimits::for_request(&other_reader),
+            cairn_core_base::resource_support::paging::ReadLimits::for_request(&other_reader),
         )
         .await
         .unwrap();

@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core::internal::execution::gates::sweep::testing::{count, env, Env};
 
 const ALPHA: &str = "run-alpha";

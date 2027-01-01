@@ -13,7 +13,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::channels::{
     send_example, ConversationDeliverability, ConversationRow, RUNTIME_DEGRADED, RUNTIME_UP,
 };
-use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_mcp::channels::runtime_status;
 use cairn_uri::{parse_uri, CairnResource};
 use std::collections::HashMap;
@@ -665,7 +665,7 @@ pub async fn operator_write(
     payload: Option<serde_json::Value>,
 ) -> Result<String, String> {
     channels_target(target)?;
-    let item = cairn_core::internal::callback::types::ChangeItem {
+    let item = cairn_common::contract::ChangeItem {
         target: target.to_string(),
         mode,
         payload,

@@ -11,7 +11,7 @@ use super::reads;
 use super::resource::{format_time, parse_limit, parse_offset, row_head};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 const DEFAULT_RESULTS: usize = 20;

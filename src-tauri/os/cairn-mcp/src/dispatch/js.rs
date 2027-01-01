@@ -282,7 +282,7 @@ async fn execute_js_binding(
             Ok(BindingResult::Data(value))
         }
         Binding::Db => {
-            use cairn_core::internal::resource_support::sql_values::{
+            use cairn_core_base::resource_support::sql_values::{
                 sql_value_to_js_json, SqlRowsCut, TypedSqlRead, JS_SQL_ROW_OBJECT_BYTES,
             };
             #[derive(Default, serde::Deserialize)]

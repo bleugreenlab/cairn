@@ -1,5 +1,6 @@
+use cairn_common::contract::ChangeItem;
 use cairn_common::identity::PrincipalRef;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::gates::sweep::sweep_at;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use super::reads::{self, OutboundCall, StoredResult, WebAudit, STORED_DEPTH};
 use super::resource::Scrubber;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::resource_support::paging::{record_end, RecordPage};
 use cairn_core::models::Excerpt;
+use cairn_core_base::resource_support::paging::{record_end, RecordPage};
 use cairn_embeddings::turns::elapsed_ms;
 
 use cairn_core::internal::orchestrator::Orchestrator;

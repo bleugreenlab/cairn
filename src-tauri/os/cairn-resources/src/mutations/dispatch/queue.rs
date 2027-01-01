@@ -3,12 +3,13 @@ use cairn_common::authorization::{
     ActDigest, AuthorityAction, AuthorityDecision, AuthorityMutation, AuthorityPlace,
     AuthorityRequest, AuthorityScope,
 };
+use cairn_common::contract::ChangeItem;
 use cairn_core::authorization::prepare::Prepared;
 use cairn_core::internal::authorization::authority_prompt::QueueMoveOwner;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::queue;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_core_base::storage::RowExt;
 use cairn_uri::CairnResource;
 

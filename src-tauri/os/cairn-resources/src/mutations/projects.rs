@@ -1,15 +1,16 @@
-use cairn_core::internal::resource_support::values::ProjectCrossing;
+use cairn_core_base::resource_support::values::ProjectCrossing;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cairn_common::contract::ChangeItem;
 use cairn_common::identity::PrincipalRef;
 use cairn_core::config::project_settings::{
     prepare_project_settings_document, BatchedMergeSettings, PopulateConfig, ProjectSettingsFile,
     PROJECT_SETTINGS_KEYS,
 };
 use cairn_core::credentials::AccountOverrides;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
 use cairn_core::models::{CreateProject, CreateProjectConfigSource, TerminalCommand};
 use cairn_core::projects::crud;

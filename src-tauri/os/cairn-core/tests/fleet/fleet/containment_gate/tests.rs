@@ -52,10 +52,7 @@ fn containment_of(machine: &mut AttachedMachine) -> &mut Option<ContainmentObser
 }
 
 fn head(disposition: EdgeDisposition, current: &str) -> AttachedMachine {
-    let mut machine = cairn_core::internal::resource_support::executors::testing::attached_machine(
-        "bginf-studio",
-        false,
-    );
+    let mut machine = cairn_fleet::testing::executors::attached_machine("bginf-studio", false);
     *containment_of(&mut machine) = Some(ContainmentObservations {
         signed_in_accounts: Vec::new(),
         executor_build_id: "b".into(),
@@ -168,8 +165,7 @@ fn tls_refused() -> EdgeDisposition {
 
 fn member(id: &str, tls: EdgeDisposition) -> AttachedMachine {
     let definition = TLS.definition();
-    let mut machine =
-        cairn_core::internal::resource_support::executors::testing::attached_machine(id, false);
+    let mut machine = cairn_fleet::testing::executors::attached_machine(id, false);
     machine.identity.executor_id = id.into();
     machine.identity.device_id = format!("{id}-device");
     *containment_of(&mut machine) = Some(ContainmentObservations {

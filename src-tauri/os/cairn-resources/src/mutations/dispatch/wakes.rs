@@ -1,11 +1,12 @@
 use super::super::build_failure;
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::home::{
+use cairn_core::operator_requests;
+use cairn_core_base::resource_support::home::{
     is_home_relative_target, resolve_home_relative_against,
 };
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::operator_requests;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(
@@ -17,7 +18,7 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
     let with_contract =
-        |mut failure: cairn_core::internal::resource_support::values::ResourceMutationFailure| {
+        |mut failure: cairn_core_base::resource_support::values::ResourceMutationFailure| {
             if let Some(reference) = super::thread_full_contract_ref(resource) {
                 if let Some(spec) =
                     cairn_common::contract::mutation_spec(resource.kind(), item.mode)
@@ -1442,9 +1443,9 @@ fn parse_condition_create(
         .and_then(serde_json::Value::as_str)
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| build_failure(index, item, "payload.condition.sql is required"))?;
-    cairn_core::internal::resource_support::sql_policy::refuse_retired_rulings(sql)
+    cairn_core_base::resource_support::sql_policy::refuse_retired_rulings(sql)
         .map_err(|refusal| build_failure(index, item, refusal))?;
-    cairn_core::internal::resource_support::sql_policy::validate_read_only_sql(sql).map_err(
+    cairn_core_base::resource_support::sql_policy::validate_read_only_sql(sql).map_err(
         |error| {
             build_failure(
                 index,

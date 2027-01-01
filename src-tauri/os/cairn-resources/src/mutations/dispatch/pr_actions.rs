@@ -1,9 +1,10 @@
 use super::super::{build_failure, payload_str};
 use super::{resolution_attribution, writer, Writer};
+use cairn_common::contract::ChangeItem;
 use cairn_common::pr_action::PrAction;
-use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
+use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
-use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core_base::resource_support::values::ResourceMutationResult;
 
 pub(super) struct PrActionWrite<'a> {
     pub orch: &'a Orchestrator,

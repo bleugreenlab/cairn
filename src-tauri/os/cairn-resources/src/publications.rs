@@ -1,6 +1,6 @@
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
+use cairn_core_base::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_publications::{
     leg_log_path, platform_status, Publication, PublicationLeg, RELEASE_PLATFORMS,
 };
@@ -120,9 +120,7 @@ pub(super) async fn list_page(
     let mut unit_ends = Vec::with_capacity(shown);
     for row in &rows {
         body.push_str(&format!("- {}\n", headline(project, row)));
-        unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
-            &body,
-        ));
+        unit_ends.push(cairn_core_base::resource_support::paging::record_end(&body));
     }
     if shown == 0 {
         body.push_str("No publications recorded on this page.\n");
@@ -321,7 +319,7 @@ pub(super) async fn read_leg_log(
     target: &str,
     leg: &str,
     params: &[QueryParam],
-    limits: cairn_core::internal::resource_support::paging::ReadLimits,
+    limits: cairn_core_base::resource_support::paging::ReadLimits,
 ) -> Result<String, String> {
     let mut since = 0usize;
     let mut limit = None;

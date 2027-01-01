@@ -1800,6 +1800,38 @@ mod host_root_tests {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::{AppearanceSnapshot, PrincipalRef};
+
+    pub fn remote_appearance(principal: PrincipalRef) -> AppearanceSnapshot {
+        use super::{
+            Address, AppearanceEvidence, AppearanceTransport, CredentialRef, KeyBacking,
+            KeyBackingEvidence, VerificationRecord,
+        };
+
+        let verification = VerificationRecord::enrolled_device_credential(
+            "test-enrollment".into(),
+            "2".into(),
+            CredentialRef::new("remote-client:test-enrollment").unwrap(),
+            KeyBackingEvidence::new(KeyBacking::OsBacked, KeyBacking::OsBacked),
+            10,
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::RemoteClient,
+            Address::Device {
+                enrollment_id: "test-enrollment".into(),
+            },
+            verification,
+            10,
+            None,
+        )
+        .unwrap();
+        AppearanceSnapshot::new(principal, evidence, Vec::new(), None).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

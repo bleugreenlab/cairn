@@ -12,7 +12,7 @@ use cairn_inference::{control::gib, Model};
 use serde::Serialize;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::resource_support::query::find_query_value;
 use cairn_fleet::model_room::{build_presence, BuildPresence};
 use cairn_fleet::models::inventory::load_inventory;
 use cairn_inference_host::inference_generate::{

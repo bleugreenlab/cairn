@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_common::contract::ChangeItem;
+use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core::internal::callback::write_report::{AppliedChange, IndexedChange};
 use cairn_symbols::symbols::syntax::{introduced_errors, is_checked};
 

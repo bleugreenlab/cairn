@@ -1,5 +1,6 @@
+use cairn_common::contract::ChangeItem;
 use cairn_common::protocol::{CallbackRequest, DispatchOrigin};
-use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core::internal::execution::gates::sweep::testing::{count, env, execution};
 use serde_json::json;
 

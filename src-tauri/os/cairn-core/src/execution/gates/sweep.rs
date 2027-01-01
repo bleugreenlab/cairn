@@ -167,7 +167,7 @@ pub async fn sweep_with(
     }
     orch.sweep_pulse.retain_evaluated(&held_ids);
     report.asks = super::ask_conditions::sweep_ask_conditions(orch, vocabulary, now).await;
-    crate::threads::headlines::announce_expired(&orch.db.local, now).await;
+    cairn_core_base::threads::headlines::announce_expired(&orch.db.local, now).await;
     crate::roadmaps::sweep_at(orch, now).await;
     Ok(report)
 }
@@ -1164,7 +1164,7 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
     [
         soonest,
         super::ask_conditions::next_condition_due_after(orch, now).await,
-        crate::threads::headlines::next_expiry_after(now),
+        cairn_core_base::threads::headlines::next_expiry_after(now),
         crate::notifications::next_recovery_due_after(orch, now).await,
         crate::notifications::parent_wakes::next_due_after(orch, now).await,
     ]

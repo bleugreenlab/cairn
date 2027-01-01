@@ -4,22 +4,24 @@ use cairn_common::references::ReferenceEntry;
 
 use cairn_platform::stack::BoxFuture;
 
-use super::blocking::{BlockingGroupOutcome, BlockingKind};
 use super::channels::ConversationRow;
-use super::values::{
-    NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
-    ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
-    SeedPolicy, ThreadSeed,
-};
 use crate::authorization::prepare::Prepared;
-use crate::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use crate::callback::types::{ChangeMode, McpCallbackRequest};
 use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
-use crate::threads::db_store::ThreadStore;
-use crate::threads::namespace::SqlSource;
+use cairn_common::blocking_append::BlockingKind;
+use cairn_common::contract::ChangeItem;
+use cairn_core_base::resource_support::blocking::BlockingGroupOutcome;
+use cairn_core_base::resource_support::values::{
+    NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
+    ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
+    SeedPolicy, ThreadSeed,
+};
 use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
+use cairn_core_base::threads::db_store::ThreadStore;
+use cairn_core_base::threads::namespace::SqlSource;
 
 pub type NormalizedPayloads = (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>);
 
@@ -55,8 +57,13 @@ pub trait ResourcePort: Send + Sync {
         _changes: &'a [ChangeItem],
         _preview: bool,
         _refused: &'a [usize],
-    ) -> BoxFuture<'a, Result<Option<super::values::ResourceFilePlan>, ResourceMutationFailure>>
-    {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<cairn_core_base::resource_support::values::ResourceFilePlan>,
+            ResourceMutationFailure,
+        >,
+    > {
         Box::pin(async { Ok(None) })
     }
     fn normalize_payloads<'a>(
@@ -139,8 +146,14 @@ pub trait ResourcePort: Send + Sync {
         &'a self,
         orch: &'a Orchestrator,
         request: &'a McpCallbackRequest,
-        read: &'a super::sql_values::TypedSqlRead,
-    ) -> BoxFuture<'a, Result<super::sql_values::TypedSqlRows, super::sql_values::TypedSqlError>>;
+        read: &'a cairn_core_base::resource_support::sql_values::TypedSqlRead,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            cairn_core_base::resource_support::sql_values::TypedSqlRows,
+            cairn_core_base::resource_support::sql_values::TypedSqlError,
+        >,
+    >;
 
     fn configured_conversations<'a>(
         &'a self,
@@ -187,7 +200,7 @@ pub trait ResourcePort: Send + Sync {
         orch: &'a Orchestrator,
         db: &'a LocalDb,
         job: &'a DbJob,
-        cut: &'a crate::resource_support::values::ReplacementCut,
+        cut: &'a cairn_core_base::resource_support::values::ReplacementCut,
         now: i64,
         policy: SeedPolicy,
         observer: &'a WorkObserver,

@@ -38,7 +38,7 @@ pub(crate) async fn section(db: &LocalDb, thread_id: &str) -> String {
             parent_uri,
             own,
             parent,
-        })) => cairn_core::threads::reporting::child_section(
+        })) => cairn_core_base::threads::reporting::child_section(
             &child_uri,
             &parent_uri,
             own.as_deref(),

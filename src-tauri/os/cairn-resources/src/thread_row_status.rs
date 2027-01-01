@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cairn_core::internal::resource_support::sql_rows::{equality_sql, match_values, TableShape};
-use cairn_core::internal::resource_support::sql_values::enter_query_only;
-use cairn_core::threads::namespace::SqlScope;
+use cairn_core_base::resource_support::sql_rows::{equality_sql, match_values, TableShape};
+use cairn_core_base::resource_support::sql_values::enter_query_only;
+use cairn_core_base::threads::namespace::SqlScope;
 use cairn_db::storage::address_lookup::{
     KeyStep, THREAD_HEADLINE_BY_ID, THREAD_INTENT_BY_ID, THREAD_JOURNAL_BY_ID,
 };
@@ -332,7 +332,7 @@ fn headline_status(
 mod tests {
     use super::super::status::{lookup_statuses, normalize};
     use super::*;
-    use cairn_core::threads::testing::seed_record;
+    use cairn_core_base::threads::testing::seed_record;
     use cairn_db::storage::address_lookup::record_steps;
 
     const DAY: &str = "2026-12-03T10:00:00Z";
