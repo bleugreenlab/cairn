@@ -16,8 +16,8 @@ pub(crate) const INDEX_TTL_SECS: i64 = 30;
 
 #[derive(Clone, Default)]
 pub struct FactLogHandle {
-    pub(crate) notify: Arc<Notify>,
-    pub(crate) route_notify: Arc<Notify>,
+    pub notify: Arc<Notify>,
+    pub route_notify: Arc<Notify>,
     pub index: Arc<TriggerIndex>,
 }
 
@@ -66,7 +66,7 @@ impl RouteSet {
             .map(|&position| &self.routes[position])
     }
 
-    pub(crate) fn clauses_for<'s>(
+    pub fn clauses_for<'s>(
         &'s self,
         source: &'s str,
     ) -> impl Iterator<Item = &'s TriggerClause> + 's {
@@ -87,12 +87,12 @@ pub struct ThreadConsumer {
     pub project_id: Option<String>,
     #[doc(hidden)]
     pub project_key: Option<String>,
-    pub(crate) clause_ref: String,
-    pub(crate) clause: TriggerClause,
+    pub clause_ref: String,
+    pub clause: TriggerClause,
 }
 
 impl ThreadConsumer {
-    pub(crate) fn scope<'a>(&'a self, row_project_id: Option<&'a str>) -> ThreadScope<'a> {
+    pub fn scope<'a>(&'a self, row_project_id: Option<&'a str>) -> ThreadScope<'a> {
         ThreadScope {
             home_project_id: self.project_id.as_deref(),
             home_project_key: self.project_key.as_deref(),
@@ -100,7 +100,7 @@ impl ThreadConsumer {
         }
     }
 
-    pub(crate) fn admits(&self, fact: &Fact<'_>, row_project_id: Option<&str>) -> bool {
+    pub fn admits(&self, fact: &Fact<'_>, row_project_id: Option<&str>) -> bool {
         scope_exclusion(
             self.clause.get("project"),
             fact,

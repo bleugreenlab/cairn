@@ -53,7 +53,7 @@ async fn validate_references(
 ) -> Result<(), String> {
     let roots = super::scope_roots(o, r, project).await?;
     let project_id = project_id(o, project).await?;
-    cairn_core::routes::validate_references(
+    cairn_routes::validate_references(
         o,
         route,
         &|reference| {
@@ -89,8 +89,7 @@ pub(super) async fn refuse_unanswerable(
     project_key: Option<&str>,
 ) -> Result<(), String> {
     let project_id = project_id(o, project_key).await?;
-    cairn_core::routes::decision::refuse_unanswerable_decisions(o, route, project_id.as_deref())
-        .await
+    cairn_routes::decision::refuse_unanswerable_decisions(o, route, project_id.as_deref()).await
 }
 
 async fn ack(

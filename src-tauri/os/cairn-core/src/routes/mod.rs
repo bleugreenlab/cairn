@@ -1,32 +1,24 @@
 pub mod decision;
 #[doc(hidden)]
 pub mod definition;
-pub mod dispatcher;
-pub mod feedback;
 pub mod file_changes;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod fixture;
 mod graph;
+mod held;
 mod index;
-#[doc(hidden)]
-pub mod lifecycle;
 pub mod log;
 mod mentions;
 #[doc(hidden)]
 pub mod predicate;
-mod references;
-pub mod worker;
 
 pub use definition::{
     parse_definition, ArgumentBinding, Bindable, ChannelDestination, DedupeWindow, IssueSink,
     NodePosition, RouteDefinition, RouteEdge, RouteNode, RouteNodeConfig, RouteSink,
 };
-pub use dispatcher::{
-    test_definition, LoggedEvent, RouteContext, RouteTestResult, EVENT_PLACEHOLDER,
-};
-#[cfg(any(test, feature = "test-utils"))]
-pub use dispatcher::{HANGING_RESPONSE, HANG_AFTER_DELIVERY};
 pub use graph::{GraphEdge, RouteGraph};
-pub use index::{invalidate_trigger_index, FactLogHandle};
-pub use lifecycle::{mint_attention, spawn_attention_minter};
+pub use held::{rearm_held_wakes, HELD_HORIZON_MS};
+pub use index::{invalidate_trigger_index, FactLogHandle, RouteSet, ThreadConsumer};
 pub use log::{mint, spawn_mint, spawn_mint_deferred, Mint, MintOwned};
 pub(crate) use mentions::structural_mentions;
 pub(crate) use predicate::value_matches;
@@ -36,14 +28,6 @@ pub use predicate::{
     FieldVocabulary, LogDedupe, Presence, SourceSpec, TriggerClause, ANSWERS_PREFIX,
     COMPARISON_OPERATORS, EVENT_FIELD,
 };
-pub use references::validate_references;
-pub use worker::{
-    addressed_via, explain_thread_triggers, fact_row_uri, project_key, rearm_held_wakes,
-    HELD_HORIZON_MS,
-};
-#[cfg(any(test, feature = "test-utils"))]
-pub use worker::{drain_fact_log, drain_fact_log_within, fixture};
-pub use worker::{event_uri, spawn_fact_log_worker};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,7 +46,7 @@ pub fn installation_machine_origin(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn with_provenance<T>(
+pub async fn with_provenance<T>(
     route_id: String,
     future: impl std::future::Future<Output = T>,
 ) -> T {

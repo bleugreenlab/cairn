@@ -61,6 +61,7 @@ cairn-db = { path = "../cairn-db" }
 cairn-mcp = { path = "../cairn-mcp" }
 cairn-pages = { path = "../cairn-pages" }
 cairn-pr = { path = "../cairn-pr" }
+cairn-routes = { path = "../cairn-routes" }
 cairn-publications = { path = "../cairn-publications" }
 cairn-search = { path = "../cairn-search" }
 cairn-upstream = { path = "../cairn-upstream" }
@@ -75,6 +76,7 @@ cairn-tenets = { path = "../cairn-tenets", features = ["test-utils"] }
 cairn-mcp = { path = "../cairn-mcp", features = ["test-utils"] }
 cairn-pages = { path = "../cairn-pages", features = ["test-utils"] }
 cairn-pr = { path = "../cairn-pr", features = ["test-utils"] }
+cairn-routes = { path = "../cairn-routes", features = ["test-utils"] }
 # The shared integration fixtures serve the executor relay over HTTP.
 axum = { version = "0.8", features = ["ws"] }
 cairn-object-serve = { path = "../cairn-object-serve" }

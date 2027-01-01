@@ -15,7 +15,7 @@ pub(super) async fn dispatch(
 ) -> ResourceMutationResult<Option<String>> {
     let outcome = match (u, x.mode) {
         (CairnResource::ProjectEventFeedback { project }, ChangeMode::Append) => {
-            use cairn_core::routes::feedback::{apply_label, labeller, LabelPayload};
+            use cairn_routes::feedback::{apply_label, labeller, LabelPayload};
             let payload = super::append_payload(i, x)?;
             let payload =
                 LabelPayload::parse(payload).map_err(|error| build_failure(i, x, error))?;

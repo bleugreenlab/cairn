@@ -64,7 +64,6 @@ mod queued_direct_messages;
 mod queued_direct_messages_fixtures;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod rebuilds;
-mod routes;
 mod runs;
 mod runtime;
 mod secret_crossings;

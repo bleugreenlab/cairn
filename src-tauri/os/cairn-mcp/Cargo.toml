@@ -16,6 +16,7 @@ cairn-fleet = { path = "../cairn-fleet" }
 cairn-js-cell = { path = "../cairn-js-cell" }
 cairn-pages = { path = "../cairn-pages" }
 cairn-pr = { path = "../cairn-pr" }
+cairn-routes = { path = "../cairn-routes" }
 cairn-search = { path = "../cairn-search" }
 cairn-checks = { path = "../cairn-checks" }
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }

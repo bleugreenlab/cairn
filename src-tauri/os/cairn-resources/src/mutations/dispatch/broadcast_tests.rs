@@ -106,7 +106,7 @@ async fn a_notice_reaches_the_other_top_level_threads_passively() {
         summary.contains("queued for 2 threads, passive"),
         "{summary}"
     );
-    cairn_core::routes::drain_fact_log(&orch).await;
+    cairn_routes::drain_fact_log(&orch).await;
 
     let receipts = orch
         .db

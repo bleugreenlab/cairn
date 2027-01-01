@@ -269,7 +269,7 @@ pub async fn hydrate(orch: &Orchestrator, row: &FactRow) -> Result<Hydrated, Str
     })
 }
 
-pub(crate) fn clauses_need_hydration<'c>(
+pub fn clauses_need_hydration<'c>(
     spec: &SourceSpec,
     clauses: impl IntoIterator<Item = &'c super::TriggerClause>,
 ) -> bool {

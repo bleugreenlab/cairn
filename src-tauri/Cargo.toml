@@ -47,6 +47,7 @@ members = [
   "os/cairn-procmem",
   "os/cairn-publications",
   "os/cairn-resources",
+  "os/cairn-routes",
   "os/cairn-sandbox",
   "os/cairn-search",
   "os/cairn-secret-store",

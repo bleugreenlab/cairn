@@ -3,8 +3,6 @@ use cairn_common::protocol::DispatchOrigin;
 use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
-use cairn_core::routes::feedback::testing::*;
-use cairn_core::routes::feedback::*;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::route_feedback as feedback;
@@ -14,6 +12,8 @@ use cairn_core_base::storage::LocalDb;
 use cairn_core_base::storage::RowExt;
 use cairn_core_base::storage::SearchIndex;
 use cairn_resources::testing::mutations::dispatch_resource_change;
+use cairn_routes::feedback::testing::*;
+use cairn_routes::feedback::*;
 use serde_json::json;
 use serde_json::Value;
 use std::sync::Arc;
@@ -73,7 +73,7 @@ async fn orchestrator() -> Orchestrator {
     std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
     std::fs::write(
         orch.config_dir.join("routes/ambient-channel.yaml"),
-        cairn_core::routes::worker::ambient_tests::AMBIENT_CHANNEL_FIXTURE,
+        cairn_routes::worker::ambient_tests::AMBIENT_CHANNEL_FIXTURE,
     )
     .unwrap();
     orch
@@ -879,14 +879,14 @@ edges:
         .unwrap();
     let routes = current_routes(&orch, &fact, T0).await.unwrap();
     let event_uri = event(id);
-    cairn_core::routes::dispatcher::dispatch_row(
+    cairn_routes::dispatcher::dispatch_row(
         &orch,
         &hydrated.fact,
         hydrated.presence,
-        cairn_core::routes::RouteContext {
+        cairn_routes::RouteContext {
             project_id: Some("p"),
             project_path: None,
-            event: Some(cairn_core::routes::LoggedEvent {
+            event: Some(cairn_routes::LoggedEvent {
                 id,
                 uri: &event_uri,
             }),

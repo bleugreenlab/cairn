@@ -221,7 +221,7 @@ impl PrivateLaneLedger {
         self.boot_ramp.lock().ok()
     }
 
-    pub(crate) fn spawn_window(&self) -> SpawnWindow {
+    pub fn spawn_window(&self) -> SpawnWindow {
         SpawnWindow {
             warming: self.ramp().map_or(0, |ramp| ramp.warming.len() as u64),
             window: BOOT_RAMP_WINDOW,

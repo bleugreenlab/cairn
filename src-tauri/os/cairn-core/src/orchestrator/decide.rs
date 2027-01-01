@@ -654,7 +654,7 @@ impl Orchestrator {
         )
     }
 
-    pub(crate) fn diagnose_decisions(
+    pub fn diagnose_decisions(
         &self,
         nodes: &[NamedDecision<'_>],
         project_id: Option<&str>,
@@ -716,7 +716,7 @@ impl Orchestrator {
         self.named_decision_problems(&recipe_decisions(nodes), project_id)
     }
 
-    pub(crate) fn named_decision_problems(
+    pub fn named_decision_problems(
         &self,
         nodes: &[NamedDecision<'_>],
         project_id: Option<&str>,

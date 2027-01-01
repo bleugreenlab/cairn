@@ -252,7 +252,7 @@ pub async fn read_post(
     let context = PostContext::resolve(db, std::slice::from_ref(&post)).await;
     let mut post = post;
     if let Some(orch) = orch {
-        cairn_core::posts::attach_routing(orch, std::slice::from_mut(&mut post)).await;
+        cairn_routes::posts::attach_routing(orch, std::slice::from_mut(&mut post)).await;
     }
     let routing: String = post
         .routing

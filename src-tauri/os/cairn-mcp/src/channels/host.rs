@@ -207,8 +207,8 @@ fn feed_state(liveness: Option<ChannelLiveness>, now: i64) -> &'static str {
 }
 
 pub fn spawn_configured(orch: cairn_core::internal::orchestrator::Orchestrator) {
-    cairn_core::routes::spawn_attention_minter(orch.clone());
-    cairn_core::routes::feedback::spawn(orch.clone());
+    cairn_routes::spawn_attention_minter(orch.clone());
+    cairn_routes::feedback::spawn(orch.clone());
     cairn_common::task::spawn(supervise_telegram(orch.clone()));
     cairn_common::task::spawn(async move {
         loop {

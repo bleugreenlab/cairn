@@ -5,7 +5,7 @@ use cairn_uri::CairnResource;
 
 use cairn_core_base::storage::LocalDb;
 
-pub(crate) enum Addressed {
+pub enum Addressed {
     Issue {
         db: Arc<LocalDb>,
         uri: String,
@@ -18,10 +18,7 @@ pub(crate) enum Addressed {
     Nothing,
 }
 
-pub(crate) async fn addressed(
-    dbs: &cairn_core_base::db::DbState,
-    uri: &str,
-) -> Result<Addressed, String> {
+pub async fn addressed(dbs: &cairn_core_base::db::DbState, uri: &str) -> Result<Addressed, String> {
     let Some(resource) = cairn_uri::parse_uri(uri) else {
         return Ok(Addressed::Nothing);
     };
@@ -42,7 +39,7 @@ pub(crate) async fn addressed(
     }
 }
 
-pub(crate) async fn home_recipient_for_uri(
+pub async fn home_recipient_for_uri(
     db: &LocalDb,
     uri: &str,
 ) -> Result<Option<StableRecipient>, String> {
@@ -64,7 +61,7 @@ async fn home_recipient(
         .map(Some)
 }
 
-pub(crate) fn names_home(resource: &CairnResource) -> bool {
+pub fn names_home(resource: &CairnResource) -> bool {
     match resource {
         CairnResource::Node { .. } | CairnResource::Task { .. } => true,
         resource => cairn_uri::thread_home_path(resource)

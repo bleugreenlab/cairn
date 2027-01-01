@@ -20,7 +20,7 @@ pub mod store;
 #[doc(hidden)]
 pub mod types;
 
-pub(crate) use addressed::*;
+pub use addressed::*;
 pub use checks::*;
 pub use child::*;
 pub use launch_admission::*;

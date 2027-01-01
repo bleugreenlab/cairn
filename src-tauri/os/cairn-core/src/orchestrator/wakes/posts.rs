@@ -17,7 +17,7 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 pub const POST_CREATED: &str = "post_created";
 pub const POST_COMMENTED: &str = "post_commented";
 
-pub(crate) fn post_uri(post_id: i64) -> String {
+pub fn post_uri(post_id: i64) -> String {
     format!("cairn://posts/{post_id}")
 }
 
@@ -252,7 +252,7 @@ pub async fn mint_post_commented(
     .await
 }
 
-pub(crate) async fn render_post_wake(db: &LocalDb, record_ref: &str) -> Option<String> {
+pub async fn render_post_wake(db: &LocalDb, record_ref: &str) -> Option<String> {
     let (post_id, comment_id) = match cairn_uri::parse_uri(record_ref)? {
         CairnResource::Post { id } => (id, None),
         CairnResource::PostComment {

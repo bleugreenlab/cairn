@@ -688,7 +688,7 @@ async fn explain_segment(orch: &Orchestrator, row: &FactRow, home: &str) -> Stri
     let mut out = format!(
         "\n## Standing triggers of {home}\n\nEvaluated now, against the thread's current triggers. What was actually delivered is under Wakes, and can differ if the triggers changed since or the wake was muted.\n\n"
     );
-    let addressed = match cairn_core::routes::addressed_via(orch, row, home).await {
+    let addressed = match cairn_routes::addressed_via(orch, row, home).await {
         Ok(addressed) => addressed,
         Err(error) => {
             out.push_str(&format!(
@@ -702,7 +702,7 @@ async fn explain_segment(orch: &Orchestrator, row: &FactRow, home: &str) -> Stri
             "- addressed via {field}: the row names {home}, which wakes it whatever its standing triggers say (unless it is the row's own write or outside its project)\n"
         ));
     }
-    match cairn_core::routes::explain_thread_triggers(orch, row, home).await {
+    match cairn_routes::explain_thread_triggers(orch, row, home).await {
         Err(error) => out.push_str(&format!("Could not evaluate: {error}\n")),
         Ok(verdicts) if verdicts.is_empty() && addressed.is_some() => {}
         Ok(verdicts) if verdicts.is_empty() => out.push_str(&format!(
@@ -867,7 +867,7 @@ fn utc(seconds: i64) -> String {
 pub(crate) fn render_feedback_row(
     row: &cairn_core_base::storage::route_feedback::RouteFeedbackRow,
 ) -> String {
-    let event = cairn_core::routes::fact_row_uri(Some(&row.project_key), row.event_id);
+    let event = cairn_routes::fact_row_uri(Some(&row.project_key), row.event_id);
     let recipient = row.recipient_thread.as_deref().unwrap_or("(refused side)");
     let mut lines = vec![format!(
         "- {event} · {} → {recipient} · event at {}",
@@ -1150,7 +1150,7 @@ mod tests {
             )
             .await;
         }
-        cairn_core::routes::drain_fact_log(&orch).await;
+        cairn_routes::drain_fact_log(&orch).await;
 
         let woken: Vec<i64> = db
             .query_all(
@@ -1231,7 +1231,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cairn_core::routes::drain_fact_log(&orch).await;
+        cairn_routes::drain_fact_log(&orch).await;
 
         let listed = list(
             &orch,

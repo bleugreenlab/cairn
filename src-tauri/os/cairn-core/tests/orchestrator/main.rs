@@ -74,6 +74,7 @@ mod upstream_merge_tests;
 mod upstream_sync;
 mod usage_readings;
 mod wakes;
+mod wakes_fixtures;
 mod wakes_tests;
 mod workflow_configs;
 mod workflow_host;

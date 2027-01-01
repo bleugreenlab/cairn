@@ -3,9 +3,9 @@ use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::decide_fixtures::{self};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{Post, PostRouting};
-use cairn_core::routes::worker::post_relevance_testing::*;
-use cairn_core::routes::worker::posts_testing::{agent, human};
 use cairn_core_base::storage::RowExt;
+use cairn_routes::worker::post_relevance_testing::*;
+use cairn_routes::worker::posts_testing::{agent, human};
 use cairn_uri::build_thread_uri;
 use serde_json::json;
 use serde_json::Value;
@@ -108,7 +108,7 @@ async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued(
         "{rendered}"
     );
     let mut posts = vec![published.post.clone()];
-    cairn_core::posts::attach_routing(&orch, &mut posts).await;
+    cairn_routes::posts::attach_routing(&orch, &mut posts).await;
     assert_eq!(
         posts[0].routing,
         [PostRouting {
@@ -214,7 +214,7 @@ async fn each_non_admitted_outcome_journals_its_own_unrouted_row_and_delivers_no
     }
 }
 
-use cairn_core::routes::worker::post_relevance_tests::client_request;
+use cairn_routes::worker::post_relevance_tests::client_request;
 
 async fn dispatch(
     orch: &Orchestrator,
@@ -697,7 +697,7 @@ async fn fact(orch: &Orchestrator, id: i64) -> cairn_core_base::storage::FactRow
 }
 
 fn hanging_post() -> String {
-    format!("{UNADDRESSED} {}", cairn_core::routes::HANG_AFTER_DELIVERY)
+    format!("{UNADDRESSED} {}", cairn_routes::HANG_AFTER_DELIVERY)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -706,7 +706,7 @@ async fn a_delivery_a_restart_interrupts_stays_labelable_and_is_never_resent() {
     let (_post, row_id) = publish_undrained(&orch, Some("p"), &hanging_post(), human()).await;
     let dispatching = tokio::spawn({
         let orch = orch.clone();
-        async move { cairn_core::routes::worker::drain_fact_log(&orch).await }
+        async move { cairn_routes::worker::drain_fact_log(&orch).await }
     });
     let landed = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while route_messages_to(&orch, "devops").await == 0 {
@@ -729,7 +729,7 @@ async fn a_delivery_a_restart_interrupts_stays_labelable_and_is_never_resent() {
         fact(&orch, row_id).await.route_state,
         cairn_core_base::storage::route_state::RUNNING
     );
-    let event = cairn_core::routes::worker::fact_row_uri(Some(PROJECT), row_id);
+    let event = cairn_routes::worker::fact_row_uri(Some(PROJECT), row_id);
     let labelled = label_as_devops(&orch, json!({"event": event, "verdict": "not_mine"}))
         .await
         .unwrap_or_else(|error| panic!("the recipient labels while dispatch runs: {error}"));
@@ -799,8 +799,8 @@ async fn a_delivery_a_restart_interrupts_stays_labelable_and_is_never_resent() {
         (Some("not_mine"), "admitted", Some("devops"), Some(0.82))
     );
 
-    cairn_core::routes::worker::drain_fact_log(&orch).await;
-    cairn_core::routes::feedback::sweep_once(&orch, chrono::Utc::now().timestamp())
+    cairn_routes::worker::drain_fact_log(&orch).await;
+    cairn_routes::feedback::sweep_once(&orch, chrono::Utc::now().timestamp())
         .await
         .unwrap();
     assert_eq!(
@@ -819,8 +819,7 @@ async fn a_delivery_a_restart_interrupts_stays_labelable_and_is_never_resent() {
 async fn a_delivery_its_dispatch_times_out_during_is_interrupted_and_reroutes_once() {
     let (orch, _server) = workspace(vec![choice_reply("devops", &[("devops", 0.82)])]).await;
     let (_post, row_id) = publish_undrained(&orch, Some("p"), &hanging_post(), human()).await;
-    cairn_core::routes::worker::drain_fact_log_within(&orch, std::time::Duration::from_secs(3))
-        .await;
+    cairn_routes::worker::drain_fact_log_within(&orch, std::time::Duration::from_secs(3)).await;
 
     let fact = fact(&orch, row_id).await;
     assert_eq!(
@@ -843,7 +842,7 @@ async fn a_delivery_its_dispatch_times_out_during_is_interrupted_and_reroutes_on
     );
     assert_eq!(route_messages_to(&orch, "devops").await, 1);
 
-    let event = cairn_core::routes::worker::fact_row_uri(Some(PROJECT), row_id);
+    let event = cairn_routes::worker::fact_row_uri(Some(PROJECT), row_id);
     let docs = build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("docs"));
     let reroute = json!({"event": event, "verdict": "reroute", "to": docs});
     let applied = label_as_devops(&orch, reroute.clone())

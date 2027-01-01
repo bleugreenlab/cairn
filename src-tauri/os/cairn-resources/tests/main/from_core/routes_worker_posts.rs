@@ -1,9 +1,9 @@
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::PostComment;
-use cairn_core::routes::worker::fixture::*;
-use cairn_core::routes::worker::posts_testing::*;
-use cairn_core::routes::worker::*;
+use cairn_core::routes::fixture::*;
 use cairn_db::storage::RowExt;
+use cairn_routes::worker::posts_testing::*;
+use cairn_routes::worker::*;
 
 fn comment_uri(comment: &PostComment) -> String {
     format!("cairn://posts/{}/comments/{}", comment.post_id, comment.id)

@@ -35,7 +35,8 @@ pub mod decide_adapters;
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
-pub(crate) use decide::{DecideOutcome, DecisionAccounting, DecisionBudget, NamedDecision};
+pub use decide::NamedDecision;
+pub(crate) use decide::{DecideOutcome, DecisionAccounting, DecisionBudget};
 pub use decide_adapters::{AdapterBinding, AdapterStaging, AdapterUse, DecideCaller};
 pub mod base_branch_sync;
 pub mod complete;

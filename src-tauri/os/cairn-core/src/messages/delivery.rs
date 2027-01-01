@@ -223,7 +223,7 @@ pub async fn latest_run_for_job_async(
     .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn head_turn_active(db: &LocalDb, job_id: &str) -> Result<bool, String> {
+pub async fn head_turn_active(db: &LocalDb, job_id: &str) -> Result<bool, String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
         let job_id = job_id.clone();

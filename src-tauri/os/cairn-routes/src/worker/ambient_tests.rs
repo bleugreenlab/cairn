@@ -1,0 +1,296 @@
+#![cfg_attr(not(test), allow(unused_imports, dead_code))]
+use super::drain_fact_log;
+use cairn_core::channels::bindings::{BindingKind, MESSAGE_CLASS_AGENT_TEXT};
+use cairn_core::channels::ledger::InboundRecord;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::routes::{Mint, Presence, RouteFact};
+use cairn_core_base::storage::RowExt;
+use cairn_core_base::storage::{route_state, FactRow};
+use cairn_uri::{build_project_uri, CairnResource};
+use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
+pub const ROUTE: &str = "ambient-channel";
+pub const AMBIENT_CHANNEL_FIXTURE: &str = include_str!("ambient_channel_fixture.yaml");
+pub const PROJECT: &str = "cairn";
+pub const FIRST: &str = "telegram:42";
+pub const SECOND: &str = "telegram:43";
+pub const AMBIENT_LABEL: &str = "Ops · Telegram";
+pub const CHARTERS: [(&str, &str); 10] = [
+    ("api", "The public API."),
+    ("billing", "Plans and invoices."),
+    ("cli", "The command line."),
+    ("design", "Visual design."),
+    ("devops", "How the project builds and ships."),
+    ("docs", "The documentation."),
+    ("infra", "Servers and networks."),
+    ("mobile", "The phone apps."),
+    ("security", "Threats and secrets."),
+    ("ui", "The interface."),
+];
+pub fn chartered() -> String {
+    let rows: Vec<String> = CHARTERS
+        .iter()
+        .map(|(name, charter)| {
+            format!("('t-{name}', 'p', '{name}', '{charter}', 'active', 'none', 1, 1)")
+        })
+        .collect();
+    format!(
+        "INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at) VALUES {};",
+        rows.join(", ")
+    )
+}
+pub fn charter(name: &str) -> &'static str {
+    CHARTERS
+        .iter()
+        .find(|(chartered, _)| *chartered == name)
+        .map(|(_, charter)| *charter)
+        .unwrap()
+}
+pub async fn ambient_workspace(
+    replies: Vec<Value>,
+    threads: &[&str],
+) -> (
+    Orchestrator,
+    std::sync::Arc<cairn_core::internal::orchestrator::decide_fixtures::Scripted>,
+) {
+    let (orch, scripted, _) =
+        cairn_core::internal::orchestrator::decide_fixtures::workspace_with_server(
+            cairn_core::credentials::CustomProtocol::Decisions,
+            Some("gateway-key"),
+            "typesafe-ai/jev",
+            replies,
+        )
+        .await;
+    install(&orch, threads).await;
+    (orch, scripted)
+}
+pub async fn install(orch: &Orchestrator, threads: &[&str]) {
+    std::fs::create_dir_all(orch.config_dir.join("routes")).unwrap();
+    std::fs::write(
+        orch.config_dir.join(format!("routes/{ROUTE}.yaml")),
+        AMBIENT_CHANNEL_FIXTURE,
+    )
+    .unwrap();
+    orch.db
+        .local
+        .execute_batch(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p', 'w', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);",
+        )
+        .await
+        .unwrap();
+    for batch in threads {
+        orch.db.local.execute_batch(batch).await.unwrap();
+    }
+    let mut settings = cairn_core::config::settings::load_settings(&orch.config_dir);
+    settings.channels.telegram.enabled = true;
+    settings.channels.telegram.chat_id = "42".into();
+    cairn_core::config::settings::save_settings(&orch.config_dir, &settings).unwrap();
+    for conversation in [FIRST, SECOND] {
+        assert!(cairn_core::channels::ledger::bind_target(
+            &orch.db.local,
+            "telegram",
+            conversation,
+            &build_project_uri(PROJECT),
+            BindingKind::Ambient,
+            MESSAGE_CLASS_AGENT_TEXT,
+            1,
+        )
+        .await
+        .unwrap());
+    }
+}
+pub struct Inbound<'a> {
+    pub id: &'a str,
+    provider: &'a str,
+    pub conversation: &'a str,
+    sender: &'a str,
+    pub text: &'a str,
+    binding_kind: &'a str,
+    addressed: bool,
+}
+impl<'a> Inbound<'a> {
+    pub fn ambient(id: &'a str, conversation: &'a str, sender: &'a str, text: &'a str) -> Self {
+        Self {
+            id,
+            provider: "telegram",
+            conversation,
+            sender,
+            text,
+            binding_kind: "ambient",
+            addressed: false,
+        }
+    }
+}
+pub async fn seed(orch: &Orchestrator, inbound: &Inbound<'_>) -> i64 {
+    let received_at = 1_790_000_000_000;
+    let target = build_project_uri(PROJECT);
+    assert!(cairn_core::channels::ledger::insert_inbound(
+        &orch.db.local,
+        &InboundRecord {
+            id: inbound.id.into(),
+            channel: inbound.provider.into(),
+            provider_guid: None,
+            sender: inbound.sender.into(),
+            text: inbound.text.into(),
+            received_at,
+            rejection_reason: None,
+            acknowledged_at: None,
+            conversation: Some(inbound.conversation.into()),
+            target_uri: Some(target.clone()),
+            binding_kind: Some(inbound.binding_kind.into()),
+            addressed_by: None,
+            message_guid: None,
+        },
+    )
+    .await
+    .unwrap());
+    let fields = BTreeMap::from([
+        ("project".to_string(), json!(PROJECT)),
+        ("provider".to_string(), json!(inbound.provider)),
+        ("conversation".to_string(), json!(inbound.conversation)),
+        ("conversationLabel".to_string(), json!(AMBIENT_LABEL)),
+        ("sender".to_string(), json!(inbound.sender)),
+        ("senderLabel".to_string(), json!("operator")),
+        ("receivedAt".to_string(), json!(received_at)),
+        ("bindingKind".to_string(), json!(inbound.binding_kind)),
+        ("target".to_string(), json!(target)),
+        ("addressed".to_string(), json!(inbound.addressed)),
+        ("text".to_string(), json!(inbound.text)),
+    ]);
+    cairn_core::routes::mint(
+        orch,
+        Mint {
+            fact: RouteFact {
+                source: "channel_message".into(),
+                identity: format!("channel-message:{}", inbound.id),
+                summary: None,
+                fields,
+                origin: None,
+                route_provenance: None,
+            },
+            record_ref: CairnResource::ChannelsConversation {
+                provider: inbound.provider.into(),
+                path: vec![inbound.conversation.split_once(':').unwrap().1.into()],
+            }
+            .to_uri(),
+            record_id: Some(inbound.id.into()),
+            project_id: Some("p"),
+            presence: Presence::Away,
+            actor_job_id: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("a channel_message row")
+}
+pub struct Routed {
+    pub row: FactRow,
+}
+pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
+    let id = seed(orch, inbound).await;
+    let stored = cairn_core_base::storage::get_fact(&orch.db.local, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored_fields: BTreeMap<String, Value> = serde_json::from_str(&stored.fields_json).unwrap();
+    assert!(
+        !stored_fields.contains_key("text") && !stored.fields_json.contains(inbound.text),
+        "the row stores pointers and labels, not the text: {}",
+        stored.fields_json
+    );
+    drain_fact_log(orch).await;
+    let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.route_state.as_str(), row.route_note.as_deref()),
+        (route_state::DONE, None),
+        "the row settles cleanly"
+    );
+    Routed { row }
+}
+pub async fn thread_messages(orch: &Orchestrator) -> Vec<(String, String, String)> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT t.name, m.sender_name, m.content FROM messages m JOIN threads t ON t.id = m.channel_id
+              WHERE m.channel_type = 'thread' ORDER BY t.name, m.created_at",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
+        .await
+        .unwrap()
+}
+pub async fn route_messages(orch: &Orchestrator) -> i64 {
+    orch.db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM messages WHERE sender_name = ?1",
+            (format!("route:{ROUTE}"),),
+        )
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+pub async fn firings(orch: &Orchestrator) -> Vec<cairn_core_base::storage::RouteFiringRecord> {
+    cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", ROUTE, 100)
+        .await
+        .unwrap()
+}
+pub fn delivered(citations: &str, event: &str, text: &str) -> String {
+    format!(
+        "Decision: {citations}.\nVia {AMBIENT_LABEL}, from operator. Event {event}.\nIf this isn't yours, answer the event: write cairn:@/events/feedback {{event: \"{event}\", verdict: not_mine | reroute, to?}}.\n\n{text}\n"
+    )
+}
+pub async fn assert_nothing_delivered(orch: &Orchestrator) {
+    assert_eq!(route_messages(orch).await, 0);
+    assert!(thread_messages(orch).await.is_empty());
+    let firings = firings(orch).await;
+    assert!(
+        firings.iter().all(|row| {
+            row.sink_kind == "channel"
+                && row.status == "dropped"
+                && row.drop_reason.as_deref() == Some("channel_sink_retired")
+        }),
+        "only retired sink firings are allowed: {firings:#?}"
+    );
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_outside_unaddressed_ambient_telegram_do_not_fire_the_route() {
+    let (orch, server) = ambient_workspace(vec![], &[&chartered()]).await;
+    let addressed = Inbound {
+        addressed: true,
+        ..Inbound::ambient("in-9", FIRST, "ada", "@devops is the build red?")
+    };
+    let structural = Inbound {
+        binding_kind: "structural",
+        ..Inbound::ambient("in-10", FIRST, "ada", "Is the build red?")
+    };
+    let elsewhere = Inbound {
+        provider: "imessage",
+        ..Inbound::ambient("in-11", "imessage:+15551234567", "ada", "Is the build red?")
+    };
+    let mut rows = Vec::new();
+    for inbound in [&addressed, &structural, &elsewhere] {
+        rows.push(seed(&orch, inbound).await);
+    }
+    drain_fact_log(&orch).await;
+    for id in rows {
+        let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (row.route_state.as_str(), row.route_note),
+            (route_state::UNMATCHED, None),
+            "no route's trigger matched, so the route lane never claimed it"
+        );
+    }
+    assert_eq!(server.calls(), 0);
+    assert!(firings(&orch).await.is_empty());
+    assert_nothing_delivered(&orch).await;
+}

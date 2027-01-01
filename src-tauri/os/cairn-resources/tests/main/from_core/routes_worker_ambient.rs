@@ -1,8 +1,8 @@
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::routes::decision::revision;
-use cairn_core::routes::worker::ambient_tests::*;
-use cairn_core::routes::worker::*;
 use cairn_core_base::storage::RowExt;
+use cairn_routes::decision::revision;
+use cairn_routes::worker::ambient_tests::*;
+use cairn_routes::worker::*;
 use cairn_uri::build_thread_uri;
 use serde_json::json;
 use serde_json::Value;
@@ -366,7 +366,7 @@ async fn two_admitted_threads_receive_the_message_with_citations_in_rank_order()
     );
 
     let now = orch.services.clock.now();
-    let report = cairn_core::routes::feedback::sweep_once(&orch, now)
+    let report = cairn_routes::feedback::sweep_once(&orch, now)
         .await
         .unwrap();
     assert_eq!((report.inserted, report.unrecorded), (2, 0));

@@ -1,5 +1,5 @@
-use cairn_core::routes::dispatcher::testing::*;
 use cairn_core::routes::Presence;
+use cairn_routes::dispatcher::testing::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fixture_b_fans_out_to_each_admitted_thread_without_channel_delivery() {
@@ -88,7 +88,7 @@ async fn fixture_b_fans_out_to_each_admitted_thread_without_channel_delivery() {
         assert!(
             record.contains(&format!(
                 "\"revision\":\"{}\"",
-                cairn_core::routes::decision::revision("How the project builds and ships.")
+                cairn_routes::decision::revision("How the project builds and ships.")
             )),
             "each delivery journals the options' revisions: {record}"
         );
@@ -180,7 +180,7 @@ async fn a_legacy_channel_sink_is_retired_in_preview_and_dispatch() {
     let definition =
         cairn_core::routes::parse_definition(route, &cairn_core::routes::FactRegistry::default())
             .unwrap();
-    let preview = cairn_core::routes::test_definition(
+    let preview = cairn_routes::test_definition(
         &orch,
         &definition,
         channel_fact("hi"),

@@ -1837,6 +1837,7 @@ dependencies = [
  "cairn-pages",
  "cairn-platform",
  "cairn-pr",
+ "cairn-routes",
  "cairn-sandbox",
  "cairn-search",
  "cairn-session",
@@ -2135,6 +2136,7 @@ dependencies = [
  "cairn-pr",
  "cairn-procmem",
  "cairn-publications",
+ "cairn-routes",
  "cairn-sandbox",
  "cairn-search",
  "cairn-session",
@@ -2172,6 +2174,32 @@ dependencies = [
  "url",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "cairn-routes"
+version = "0.14.16"
+dependencies = [
+ "cairn-attention",
+ "cairn-checkenv",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-domain",
+ "cairn-uri",
+ "chrono",
+ "ctor",
+ "futures-util",
+ "log",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2624,6 +2652,7 @@ dependencies = [
  "cairn-procmem",
  "cairn-publications",
  "cairn-resources",
+ "cairn-routes",
  "cairn-search",
  "cairn-secret-store",
  "cairn-session",

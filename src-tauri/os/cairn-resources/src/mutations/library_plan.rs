@@ -545,7 +545,7 @@ async fn plan_other(
         let (_, _, route) = super::routes::definition(payload)?;
         let roots = cairn_config::library::LibraryRoots::workspace(&orch.config_dir);
         let project_id = super::routes::project_id(orch, Some(project)).await?;
-        cairn_core::routes::validate_references(
+        cairn_routes::validate_references(
             orch,
             &route,
             &|reference| {
