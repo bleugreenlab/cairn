@@ -686,11 +686,11 @@ fn format_list(config: &Value, health: &Value) -> String {
             .get("displayName")
             .and_then(Value::as_str)
             .unwrap_or(id);
-        let target = format!(
-            "{}@{}",
-            remote.get("sshUser").and_then(Value::as_str).unwrap_or("?"),
-            remote.get("host").and_then(Value::as_str).unwrap_or("?")
-        );
+        let field = |name| remote.get(name).and_then(Value::as_str);
+        let target = match (field("sshUser"), field("host")) {
+            (Some(user), Some(host)) => format!("{user}@{host}"),
+            _ => "no SSH route".to_string(),
+        };
         let attached = live.iter().find(|entry| {
             entry
                 .pointer("/identity/executorId")

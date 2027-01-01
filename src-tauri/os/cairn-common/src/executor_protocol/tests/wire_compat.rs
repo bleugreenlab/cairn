@@ -405,6 +405,7 @@ fn executor_artifact_verification_names_declared_and_observed_size_and_digest() 
 #[test]
 fn update_fields_are_optional_for_pre_v92_messages() {
     let hello = ExecutorMessage::Hello {
+        box_setup: None,
         reach_report: None,
         protocol_version: 91,
         advertisement: sample_advertisement(),
@@ -750,6 +751,7 @@ fn wire_vocabulary_frames() -> WireVocabularyFrames {
     let mut advertisement = sample_advertisement();
     advertisement.capabilities.service_bounds = Some(bounds);
     let hello = ExecutorMessage::Hello {
+        box_setup: None,
         reach_report: None,
         protocol_version: 171,
         advertisement: advertisement.clone(),

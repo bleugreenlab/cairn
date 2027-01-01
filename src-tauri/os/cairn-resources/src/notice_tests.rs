@@ -236,11 +236,12 @@ async fn notice_mutation_attributes_operator_and_thread_and_rejects_unverified()
         fleet.remote_executors.insert(
             "remote-stable".into(),
             cairn_config::fleet::RemoteExecutorConfig {
-                host: "notice-host.invalid".into(),
-                ssh_user: "test".into(),
+                setup_id: None,
+                host: Some("notice-host.invalid".into()),
+                ssh_user: Some("test".into()),
                 platform: cairn_config::fleet::RemotePlatform::LinuxX86_64,
-                binary_path: "/tmp/cairn-exec".into(),
-                cairn_home: "/tmp/cairn-exec-home".into(),
+                binary_path: Some("/tmp/cairn-exec".into()),
+                cairn_home: Some("/tmp/cairn-exec-home".into()),
                 executor_id: "remote-stable".into(),
                 device_id: "notice-device".into(),
                 display_name: "notice-public".into(),

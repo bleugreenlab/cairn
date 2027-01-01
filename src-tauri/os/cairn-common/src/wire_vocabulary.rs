@@ -13,6 +13,17 @@ pub const EXECUTOR_ENROLLMENT_TOKEN_ENV: &str = "CAIRN_EXECUTOR_ENROLLMENT_TOKEN
 pub const EXECUTOR_RUNNER_DEVICE_ID_ENV: &str = "CAIRN_EXECUTOR_RUNNER_DEVICE_ID";
 pub const EXECUTOR_SUPERVISION_NONCE_ENV: &str = "CAIRN_EXECUTOR_SUPERVISION_NONCE";
 
+// WHY: The box reports these about itself. They catch the wrong disk or an old system booting, and
+// prove nothing about whether its software was modified.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BoxSetupAttestation {
+    pub setup_id: String,
+    pub measured_digest: String,
+    pub system_disk_serial: String,
+    pub role: crate::operator_act::CairnosRole,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ProcessSandboxMode {

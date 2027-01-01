@@ -56,6 +56,7 @@ pub mod address_lookup;
 pub mod address_numbers;
 pub mod authority;
 pub mod backups;
+pub mod box_setup_approval;
 pub mod box_setups;
 pub mod content_store;
 pub mod criteria;

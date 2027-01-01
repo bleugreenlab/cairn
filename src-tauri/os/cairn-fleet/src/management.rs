@@ -5,12 +5,15 @@ use std::sync::{Mutex, OnceLock};
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{executor_names_match, RemotePlatform};
 use cairn_common::identity::PrincipalRef;
-use cairn_config::fleet::{EnrollmentStanding, RemoteExecutorConfig, RemoteExecutorDeclaration};
+use cairn_config::fleet::{
+    EnrollmentStanding, RemoteExecutorConfig, RemoteExecutorDeclaration, SshMachine,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::node_provision::{NodeCheck, NodeOptions};
 use crate::unix_time_ms;
 
+pub mod box_admission;
 mod drains;
 mod enrollment;
 mod executors;
@@ -53,8 +56,10 @@ pub struct RemoteExecutorMutationResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeftOnHost {
-    pub binary_path: String,
-    pub cairn_home: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cairn_home: Option<String>,
     pub service: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +76,33 @@ impl LeftOnHost {
     }
 
     pub fn after_removal(config: &RemoteExecutorConfig) -> Self {
+        match config.ssh_machine() {
+            Ok(machine) => Self::after_ssh_removal(&machine),
+            Err(no_route) => Self::after_routeless_removal(config, &no_route),
+        }
+    }
+
+    fn after_routeless_removal(config: &RemoteExecutorConfig, no_route: &str) -> Self {
+        Self {
+            binary_path: None,
+            cairn_home: None,
+            service: format!(
+                "the systemd user unit {}",
+                cairn_common::service::EXECUTOR_UNIT
+            ),
+            summary: format!(
+                "{} still holds its executor and credential, and {no_route}. The executor removes them itself the next time it dials in and is refused as revoked. If the machine never comes back, erase it.",
+                config.display_name
+            ),
+            retained_registration: None,
+            manual_steps: vec![
+                "At the machine's own console, as the executor account, run cairn-exec service uninstall --config <executor-config>.".into(),
+                "Verify the executor is stopped, then remove its Cairn home, including its stored credential.".into(),
+            ],
+        }
+    }
+
+    fn after_ssh_removal(config: &SshMachine) -> Self {
         let service = match config.platform {
             RemotePlatform::LinuxX86_64 | RemotePlatform::LinuxArm64 => format!(
                 "the systemd user unit {}",
@@ -107,8 +139,8 @@ impl LeftOnHost {
             home = config.cairn_home,
         );
         Self {
-            binary_path: config.binary_path.clone(),
-            cairn_home: config.cairn_home.clone(),
+            binary_path: Some(config.binary_path.clone()),
+            cairn_home: Some(config.cairn_home.clone()),
             service,
             summary,
             retained_registration: daemon_removal.or_else(|| {
@@ -149,6 +181,11 @@ pub trait RemoteExecutorLifecycle: Send + Sync {
         acknowledged: bool,
         removal: &cairn_config::drain::RemovalApplication,
     ) -> Result<RemoteExecutorMutationResult, String>;
+
+    // WHY: refuses an executor ID held by any entry other than this same setup's own.
+    async fn register_box(&self, _config: RemoteExecutorConfig) -> Result<(), String> {
+        Err("this host cannot register a box".into())
+    }
 
     async fn rename(
         &self,

@@ -3615,7 +3615,7 @@ buildSlots:
             .remote_executors
             .get("bglab-ub")
             .expect("enrollment survives");
-        assert_eq!(remote.host, "bglab-ub.local");
+        assert_eq!(remote.host.as_deref(), Some("bglab-ub.local"));
         assert_eq!(remote.extra_ssh_args, vec!["-4".to_string()]);
         assert_eq!(remote.legacy_tunnel_port, Some(43_849));
         assert!(fleet.is_machine_drained("bglab-mac"));

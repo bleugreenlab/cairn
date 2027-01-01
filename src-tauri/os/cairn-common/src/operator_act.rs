@@ -599,7 +599,8 @@ fn encode_fields(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CairnosRole {
     Worker,
     OrchestratorLayout,

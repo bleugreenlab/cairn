@@ -46,7 +46,12 @@ pub(super) fn derive_executor_id(request: &EnrollmentRequest, configured: &Fleet
     if configured
         .remote_executors
         .get(&derived_executor_id)
-        .is_some_and(|existing| !existing.ssh_user.eq_ignore_ascii_case(&request.ssh_user))
+        .is_some_and(|existing| {
+            existing
+                .ssh_user
+                .as_deref()
+                .is_none_or(|user| !user.eq_ignore_ascii_case(&request.ssh_user))
+        })
     {
         derived_executor_id = safe_executor_id(&format!("{}-{}", request.ssh_user, request.host));
     }
@@ -71,6 +76,7 @@ pub fn declaration_defaults(
         return Err("host does not contain a usable executor identity".into());
     }
     if let Some(existing) = configured.remote_executors.get(&executor_id) {
+        let existing = existing.ssh_machine()?;
         return Ok(RemoteExecutorDeclaration {
             host: existing.host.clone(),
             ssh_user: existing.ssh_user.clone(),

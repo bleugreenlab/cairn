@@ -197,7 +197,12 @@ pub fn resolve_executor_reference(
     let by_host: Vec<_> = configured
         .remote_executors
         .values()
-        .filter(|config| executor_names_match(&config.host, reference))
+        .filter(|config| {
+            config
+                .host
+                .as_deref()
+                .is_some_and(|host| executor_names_match(host, reference))
+        })
         .collect();
     match by_host.as_slice() {
         [] => {}

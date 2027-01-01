@@ -4178,11 +4178,12 @@ mod production_lift_drain {
 
     fn remote(name: &str) -> RemoteExecutorConfig {
         RemoteExecutorConfig {
-            host: "machine-a.local".into(),
-            ssh_user: "dev".into(),
+            setup_id: None,
+            host: Some("machine-a.local".into()),
+            ssh_user: Some("dev".into()),
             platform: RemotePlatform::LinuxX86_64,
-            binary_path: "/home/dev/.local/bin/cairn-executor".into(),
-            cairn_home: "/home/dev/.cairn-executor".into(),
+            binary_path: Some("/home/dev/.local/bin/cairn-executor".into()),
+            cairn_home: Some("/home/dev/.cairn-executor".into()),
             executor_id: ID.into(),
             device_id: "machine-device".into(),
             display_name: name.into(),

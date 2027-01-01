@@ -1,11 +1,12 @@
 use crate::protocol::{CallbackRequest, CallbackResponse};
+pub use crate::wire_vocabulary::{
+    BoxSetupAttestation, CommandStop, CommandTeardown, OperatorEnvironment, ProcessSandboxMode,
+    ProfileRefusal, ProfileRefusalSignature, SandboxDenial, SandboxDenialEvidence, StoppedProcess,
+    TeardownSignal,
+};
 use crate::wire_vocabulary::{
     CellAdmissionKind, CellPriority, Measurement, MeasurementGap, MeasurementReading, PrepareStep,
     ResidentRelayId, ResidentRuntimeAsset, ServiceBounds,
-};
-pub use crate::wire_vocabulary::{
-    CommandStop, CommandTeardown, OperatorEnvironment, ProcessSandboxMode, ProfileRefusal,
-    ProfileRefusalSignature, SandboxDenial, SandboxDenialEvidence, StoppedProcess, TeardownSignal,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12390,6 +12391,16 @@ pub struct LearnedResourceEstimate {
 /// the agent's fence and network. It decides web, browser and MCP refusals itself and
 /// sends the same sandbox mode and placement requirement as before, so an older
 /// executor receives nothing new.
+///
+/// cairn/11279 does not move the number. Hello gains an optional `boxSetup`
+/// ([`BoxSetupAttestation`]), which an executor sends only while it enrolls a new
+/// cairnos box with a grant bound to that box's setup. The runner compares it
+/// with the values the operator approved and refuses a mismatch, through the
+/// existing `IdentityMismatch` rejection, before it spends the grant. A fleet
+/// entry may also have no SSH route, which only the runner reads. What a runner
+/// gets wrong talking to an older executor: nothing; that executor omits the
+/// field and is never given a setup-bound grant, because the runner sends the
+/// box its own build together with the grant. An older runner ignores the field.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 228;
 
 #[cfg(test)]
@@ -15838,6 +15849,8 @@ pub struct ResidentExecutorConfig {
     // trusted environment. A stored credential wins over a grant, so a grant left behind is inert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_setup: Option<BoxSetupAttestation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27247,6 +27260,8 @@ pub enum ExecutorMessage {
         executor_build_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_update: Option<UpdateReport>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        box_setup: Option<BoxSetupAttestation>,
     },
     Ready {
         protocol_version: u32,

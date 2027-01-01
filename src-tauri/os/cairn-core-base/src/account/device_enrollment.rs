@@ -1,13 +1,14 @@
 use crate::storage::{DbResult, LocalDb, RowExt};
 use base64::Engine;
 use cairn_common::executor_protocol::{
-    EnrollmentRejectionReason, ExecutorEnrollmentIdentity, ExecutorIdentity,
+    BoxSetupAttestation, EnrollmentRejectionReason, ExecutorEnrollmentIdentity, ExecutorIdentity,
 };
 use cairn_db::turso::params;
 use cairn_uri::normalize_executor_name;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+pub mod box_setup;
 pub mod remote_client;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -320,18 +321,21 @@ pub async fn accept(
         bearer,
         enrollment,
         identity,
+        None,
         runner_device_id,
         true,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_with_recovery(
     db: &LocalDb,
     kind: DeviceKind,
     bearer: &str,
     enrollment: &ExecutorEnrollmentIdentity,
     identity: &ExecutorIdentity,
+    attested: Option<&BoxSetupAttestation>,
     runner_device_id: &str,
     allow_recovery: bool,
 ) -> Result<AcceptOutcome, EnrollmentRejectionReason> {
@@ -354,6 +358,7 @@ pub(super) async fn accept_with_recovery(
                 },
                 runner_device_id,
                 Some(&identity.display_name),
+                attested,
                 chrono::Utc::now().timestamp(),
             )
             .await
@@ -454,6 +459,7 @@ async fn claim_executor_name(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_grant_with_name(
     db: &LocalDb,
     kind: DeviceKind,
@@ -461,6 +467,7 @@ async fn accept_grant_with_name(
     binding: &DeviceBinding,
     runner_device_id: &str,
     executor_display_name: Option<&str>,
+    attested: Option<&BoxSetupAttestation>,
     now: i64,
 ) -> Result<String, EnrollmentRejectionReason> {
     let kind = kind.as_str();
@@ -497,7 +504,11 @@ async fn accept_grant_with_name(
     let binding = binding.clone();
     let runner = runner_device_id.to_string();
     let credential_expires = now + CREDENTIAL_LIFETIME_SECONDS;
-    let outcome = db.write(|conn| { let digest=digest.clone(); let credential_hash=credential_hash.clone(); let binding=binding.clone(); let runner=runner.clone(); let name=name.clone(); Box::pin(async move {
+    let attested = attested.cloned();
+    let outcome = db.write(|conn| { let digest=digest.clone(); let credential_hash=credential_hash.clone(); let binding=binding.clone(); let runner=runner.clone(); let name=name.clone(); let attested=attested.clone(); Box::pin(async move {
+        if box_setup::refusal_conn(conn, &digest, kind, &binding.enrolled_endpoint_id, attested.as_ref()).await?.is_some() {
+            return Ok(GrantOutcome::SetupRefused);
+        }
         if let Some(name) = name.as_ref() {
             let mut rows = conn.query("SELECT enrolled_endpoint_id FROM executor_enrollments WHERE device_kind='executor' AND executor_name=?1 AND revoked_at IS NULL AND enrolled_endpoint_id<>?2", params![name.clone(), binding.enrolled_endpoint_id.clone()]).await?;
             if let Some(row) = rows.next().await? {
@@ -511,6 +522,7 @@ async fn accept_grant_with_name(
     match outcome {
         GrantOutcome::Enrolled => Ok(credential),
         GrantOutcome::GrantLost => Err(EnrollmentRejectionReason::Unenrolled),
+        GrantOutcome::SetupRefused => Err(EnrollmentRejectionReason::IdentityMismatch),
         GrantOutcome::NameHeldBy(holder) => Err(EnrollmentRejectionReason::NameConflict {
             name: name.expect("name conflict only applies to executors"),
             holder,
@@ -544,12 +556,13 @@ async fn accept_grant_at(
     runner_device_id: &str,
     now: i64,
 ) -> Result<String, EnrollmentRejectionReason> {
-    accept_grant_with_name(db, kind, raw, binding, runner_device_id, None, now).await
+    accept_grant_with_name(db, kind, raw, binding, runner_device_id, None, None, now).await
 }
 
 enum GrantOutcome {
     Enrolled,
     GrantLost,
+    SetupRefused,
     NameHeldBy(String),
 }
 
@@ -849,7 +862,7 @@ pub async fn revoke_with_outcome(
         Box::pin(async move {
             let changed = conn.execute("UPDATE executor_enrollments SET revoked_at=?1,updated_at=?1 WHERE device_kind=?5 AND enrolled_endpoint_id=?2 AND device_id=?3 AND runner_device_id=?4 AND revoked_at IS NULL", params![now,endpoint.clone(),device.clone(),runner.clone(),kind]).await?;
             conn.execute(
-                "DELETE FROM executor_enrollment_grants WHERE device_kind=?4 AND runner_device_id=?1 AND expected_enrolled_endpoint_id=?2 AND expected_device_id=?3 AND consumed_at IS NULL",
+                "DELETE FROM executor_enrollment_grants WHERE device_kind=?4 AND runner_device_id=?1 AND expected_enrolled_endpoint_id=?2 AND (expected_device_id=?3 OR setup_id IS NOT NULL) AND consumed_at IS NULL",
                 params![runner.clone(), endpoint.clone(), device.clone(), kind],
             ).await?;
             if changed == 1 {

@@ -1,10 +1,11 @@
+pub use super::device_enrollment::box_setup::{self, SetupGrant, SetupGrantRefusal};
 use super::device_enrollment::{self, DeviceKind};
 pub use super::device_enrollment::{
     AcceptOutcome, BearerSubject, RecoverySource, UnrecognizedBearer,
 };
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::executor_protocol::{
-    EnrollmentRejectionReason, ExecutorEnrollmentIdentity, ExecutorIdentity,
+    BoxSetupAttestation, EnrollmentRejectionReason, ExecutorEnrollmentIdentity, ExecutorIdentity,
 };
 
 pub async fn create_grant(
@@ -50,6 +51,7 @@ pub async fn accept(
     bearer: &str,
     enrollment: &ExecutorEnrollmentIdentity,
     identity: &ExecutorIdentity,
+    attested: Option<&BoxSetupAttestation>,
     runner: &str,
     allow_recovery: bool,
 ) -> Result<AcceptOutcome, EnrollmentRejectionReason> {
@@ -59,6 +61,7 @@ pub async fn accept(
         bearer,
         enrollment,
         identity,
+        attested,
         runner,
         allow_recovery,
     )

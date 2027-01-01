@@ -680,12 +680,19 @@ impl RemoteExecutorDeclaration {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteExecutorConfig {
-    pub host: String,
-    pub ssh_user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
     #[serde(default)]
     pub platform: RemotePlatform,
-    pub binary_path: String,
-    pub cairn_home: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cairn_home: Option<String>,
+    // WHY: a retried box setup recognises the entry it already registered by this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<String>,
     pub executor_id: String,
     pub device_id: String,
     pub display_name: String,
@@ -704,11 +711,87 @@ pub struct RemoteExecutorConfig {
     pub extra_ssh_args: Vec<String>,
 }
 
+pub const NO_SSH_ROUTE: &str = "this machine has no SSH route";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshMachine {
+    config: RemoteExecutorConfig,
+    pub host: String,
+    pub ssh_user: String,
+    pub binary_path: String,
+    pub cairn_home: String,
+}
+
+impl std::ops::Deref for SshMachine {
+    type Target = RemoteExecutorConfig;
+
+    fn deref(&self) -> &RemoteExecutorConfig {
+        &self.config
+    }
+}
+
 impl RemoteExecutorConfig {
+    pub fn has_ssh_route(&self) -> bool {
+        self.host.is_some()
+    }
+
+    pub fn ssh_machine(&self) -> Result<SshMachine, String> {
+        match (
+            &self.host,
+            &self.ssh_user,
+            &self.binary_path,
+            &self.cairn_home,
+        ) {
+            (Some(host), Some(ssh_user), Some(binary_path), Some(cairn_home)) => Ok(SshMachine {
+                config: self.clone(),
+                host: host.clone(),
+                ssh_user: ssh_user.clone(),
+                binary_path: binary_path.clone(),
+                cairn_home: cairn_home.clone(),
+            }),
+            _ => Err(NO_SSH_ROUTE.into()),
+        }
+    }
+
+    fn validate_ssh_route(&self) -> Result<(), String> {
+        let route = [
+            &self.host,
+            &self.ssh_user,
+            &self.binary_path,
+            &self.cairn_home,
+        ];
+        if route.iter().all(|field| field.is_none()) {
+            return if self.extra_ssh_args.is_empty() {
+                Ok(())
+            } else {
+                Err("remote executor extraSshArgs needs an SSH route".into())
+            };
+        }
+        let machine = self.ssh_machine().map_err(|_| {
+            "remote executor host, sshUser, binaryPath and cairnHome must be given together or not at all"
+                .to_string()
+        })?;
+        for (name, value) in [("host", &machine.host), ("sshUser", &machine.ssh_user)] {
+            if value.trim().is_empty() {
+                return Err(format!("remote executor {name} must not be blank"));
+            }
+        }
+        if machine.host.starts_with('-') || machine.ssh_user.starts_with('-') {
+            return Err("remote executor host and sshUser must not begin with '-'".into());
+        }
+        for (name, path) in [
+            ("binaryPath", &machine.binary_path),
+            ("cairnHome", &machine.cairn_home),
+        ] {
+            if path.trim().is_empty() || !self.platform.is_absolute(path) {
+                return Err(format!("remote executor {name} must be an absolute path"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in [
-            ("host", self.host.as_str()),
-            ("sshUser", self.ssh_user.as_str()),
             ("executorId", self.executor_id.as_str()),
             ("deviceId", self.device_id.as_str()),
             ("displayName", self.display_name.as_str()),
@@ -717,17 +800,7 @@ impl RemoteExecutorConfig {
                 return Err(format!("remote executor {name} must not be blank"));
             }
         }
-        if self.host.starts_with('-') || self.ssh_user.starts_with('-') {
-            return Err("remote executor host and sshUser must not begin with '-'".into());
-        }
-        for (name, path) in [
-            ("binaryPath", &self.binary_path),
-            ("cairnHome", &self.cairn_home),
-        ] {
-            if path.trim().is_empty() || !self.platform.is_absolute(path) {
-                return Err(format!("remote executor {name} must be an absolute path"));
-            }
-        }
+        self.validate_ssh_route()?;
         if self.executor_id == COLOCATED_EXECUTOR_ID {
             return Err("remote executor cannot reuse the colocated executor identity".into());
         }
@@ -819,6 +892,7 @@ impl FleetConfig {
     ) -> Result<EnrollmentStanding, String> {
         declaration.validate()?;
         if let Some(held) = self.remote_executors.get(&declaration.executor_id) {
+            let held = held.ssh_machine()?;
             let differs = [
                 ("host", held.host != declaration.host),
                 ("sshUser", held.ssh_user != declaration.ssh_user),
@@ -881,6 +955,7 @@ impl FleetConfig {
         let beside = self
             .remote_executors
             .values()
+            .filter_map(|held| held.ssh_machine().ok())
             .filter(|held| host_key(&held.host) == host_key(&declaration.host))
             .collect::<Vec<_>>();
         if let Some(held) = beside

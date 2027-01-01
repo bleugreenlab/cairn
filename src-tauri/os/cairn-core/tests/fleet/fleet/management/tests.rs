@@ -7,11 +7,12 @@ use cairn_core_base::storage::{LocalDb, SearchIndex};
 #[test]
 fn a_removed_macs_report_names_the_launch_daemon_root_must_remove() {
     let mac = RemoteExecutorConfig {
-        host: "bgsrv-mac".into(),
-        ssh_user: "cairnrelease".into(),
+        setup_id: None,
+        host: Some("bgsrv-mac".into()),
+        ssh_user: Some("cairnrelease".into()),
         platform: RemotePlatform::DarwinArm64,
-        binary_path: "/Users/cairnrelease/.local/bin/cairn-exec".into(),
-        cairn_home: "/Users/cairnrelease/.cairn-exec".into(),
+        binary_path: Some("/Users/cairnrelease/.local/bin/cairn-exec".into()),
+        cairn_home: Some("/Users/cairnrelease/.cairn-exec".into()),
         executor_id: "cairn-release-mac".into(),
         device_id: "cairn-release-mac-device".into(),
         display_name: "cairn-release-mac".into(),
@@ -78,7 +79,7 @@ async fn a_renamed_machine_answers_only_to_its_enrolled_name() {
     let temp = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(temp.path()).await;
     let mut remote = drain_remote_config();
-    remote.host = "fedora".into();
+    remote.host = Some("fedora".into());
     remote.executor_id = "fedora".into();
     remote.device_id = "fedora-device".into();
     remote.display_name = "bginf-halo".into();
@@ -395,11 +396,12 @@ async fn trusted_drains_runtime_release_is_exact_and_does_not_clear_others() {
 
 fn drain_remote_config() -> RemoteExecutorConfig {
     RemoteExecutorConfig {
-        host: "remote-test.invalid".into(),
-        ssh_user: "test".into(),
+        setup_id: None,
+        host: Some("remote-test.invalid".into()),
+        ssh_user: Some("test".into()),
         platform: super::super::RemotePlatform::LinuxX86_64,
-        binary_path: "/tmp/cairn-exec".into(),
-        cairn_home: "/tmp/cairn-exec-home".into(),
+        binary_path: Some("/tmp/cairn-exec".into()),
+        cairn_home: Some("/tmp/cairn-exec-home".into()),
         executor_id: "remote-stable".into(),
         device_id: "old-device".into(),
         display_name: "remote-test".into(),
@@ -1445,11 +1447,12 @@ fn a_repeated_enrollment_keeps_the_stored_role() {
     configured.remote_executors.insert(
         first.executor_id.clone(),
         RemoteExecutorConfig {
-            host: first.host.clone(),
-            ssh_user: first.ssh_user.clone(),
+            setup_id: None,
+            host: Some(first.host.clone()),
+            ssh_user: Some(first.ssh_user.clone()),
             platform: super::super::RemotePlatform::LinuxArm64,
-            binary_path: "/home/dev/.local/bin/cairn-exec".into(),
-            cairn_home: "/home/dev/.cairn-exec".into(),
+            binary_path: Some("/home/dev/.local/bin/cairn-exec".into()),
+            cairn_home: Some("/home/dev/.cairn-exec".into()),
             executor_id: first.executor_id.clone(),
             device_id: first.device_id.clone(),
             display_name: first.display_name.clone(),
@@ -1486,11 +1489,12 @@ fn a_second_account_on_an_enrolled_host_derives_its_own_identity() {
     configured.remote_executors.insert(
         ordinary.executor_id.clone(),
         RemoteExecutorConfig {
-            host: ordinary.host.clone(),
-            ssh_user: ordinary.ssh_user.clone(),
+            setup_id: None,
+            host: Some(ordinary.host.clone()),
+            ssh_user: Some(ordinary.ssh_user.clone()),
             platform: super::super::RemotePlatform::LinuxX86_64,
-            binary_path: "/home/dev/.local/bin/cairn-exec".into(),
-            cairn_home: "/home/dev/.cairn-exec".into(),
+            binary_path: Some("/home/dev/.local/bin/cairn-exec".into()),
+            cairn_home: Some("/home/dev/.cairn-exec".into()),
             executor_id: ordinary.executor_id.clone(),
             device_id: ordinary.device_id.clone(),
             display_name: ordinary.display_name.clone(),
@@ -1526,11 +1530,12 @@ fn repeated_minimal_enrollment_reuses_the_persisted_declaration() {
     configured.remote_executors.insert(
         first.executor_id.clone(),
         RemoteExecutorConfig {
-            host: first.host.clone(),
-            ssh_user: first.ssh_user.clone(),
+            setup_id: None,
+            host: Some(first.host.clone()),
+            ssh_user: Some(first.ssh_user.clone()),
             platform: super::super::RemotePlatform::LinuxX86_64,
-            binary_path: "/home/dev/.local/bin/cairn-exec".into(),
-            cairn_home: "/home/dev/.cairn-exec".into(),
+            binary_path: Some("/home/dev/.local/bin/cairn-exec".into()),
+            cairn_home: Some("/home/dev/.cairn-exec".into()),
             executor_id: first.executor_id.clone(),
             device_id: first.device_id.clone(),
             display_name: first.display_name.clone(),

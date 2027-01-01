@@ -125,7 +125,13 @@ pub(super) fn agent_writable_place(
         .remote_executors
         .get(&plan.executor_id)
     {
-        roots.push((config.cairn_home.clone(), String::new()));
+        match &config.cairn_home {
+            Some(home) => roots.push((home.clone(), String::new())),
+            None => roots.extend(
+                ["/home", "/var/home", "/var/lib"]
+                    .map(|root| (root.to_string(), "where accounts keep files".to_string())),
+            ),
+        }
     }
     place_holding(&spellings, roots, local, windows)
 }

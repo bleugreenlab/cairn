@@ -1040,11 +1040,12 @@ mod rename_tests {
     async fn rename_patch_warns_only_for_checks_pinning_the_old_name() {
         let orch = crate::test_support::bare_orchestrator().await;
         let remote = RemoteExecutorConfig {
-            host: "executor.example.invalid".into(),
-            ssh_user: "runner".into(),
+            setup_id: None,
+            host: Some("executor.example.invalid".into()),
+            ssh_user: Some("runner".into()),
             platform: RemotePlatform::LinuxX86_64,
-            binary_path: "/home/runner/.local/bin/cairn-exec".into(),
-            cairn_home: "/home/runner/.cairn-exec".into(),
+            binary_path: Some("/home/runner/.local/bin/cairn-exec".into()),
+            cairn_home: Some("/home/runner/.cairn-exec".into()),
             executor_id: "stable-id".into(),
             device_id: "stable-device".into(),
             display_name: "fedora".into(),
@@ -1549,11 +1550,12 @@ mod node_profile_door_tests {
             fleet.remote_executors.insert(
                 "halo-id".into(),
                 RemoteExecutorConfig {
-                    host: "halo.example".into(),
-                    ssh_user: "dev".into(),
+                    setup_id: None,
+                    host: Some("halo.example".into()),
+                    ssh_user: Some("dev".into()),
                     platform: RemotePlatform::LinuxX86_64,
-                    binary_path: "/home/dev/.local/bin/cairn-exec".into(),
-                    cairn_home: "/home/dev/.cairn-exec".into(),
+                    binary_path: Some("/home/dev/.local/bin/cairn-exec".into()),
+                    cairn_home: Some("/home/dev/.cairn-exec".into()),
                     executor_id: "halo-id".into(),
                     device_id: "halo-device".into(),
                     display_name: "halo".into(),
@@ -1796,11 +1798,12 @@ mod enrollment_door_tests {
 
     fn machine(id: &str, host: &str) -> RemoteExecutorConfig {
         RemoteExecutorConfig {
-            host: host.into(),
-            ssh_user: "dev".into(),
+            setup_id: None,
+            host: Some(host.into()),
+            ssh_user: Some("dev".into()),
             platform: RemotePlatform::LinuxX86_64,
-            binary_path: "/home/dev/.local/bin/cairn-exec".into(),
-            cairn_home: "/home/dev/.cairn-exec".into(),
+            binary_path: Some("/home/dev/.local/bin/cairn-exec".into()),
+            cairn_home: Some("/home/dev/.cairn-exec".into()),
             executor_id: id.into(),
             device_id: format!("{id}-device"),
             display_name: id.into(),
@@ -2145,7 +2148,7 @@ mod enrollment_door_tests {
     async fn an_approval_lapses_if_the_machine_or_its_host_is_enrolled_while_it_waits() {
         let request = json!({"host": "new.example", "sshUser": "dev"});
         let mut other_account = machine("ops-new", "new.example");
-        other_account.ssh_user = "ops".into();
+        other_account.ssh_user = Some("ops".into());
         for enrolled in [
             machine("new-example", "new.example"),
             machine("new-example", "elsewhere.example"),
@@ -2168,12 +2171,12 @@ mod enrollment_door_tests {
         let plain = machine("new-example", "new.example");
         let mut unshown = plain.clone();
         unshown.extra_ssh_args = vec!["-6".into()];
-        unshown.binary_path = "/opt/unshown/cairn-exec".into();
-        unshown.cairn_home = "/opt/unshown/home".into();
+        unshown.binary_path = Some("/opt/unshown/cairn-exec".into());
+        unshown.cairn_home = Some("/opt/unshown/home".into());
         for enrolled in [plain, unshown] {
             let door = Door::new().await;
             let mut neighbour = machine("ops-new", "new.example");
-            neighbour.ssh_user = "ops".into();
+            neighbour.ssh_user = Some("ops".into());
             door.enroll(neighbour);
             let (answer, _) = door
                 .answered(&request, PermissionDecision::Allow, || {

@@ -7,6 +7,7 @@ fn every_message_variant() -> Vec<ExecutorMessage> {
     let advertisement = sample_advertisement();
     vec![
         ExecutorMessage::Hello {
+            box_setup: None,
             reach_report: None,
             protocol_version: EXECUTOR_PROTOCOL_VERSION,
             advertisement: advertisement.clone(),

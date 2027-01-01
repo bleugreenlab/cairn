@@ -265,7 +265,9 @@ pub async fn candidate(
             let config = fleet
                 .remote_executors
                 .get(&executor_id)
-                .ok_or_else(|| refuse("it is not an enrolled machine"))?;
+                .ok_or_else(|| refuse("it is not an enrolled machine"))?
+                .ssh_machine()
+                .map_err(|no_route| refuse(&no_route))?;
             let entry = live_entry(orch, &executor_id)
                 .await?
                 .ok_or_else(|| refuse("it has no live enrollment"))?;

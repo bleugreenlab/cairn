@@ -465,11 +465,12 @@ fn an_offer_cooldown_passes_over_movable_work_but_not_pinned_work() {
 
 fn darwin_remote_config() -> RemoteExecutorConfig {
     RemoteExecutorConfig {
-        host: "bglab-mac.local".into(),
-        ssh_user: "dev".into(),
+        setup_id: None,
+        host: Some("bglab-mac.local".into()),
+        ssh_user: Some("dev".into()),
         platform: RemotePlatform::DarwinArm64,
-        binary_path: "/Users/dev/.local/bin/cairn-executor".into(),
-        cairn_home: "/Users/dev/.cairn-executor".into(),
+        binary_path: Some("/Users/dev/.local/bin/cairn-executor".into()),
+        cairn_home: Some("/Users/dev/.cairn-executor".into()),
         executor_id: "bglab-mac".into(),
         device_id: "bglab-mac-device".into(),
         display_name: "bglab-mac".into(),
@@ -743,14 +744,14 @@ fn arch_agrees_with_what_an_attached_executor_advertises() {
 fn linux_arm64_paths_validate_by_the_posix_absolute_rule() {
     let config = RemoteExecutorConfig {
         platform: RemotePlatform::LinuxArm64,
-        binary_path: "/home/dev/.local/bin/cairn-executor".into(),
-        cairn_home: "/home/dev/.cairn-executor".into(),
+        binary_path: Some("/home/dev/.local/bin/cairn-executor".into()),
+        cairn_home: Some("/home/dev/.cairn-executor".into()),
         ..darwin_remote_config()
     };
     config.validate().unwrap();
 
     let windows_shaped = RemoteExecutorConfig {
-        binary_path: r"C:\cairn\cairn-executor".into(),
+        binary_path: Some(r"C:\cairn\cairn-executor".into()),
         ..config.clone()
     };
     assert!(windows_shaped.validate().is_err());
@@ -768,7 +769,7 @@ fn linux_arm64_paths_validate_by_the_posix_absolute_rule() {
 fn darwin_paths_validate_by_the_posix_absolute_rule() {
     darwin_remote_config().validate().unwrap();
     let relative = RemoteExecutorConfig {
-        binary_path: ".local/bin/cairn-executor".into(),
+        binary_path: Some(".local/bin/cairn-executor".into()),
         ..darwin_remote_config()
     };
     assert!(relative
@@ -776,7 +777,7 @@ fn darwin_paths_validate_by_the_posix_absolute_rule() {
         .unwrap_err()
         .contains("binaryPath must be an absolute path"));
     let windows_shaped = RemoteExecutorConfig {
-        binary_path: r"C:\cairn\cairn-executor".into(),
+        binary_path: Some(r"C:\cairn\cairn-executor".into()),
         ..darwin_remote_config()
     };
     assert!(windows_shaped.validate().is_err());

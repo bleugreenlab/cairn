@@ -25,6 +25,7 @@ fn enrolled_node(orch: &dyn ManagementHost, reference: &str) -> Result<Option<St
     let matching = configured
         .remote_executors
         .values()
+        .filter_map(|config| config.ssh_machine().ok())
         .filter(|config| config.ssh_user == user && executor_names_match(&config.host, host))
         .collect::<Vec<_>>();
     match matching.as_slice() {
@@ -58,6 +59,7 @@ pub fn node_target(orch: &dyn ManagementHost, reference: &str) -> Result<NodeTar
         .ok_or_else(|| {
             format!("{reference} is not an executor this runner enrolled over SSH, so there is no route to provision it")
         })?;
+    let config = config.ssh_machine()?;
     let name = public_name(orch, &executor_id);
     if config.platform.os() != "linux" {
         return Err(format!(

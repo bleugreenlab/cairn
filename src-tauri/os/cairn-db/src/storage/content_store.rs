@@ -225,6 +225,7 @@ mod tests {
             "check_transport_pins.digest",
             "compile_facts.tree_hash",
             "execution_history.pack_hash",
+            "executor_enrollment_grants.setup_image_digest",
             "executor_enrollment_grants.token_hash",
             "executor_enrollments.credential_hash",
             "executor_enrollments.previous_credential_hash",

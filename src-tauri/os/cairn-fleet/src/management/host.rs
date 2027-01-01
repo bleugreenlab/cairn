@@ -3,6 +3,7 @@ use cairn_common::process_identity::ProcessAnchor;
 use cairn_core_base::db::DbState;
 use cairn_core_base::object_plane::ObjectPlaneState;
 use cairn_core_base::services::Services;
+use cairn_db::storage::security_keys::SecurityKeyScope;
 use futures_util::future::BoxFuture;
 use std::path::Path;
 
@@ -16,6 +17,8 @@ pub trait ManagementHost: Send + Sync {
     fn services(&self) -> &Services;
 
     fn runner_device_id(&self) -> String;
+
+    fn operator_scope(&self) -> Result<SecurityKeyScope, String>;
 
     fn object_plane(&self) -> &ObjectPlaneState;
 

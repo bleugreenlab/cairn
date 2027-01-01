@@ -27,9 +27,12 @@ pub async fn executor_hosts(orch: &dyn ManagementHost) -> Result<ExecutorHosts, 
     let mut hosts = ExecutorHosts::default();
     let config = cairn_config::settings::load_fleet(orch.config_dir());
     for (id, remote) in &config.remote_executors {
-        let keys = known_host_keys(&remote.host).await;
+        let Some(host) = &remote.host else {
+            continue;
+        };
+        let keys = known_host_keys(host).await;
         let facts = hosts.host(&executor_name(id));
-        facts.add_identifier(&remote.host);
+        facts.add_identifier(host);
         for key in keys {
             facts.add_host_key(&key);
         }
