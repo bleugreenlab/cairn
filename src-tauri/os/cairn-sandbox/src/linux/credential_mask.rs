@@ -4,17 +4,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use cairn_common::command_launcher::HiddenPath;
+use cairn_common::executor_protocol::ExecutorCredentialPaths;
 
 use crate::sensitive_reads::{judged_to_hold_a_secret, HiddenWhen, SENSITIVE_HOME_READS};
 use crate::write_refusal::resolve_through_existing_ancestor;
 use crate::{OperatorCredentialFloor, SandboxPolicy};
 
-const EXECUTOR_PRIVATE_DIR: &str = "private";
-
 pub(super) fn hidden_paths(
     policy: &SandboxPolicy,
     floor: &OperatorCredentialFloor,
-    executor_credential: Option<&Path>,
+    executor_home: Option<&Path>,
     home: Option<&Path>,
     command_home: Option<&Path>,
 ) -> Vec<HiddenPath> {
@@ -67,9 +66,10 @@ pub(super) fn hidden_paths(
         .collect();
 
     let mut never_reopened = floor.credential_locations();
-    if let Some(credential) = executor_credential {
-        never_reopened.push(credential.to_path_buf());
-        never_reopened.push(credential.with_file_name(EXECUTOR_PRIVATE_DIR));
+    if let Some(executor_home) = executor_home {
+        let paths = ExecutorCredentialPaths::in_home(executor_home);
+        never_reopened.push(paths.legacy);
+        never_reopened.push(paths.private_dir);
     }
     if let Some(command_home) = command_home {
         never_reopened.extend(
@@ -349,25 +349,23 @@ mod tests {
     fn the_executors_credential_and_its_private_folder_are_hidden_where_it_keeps_them() {
         let home = home();
         let executor = home.path.join("relocated");
-        let credential = executor.join("executor_credential");
-        std::fs::create_dir_all(executor.join("private")).unwrap();
-        std::fs::write(&credential, "planted").unwrap();
+        let paths = ExecutorCredentialPaths::in_home(&executor);
+        std::fs::create_dir_all(&paths.private_dir).unwrap();
         let mut policy = home.policy();
         policy.readable_extra = vec![executor.clone()];
         let floor = OperatorCredentialFloor::discovered(None, []);
-        let masks = CredentialMasks::prepare(&hidden_paths(
-            &policy,
-            &floor,
-            Some(&credential),
-            None,
-            None,
-        ))
-        .unwrap();
-        for path in [credential, executor.join("private")] {
+        let hidden = || hidden_paths(&policy, &floor, Some(&executor), None, None);
+        for credential in [&paths.legacy, &paths.private] {
+            std::fs::write(credential, "planted").unwrap();
+            let masks = CredentialMasks::prepare(&hidden()).unwrap();
             assert!(
-                masks.paths().any(|masked| masked == path),
+                masks.paths().any(|masked| credential.starts_with(masked)),
                 "{}",
-                path.display()
+                credential.display()
+            );
+            assert!(
+                masks.paths().any(|masked| masked == paths.private_dir),
+                "the whole private folder is hidden"
             );
         }
     }
@@ -512,6 +510,32 @@ mod tests {
         let mut granted = policy.clone();
         granted.readable_extra = vec![home.path.join(".ssh/id_test"), home.path.join(".cairn")];
         assert_eq!(home.run(&granted, READ_ALL, &[]), ".ssh/id_test\n");
+
+        let executor = home.path.join("relocated");
+        let paths = ExecutorCredentialPaths::in_home(&executor);
+        std::fs::create_dir_all(&paths.private_dir).unwrap();
+        for credential in [&paths.legacy, &paths.private] {
+            std::fs::write(credential, "planted").unwrap();
+        }
+        let floor = OperatorCredentialFloor::discovered(None, []);
+        let hidden = hidden_paths(&policy, &floor, Some(&executor), None, None);
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"cat "$1" 2>/dev/null; cat "$2" 2>/dev/null; echo ran"#,
+                "_",
+            ])
+            .args([&paths.legacy, &paths.private])
+            .current_dir(&home.worktree);
+        let masks = credential_masks(&hidden, &mask_support()).unwrap();
+        crate::linux::install_pre_exec_hiding(&mut command, &policy, masks).unwrap();
+        let output = command.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "ran\n",
+            "{output:?}"
+        );
     }
 
     #[test]

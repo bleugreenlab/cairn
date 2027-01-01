@@ -297,7 +297,7 @@ pub fn hidden_credential_paths(
     credential_mask::hidden_paths(
         policy,
         &crate::OperatorCredentialFloor::for_this_machine(),
-        crate::executor_private::held_executor_credential(),
+        crate::executor_private::held_executor_home(),
         crate::withheld_login::os_home().as_deref(),
         command_home,
     )

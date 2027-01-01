@@ -44,7 +44,7 @@ pub use approved_crossing::{
 #[cfg(target_os = "macos")]
 pub use executor_private::private_storage_activated;
 pub use executor_private::{
-    activate_private_storage, held_executor_private_roots, hold_executor_credential,
+    activate_private_storage, held_executor_private_roots, hold_executor_home,
     hold_executor_private_roots, native_dev_host_eligible, BUCKET_PROJECTIONS_DIR,
     EXECUTOR_PRIVATE_REFUSAL, SANDBOX_HOST_REFUSED,
 };

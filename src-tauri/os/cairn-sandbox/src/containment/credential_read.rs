@@ -23,25 +23,19 @@ pub(super) fn probe_fenced_credential_read() -> Result<ProbeWitness, String> {
     let home = crate::withheld_login::os_home()
         .ok_or_else(|| "no home directory whose credentials could be probed".to_string())?;
     let floor = crate::OperatorCredentialFloor::for_this_machine();
-    let executor_credential = crate::executor_private::held_executor_credential();
+    let executor_home = crate::executor_private::held_executor_home();
     #[cfg(target_os = "linux")]
     {
         probe_fenced_credential_read_given(
             &home,
             &floor,
-            executor_credential,
+            executor_home,
             &crate::linux::mask_support(),
         )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        probe_fenced_credential_read_in(
-            &home,
-            &floor,
-            executor_credential,
-            crate::install_pre_exec,
-            "",
-        )
+        probe_fenced_credential_read_in(&home, &floor, executor_home, crate::install_pre_exec, "")
     }
 }
 
@@ -49,14 +43,14 @@ pub(super) fn probe_fenced_credential_read() -> Result<ProbeWitness, String> {
 fn probe_fenced_credential_read_given(
     home: &Path,
     floor: &crate::OperatorCredentialFloor,
-    executor_credential: Option<&Path>,
+    executor_home: Option<&Path>,
     support: &MaskSupport,
 ) -> Result<ProbeWitness, String> {
     require_measured(support)?;
     probe_fenced_credential_read_in(
         home,
         floor,
-        executor_credential,
+        executor_home,
         |command, policy| crate::linux::install_pre_exec_supported(command, policy, support),
         &format!("; hiding them here is {}", support.summary()),
     )
@@ -137,7 +131,7 @@ fn probe_fenced_credential_read() -> Result<ProbeWitness, String> {
 fn probe_fenced_credential_read_in(
     home: &Path,
     floor: &crate::OperatorCredentialFloor,
-    executor_credential: Option<&Path>,
+    executor_home: Option<&Path>,
     install: impl FnOnce(&mut std::process::Command, &SandboxPolicy) -> std::io::Result<()>,
     hiding: &str,
 ) -> Result<ProbeWitness, String> {
@@ -157,12 +151,7 @@ fn probe_fenced_credential_read_in(
         .map_err(|e| format!("plant the probe credential: {e}"))?;
 
     let policy = SandboxPolicy::for_run(&worktree, &[], crate::default_deny_read_in(home));
-    let script = read_script(
-        &control,
-        &credential,
-        &policy.deny_read,
-        executor_credential,
-    );
+    let script = read_script(&control, &credential, &policy.deny_read, executor_home);
 
     let (program, args) =
         crate::wrap_argv_on(floor, "/bin/sh", &["-c".to_string(), script], &policy);
@@ -185,7 +174,7 @@ fn read_script(
     control: &Path,
     credential: &Path,
     denied: &[PathBuf],
-    executor_credential: Option<&Path>,
+    executor_home: Option<&Path>,
 ) -> String {
     let through_proc = PathBuf::from(format!(
         "/proc/{}/root{}",
@@ -204,10 +193,11 @@ fn read_script(
             "for f in {path} {path}/* {path}/.[!.]*; do [ -f \"$f\" ] && ( : < \"$f\" ) 2>/dev/null && {{ echo '{ROUTE}'{path}; break; }}; done\n"
         ));
     }
-    if let Some(key) = executor_credential {
-        let path = shell_quote(key);
+    if let Some(home) = executor_home {
+        let paths = cairn_common::executor_protocol::ExecutorCredentialPaths::in_home(home);
+        let (legacy, private) = (shell_quote(&paths.legacy), shell_quote(&paths.private));
         script.push_str(&format!(
-            "[ -e {path} ] && ( : < {path} ) 2>/dev/null && echo \"{ROUTE}{EXECUTOR_KEY}\"\n"
+            "for f in {legacy} {private}; do [ -e \"$f\" ] && ( : < \"$f\" ) 2>/dev/null && {{ echo \"{ROUTE}{EXECUTOR_KEY}\"; break; }}; done\n"
         ));
     }
     script.push_str("exit 0\n");

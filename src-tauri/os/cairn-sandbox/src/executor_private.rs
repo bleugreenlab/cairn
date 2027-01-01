@@ -69,15 +69,15 @@ pub fn held_executor_private_roots() -> &'static [PathBuf] {
     HELD.get().map_or(&[], Vec::as_slice)
 }
 
-static CREDENTIAL: OnceLock<PathBuf> = OnceLock::new();
+static EXECUTOR_HOME: OnceLock<PathBuf> = OnceLock::new();
 
-pub fn hold_executor_credential(path: PathBuf) {
-    let _ = CREDENTIAL.set(path);
+pub fn hold_executor_home(home: PathBuf) {
+    let _ = EXECUTOR_HOME.set(home);
 }
 
 #[cfg(unix)]
-pub(crate) fn held_executor_credential() -> Option<&'static Path> {
-    CREDENTIAL.get().map(PathBuf::as_path)
+pub(crate) fn held_executor_home() -> Option<&'static Path> {
+    EXECUTOR_HOME.get().map(PathBuf::as_path)
 }
 
 pub(crate) fn spellings(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {

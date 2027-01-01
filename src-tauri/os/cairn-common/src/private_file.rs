@@ -70,6 +70,41 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+pub fn private_dir_present(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let refuse = |reason| Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+    if !metadata.is_dir() {
+        return refuse("private directory is a link or not a directory");
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid() is infallible and has no preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return refuse("private directory is not owned by the effective user");
+        }
+        if metadata.mode() & 0o077 != 0 {
+            return refuse("private directory permissions must be 0700 or stricter");
+        }
+    }
+    Ok(true)
+}
+
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()

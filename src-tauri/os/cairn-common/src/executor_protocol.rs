@@ -10,7 +10,7 @@ use crate::wire_vocabulary::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{collections::HashMap, future::Future};
 
 // WHY: Exit 78 tells the supervisor to stop retrying, so no other failure may exit with it. Every
@@ -25,7 +25,32 @@ pub const EXECUTOR_GENERATION_HELD_EXIT_CODE: u8 = 69;
 
 pub const EXECUTOR_CONFIG_FILE_NAME: &str = "executor.json";
 pub const EXECUTOR_CREDENTIAL_FILE_NAME: &str = "executor_credential";
+pub const EXECUTOR_PRIVATE_DIR_NAME: &str = "private";
 pub const EXECUTOR_LAST_EXIT_FILE_NAME: &str = "executor_last_exit.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorCredentialPaths {
+    pub legacy: PathBuf,
+    pub private_dir: PathBuf,
+    pub private: PathBuf,
+}
+
+impl ExecutorCredentialPaths {
+    pub fn in_home(home: &Path) -> Self {
+        let private_dir = home.join(EXECUTOR_PRIVATE_DIR_NAME);
+        Self {
+            legacy: home.join(EXECUTOR_CREDENTIAL_FILE_NAME),
+            private: private_dir.join(EXECUTOR_CREDENTIAL_FILE_NAME),
+            private_dir,
+        }
+    }
+
+    pub fn any_stored(&self) -> bool {
+        self.legacy.is_file()
+            || (crate::private_file::is_real_dir(&self.private_dir) && self.private.is_file())
+    }
+}
+
 // WHY: The separately installed executor reads this flag by its spelling, so a rename breaks the
 // distribution probe of every executor already installed.
 pub const EXECUTOR_DISTRIBUTION_INFO_ARG: &str = "--distribution-info";
@@ -12433,6 +12458,13 @@ pub struct LearnedResourceEstimate {
 /// gets wrong talking to an older executor: nothing; that executor omits the
 /// field and is never given a setup-bound grant, because the runner sends the
 /// box its own build together with the grant. An older runner ignores the field.
+///
+/// cairn/11608 does not move the number. [`ExecutorCredentialPaths`] names a
+/// second place on the executor's own disk where its credential may be. No
+/// message or field changes, and the status report's `credentialPresent` keeps
+/// its meaning. What a runner gets wrong talking to an older executor: nothing;
+/// that executor stores its credential only in the first place, and a reset or
+/// removal clears both.
 ///
 /// Version 229 (cairn/11539) adds [`EdgeId::FencedCredentialRead`]: whether a
 /// fenced command can read its account's credential files. A Linux executor whose

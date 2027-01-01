@@ -54,4 +54,41 @@ fn an_unclear_host_is_unmeasured_and_one_that_cannot_hide_files_is_ambient() {
     for expected in ["~/.ssh", "operator_auth_secret", "the kernel said no"] {
         assert!(observed.detail.contains(expected), "{}", observed.detail);
     }
+    assert!(
+        !observed.detail.contains(EXECUTOR_KEY),
+        "{}",
+        observed.detail
+    );
+}
+
+#[test]
+fn the_probe_names_the_executors_credential_in_either_location() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let floor = crate::OperatorCredentialFloor::discovered(None, []);
+    for private in [false, true] {
+        let executor = tempfile::tempdir().unwrap();
+        let executor = executor.path().canonicalize().unwrap();
+        let paths = cairn_common::executor_protocol::ExecutorCredentialPaths::in_home(&executor);
+        std::fs::create_dir(&paths.private_dir).unwrap();
+        let credential = if private {
+            &paths.private
+        } else {
+            &paths.legacy
+        };
+        std::fs::write(credential, "planted").unwrap();
+        let witness = probe_fenced_credential_read_given(
+            &home,
+            &floor,
+            Some(&executor),
+            &MaskSupport::Unable("the kernel said no".into()),
+        )
+        .unwrap();
+        assert!(
+            witness.detail().contains(EXECUTOR_KEY),
+            "{}: {}",
+            credential.display(),
+            witness.detail()
+        );
+    }
 }
