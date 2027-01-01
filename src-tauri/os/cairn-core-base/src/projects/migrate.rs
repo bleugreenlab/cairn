@@ -301,6 +301,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("merge_requests", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("pr_submissions", "merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("human_base_merge_policy_events", "project_id = ?1"),
+    spec("base_merge_authority_events", "project_id = ?1"),
     spec("merge_attempt_events", "project_id = ?1 OR merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("action_runs", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("pr_publish_attempts", "action_run_id IN (SELECT id FROM action_runs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
@@ -798,6 +799,8 @@ pub(super) mod tests {
               VALUES ('merge-event-delete', 'attempt', 1, 'project-delete', 'merge-delete', 'job-delete', 'succeeded', 'main', 'source', '{}', 1);
             INSERT INTO human_base_merge_policy_events(event_id, project_id, prior_policy_json, policy_json, actor_principal_json, appearance_snapshot_json, created_at)
               VALUES ('merge-policy-event-delete', 'project-delete', '{}', '{}', '{}', '{}', 1);
+            INSERT INTO base_merge_authority_events(event_id, project_id, prior_authority, authority, actor_principal_json, appearance_snapshot_json, created_at)
+              VALUES ('merge-authority-event-delete', 'project-delete', 'agents', 'operator', '{}', '{}', 1);
             INSERT INTO posts(project_id, content, author_principal_json, appearance_snapshot_json)
               VALUES ('project-delete', 'post', '{}', '{}');
             INSERT INTO post_comments(post_id, content, author_principal_json, appearance_snapshot_json)

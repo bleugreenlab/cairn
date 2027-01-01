@@ -1335,7 +1335,9 @@ async fn land_ownerless(
     let refused = match gate {
         BaseMergeGate::Disabled => None,
         BaseMergeGate::Unavailable(refusal) => Some(refusal),
-        BaseMergeGate::RequiresHumanApproval { .. } => Some(policy_refusal.to_string()),
+        BaseMergeGate::RequiresHumanApproval { .. } | BaseMergeGate::ReservedForOperator => {
+            Some(policy_refusal.to_string())
+        }
         BaseMergeGate::NotApplicable => Some("a request always lands on the base".to_string()),
     };
     if let Some(refusal) = refused {
@@ -2189,6 +2191,9 @@ pub async fn publish_pinned_settled(
         .await
         .map_err(|error| {
             unpin_landing(repo_path, journal.attempt_id);
+            if error == cairn_core_base::merge_requests::landing_policy::RESERVED_FOR_OPERATOR {
+                return error;
+            }
             format!(
                 "Refusing to merge `{source}`: the landing's publication intent could not be \
                  recorded ({error}). Nothing was pushed."

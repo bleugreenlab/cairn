@@ -178,6 +178,9 @@ fn base_policy_findings(landing: &LandingFacts) -> Vec<Finding> {
             }
             findings
         }
+        BaseMergeGate::ReservedForOperator => {
+            vec![Finding::Refuses(super::merge::RESERVED_FOR_OPERATOR.into())]
+        }
         BaseMergeGate::NotApplicable | BaseMergeGate::Disabled => Vec::new(),
     }
 }

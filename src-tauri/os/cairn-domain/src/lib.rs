@@ -56,9 +56,9 @@ pub use workspace::{
 };
 
 pub use project::{
-    read_declared_check, BatchCadenceContext, BranchCadence, CheckCommand, CheckPolicy,
-    CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary, CheckWhen, CreateProject,
-    CreateProjectConfigSource, CrossTarget, DeclaredCheck, HumanBaseMergePolicy,
+    read_declared_check, BaseMergeAuthority, BatchCadenceContext, BranchCadence, CheckCommand,
+    CheckPolicy, CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary, CheckWhen,
+    CreateProject, CreateProjectConfigSource, CrossTarget, DeclaredCheck, HumanBaseMergePolicy,
     HumanBaseMergePolicyError, HumanBaseMergePolicyReadState, HumanBaseMergePolicyState,
     MainCadence, NarrowMemoryClass, PopulateConfig, Project, ProjectRemoteStatus,
     ProjectSettingsRevision, ProjectUpstream, TerminalCommand, UnsupportedCheck, UpdateProject,

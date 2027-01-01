@@ -1086,6 +1086,16 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         Evidence::Any,
         "Changes who must approve base merges",
     ),
+    OperatorFloor {
+        command: "set_base_merge_authority",
+        rule: FloorRule::PerAct {
+            min: OperatorCredential,
+            max: LocalUserVerification,
+            classify: base_merge_authority_floor,
+        },
+        evidence: Evidence::Any,
+        reason: "Letting agents merge releases a gate; reserving merges for the operator adds one",
+    },
     fixed(
         "unpark_queue_item",
         OperatorCredential,
@@ -1512,6 +1522,11 @@ pub const REMOTE_APPROVAL_COMMANDS: &[(&str, RemoteClientScope, ApprovalPlace)] 
             RemotePage,
         ),
         (
+            "get_base_merge_authority",
+            ProjectId("projectId"),
+            RemotePage,
+        ),
+        (
             "list_approval_enrollments",
             ProjectId("projectId"),
             RemotePage,
@@ -1557,6 +1572,11 @@ pub const REMOTE_APPROVAL_COMMANDS: &[(&str, RemoteClientScope, ApprovalPlace)] 
         ),
         (
             "set_human_base_merge_policy",
+            ProjectId("projectId"),
+            RemotePage,
+        ),
+        (
+            "set_base_merge_authority",
             ProjectId("projectId"),
             RemotePage,
         ),
@@ -1823,6 +1843,7 @@ pub fn local_verification_refusal(command: &str) -> String {
         "operator_settings_save" => "Widening an agent definition's fence",
         "accept_operator_request" => "Accepting this request",
         "set_human_base_merge_policy" => "Changing base-merge approval",
+        "set_base_merge_authority" => "Letting agents merge into the base branch",
         "set_conversation_agent_text" => "Changing who can send agent text",
         "storage_backend_save" => "Changing where this installation stores its data",
         "storage_backup_save" => "Turning off, thinning or delaying backups",
@@ -1899,6 +1920,13 @@ impl PermissionBehavior {
 fn accepted_fence_command_floor(args: &Value) -> VerificationLevel {
     match args["accepted"].as_bool() {
         Some(false) => OperatorCredential,
+        _ => LocalUserVerification,
+    }
+}
+
+fn base_merge_authority_floor(args: &Value) -> VerificationLevel {
+    match args["authority"].as_str() {
+        Some("operator") => OperatorCredential,
         _ => LocalUserVerification,
     }
 }
@@ -2085,6 +2113,18 @@ mod tests {
                 floor_for("set_fence_command_accepted", &args),
                 Some(expected)
             );
+        }
+    }
+
+    #[test]
+    fn only_letting_agents_merge_needs_a_ceremony() {
+        for (args, expected) in [
+            (json!({"authority": "operator"}), OperatorCredential),
+            (json!({"authority": "agents"}), LocalUserVerification),
+            (json!({"authority": "Operator"}), LocalUserVerification),
+            (json!({}), LocalUserVerification),
+        ] {
+            assert_eq!(floor_for("set_base_merge_authority", &args), Some(expected));
         }
     }
 

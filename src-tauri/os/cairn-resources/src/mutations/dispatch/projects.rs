@@ -163,6 +163,17 @@ pub(super) async fn dispatch(
             {
                 return Err(build_failure(index, item, refusal));
             }
+            let moves_base = ["defaultBranch", "default_branch"]
+                .iter()
+                .any(|key| payload.get(key).is_some());
+            if moves_base && !request.is_desktop_operator() {
+                let db = orch.db.for_project(project).await;
+                cairn_core_base::merge_requests::landing_policy::refuse_moving_a_guarded_base(
+                    &db, project,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+            }
             apply_project_settings_patch(
                 orch,
                 project,

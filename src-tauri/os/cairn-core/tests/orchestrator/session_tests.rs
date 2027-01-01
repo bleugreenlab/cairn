@@ -247,6 +247,7 @@ fn orientation_block_states_run_coordinates() {
         Some("claude-opus-4"),
         None,
         None,
+        None,
     );
     assert!(block.contains("Model: `claude-opus-4`"));
     assert!(block.contains("cairn://p/cairn/1288/1/builder"));
@@ -270,6 +271,7 @@ fn orientation_block_never_makes_cwd_repository_identity() {
         Some("main"),
         Some("/tmp/job-residence"),
         Some("claude-opus-4"),
+        None,
         None,
         None,
     );
@@ -300,6 +302,7 @@ fn orientation_block_states_placement_default() {
         None,
         None,
         Some(&line),
+        None,
         None,
     );
     let base = block.find("- Base branch:").expect("base branch line");
@@ -362,6 +365,7 @@ fn orientation_block_inserts_only_the_compile_advisory_line() {
             None,
             None,
             advisory,
+            None,
         )
     };
     let annotated = orient(Some(line));
@@ -369,6 +373,40 @@ fn orientation_block_inserts_only_the_compile_advisory_line() {
     assert_eq!(annotated.matches(line).count(), 1);
     assert_eq!(annotated.replace(&format!("- {line}\n"), ""), unannotated);
     assert!(!unannotated.contains("9542"));
+}
+
+#[tokio::test]
+async fn orientation_says_who_merges_only_when_the_base_is_reserved() {
+    let db = Arc::new(migrated_db().await);
+    db.execute_script(
+        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
+         INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+           VALUES('proj', 'w', 'Project', 'cairn', '/repos/cairn', 'main', 1, 1);",
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(Arc::clone(&db));
+    assert_eq!(resolve_merge_authority_line(&orch, "proj"), None);
+    db.execute("UPDATE projects SET base_merge_authority = 'operator'", ())
+        .await
+        .unwrap();
+    let line = resolve_merge_authority_line(&orch, "proj").unwrap();
+    assert!(line.contains("the operator only"), "{line}");
+    let block = build_orientation_block(
+        "cairn://p/cairn/1/1/builder",
+        Some("cairn"),
+        None,
+        Some("main"),
+        None,
+        None,
+        None,
+        None,
+        Some(&line),
+    );
+    assert!(
+        block.contains(&format!("- Base branch: `main`\n- {line}\n")),
+        "{block}"
+    );
 }
 
 #[test]
@@ -392,6 +430,7 @@ fn project_roots_section_lists_roots_compactly_and_is_absent_without_any() {
 fn orientation_block_omits_missing_optionals() {
     let block = build_orientation_block(
         "cairn://p/p/1/1/node",
+        None,
         None,
         None,
         None,

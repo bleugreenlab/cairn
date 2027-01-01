@@ -1,6 +1,7 @@
 use cairn_core::internal::orchestrator::parent_wake;
 use cairn_core_base::merge_batches::MergeBatch;
 use cairn_core_base::storage::RowExt;
+use cairn_db::push_keys::direct_push_key;
 use cairn_db::storage::pr_submissions;
 use cairn_db::turso::params;
 
@@ -116,6 +117,20 @@ impl Project<'_> {
         }
     }
 
+    // WHY: a notice is stored per session job, and a thread's job can be replaced while the notice
+    // still holds. One queued for a replaced job is never read, so only a delivered one counts there.
+    async fn thread_was_told(&self, job: &str, key: &str) -> Result<bool, String> {
+        self.db
+            .query_opt_i64(
+                "SELECT 1 FROM attention_pushes
+                  WHERE key = ?1 AND (recipient = ?2 OR delivered_event_id IS NOT NULL) LIMIT 1",
+                params![direct_push_key(key, None), job],
+            )
+            .await
+            .map(|row| row.is_some())
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) async fn tell_thread(
         &self,
         thread: &str,
@@ -140,6 +155,7 @@ impl Project<'_> {
             .await
             .map_err(|error| error.to_string())?;
         match job {
+            Some(job) if self.thread_was_told(&job, key).await? => Ok(()),
             Some(job) => parent_wake::deliver_system_notice(self.orch, &job, key, text).await,
             None => {
                 log::warn!("Thread {thread} has no session to tell: {text}");

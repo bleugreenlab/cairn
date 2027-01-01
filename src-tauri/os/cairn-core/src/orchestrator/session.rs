@@ -1608,6 +1608,34 @@ fn resolve_placement_default_line(
     .flatten()
 }
 
+#[doc(hidden)]
+pub fn resolve_merge_authority_line(orch: &Orchestrator, project_id: &str) -> Option<String> {
+    use cairn_core_base::merge_requests::landing_policy::load_base_merge_authority;
+    let line = run_db_blocking(|| async {
+        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if load_base_merge_authority(&db, project_id).await?
+            == crate::models::BaseMergeAuthority::Agents
+        {
+            return Ok::<_, String>(None);
+        }
+        let base = super::landing::checkout::resolve_project_default_branch(orch, project_id, "")
+            .await
+            .map_or_else(
+                |_| "the base branch".to_string(),
+                |base| format!("`{base}`"),
+            );
+        Ok(Some(format!(
+            "Merges into {base}: the operator only. Bring a green pull request to the operator; `merge` and `merge_when_ready` are refused"
+        )))
+    });
+    line.unwrap_or_else(|error| {
+        log::warn!("orientation omits who may merge into project {project_id}'s base: {error}");
+        None
+    })
+}
+
 fn resolve_attached_buckets_section(orch: &Orchestrator, run_id: &str) -> Option<String> {
     let dbs = orch.db.clone();
     let grants = orch.db.local.clone();
@@ -2248,6 +2276,7 @@ pub fn build_orientation_block(
     model: Option<&str>,
     placement_default: Option<&str>,
     compile_advisory: Option<&str>,
+    merge_authority: Option<&str>,
 ) -> String {
     let mut out = String::from("## Orientation\n\nFor this run:\n\n");
     out.push_str("- Working directory: the checkout your commands, terminals, and REPLs share\n");
@@ -2266,6 +2295,9 @@ pub fn build_orientation_block(
     }
     if let Some(branch) = base_branch {
         out.push_str(&format!("- Base branch: `{}`\n", branch));
+    }
+    if let Some(line) = merge_authority {
+        out.push_str(&format!("- {line}\n"));
     }
     if let Some(line) = compile_advisory {
         out.push_str(&format!("- {line}\n"));
@@ -4036,6 +4068,10 @@ pub fn start_agent_session(
                     resolve_compile_advisory_line(orch, run_id, &db_context, prepared_launch_branch)
                 })
                 .flatten();
+            let merge_authority = db_context
+                .project_id
+                .as_deref()
+                .and_then(|project_id| resolve_merge_authority_line(orch, project_id));
             let attached_buckets = resolve_attached_buckets_section(orch, run_id);
             content.push_str(&build_orientation_block(
                 &home_uri,
@@ -4046,6 +4082,7 @@ pub fn start_agent_session(
                 resolved_model.as_ref().map(|m| m.as_str()),
                 placement_default.as_deref(),
                 compile_advisory.as_deref(),
+                merge_authority.as_deref(),
             ));
             if let Some(section) = attached_buckets {
                 content.push_str("\n\n");

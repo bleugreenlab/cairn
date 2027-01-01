@@ -406,6 +406,11 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         IMMUTABLE,
     ),
     trigger(
+        "base_merge_authority_events_immutable",
+        "base_merge_authority_events",
+        IMMUTABLE,
+    ),
+    trigger(
         "storage_settings_events_settle_once",
         "storage_settings_events",
         ROW_CHECK,

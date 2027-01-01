@@ -38,6 +38,36 @@ pub(super) fn bookmark(fx: &MergeFixture, name: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
+async fn a_base_reserved_during_the_wait_sends_only_the_operators_merge() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = setup_clean_merge_seeded(&bin, MockGitClient::new(), MIGRATIONS).await;
+    let ctx = remote_default_context(&fx).await;
+    record_origin_main(&fx);
+    let db = fx.orch.db.local.clone();
+    db.execute(
+        "UPDATE projects SET base_merge_authority = 'operator' WHERE id = 'proj-1'",
+        (),
+    )
+    .await
+    .unwrap();
+    let refused = land(&fx, &ctx).await.unwrap_err();
+    assert!(refused.contains("tell the operator"), "{refused}");
+    assert!(fx.forge.merges().is_empty());
+
+    db.execute(
+        "INSERT INTO merge_attempt_events (event_id, attempt_id, sequence, project_id, job_id,
+            state, target_ref, source_ref, policy_json, authority_decision_json, created_at)
+         VALUES ('attempt-0', 'attempt-0', 0, 'proj-1', 'job-src', 'policy_disabled', 'main',
+            'source', '{}', '{\"legacyActorKind\":\"operator-ui\"}', 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    land(&fx, &ctx).await.expect("the operator's merge lands");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
 async fn a_bound_landing_seals_the_pull_request_head_and_rebinds_after_a_refusal() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_seeded(&bin, MockGitClient::new(), MIGRATIONS).await;

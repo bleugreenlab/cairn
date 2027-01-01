@@ -133,12 +133,21 @@ pub(crate) async fn readiness(
             "the branch advanced to `{head}`"
         )));
     }
-    let job = cairn_core_base::jobs::queries::get_job(db, &intent.job_id)
+    head_readiness(orch, db, &intent.job_id, &head).await
+}
+
+pub(crate) async fn head_readiness(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    head: &str,
+) -> Result<Readiness, String> {
+    let job = cairn_core_base::jobs::queries::get_job(db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let mut waiting = Vec::new();
     if let (Some(execution), Some(branch)) = (&job.execution_id, &job.branch) {
-        match review_readiness(db, execution, &job.project_id, branch, &head).await? {
+        match review_readiness(db, execution, &job.project_id, branch, head).await? {
             ReviewReadiness::Approved(_) | ReviewReadiness::Disabled => {}
             ReviewReadiness::Active | ReviewReadiness::Pending => {
                 waiting.push("canonical review approval".to_owned());
@@ -148,10 +157,10 @@ pub(crate) async fn readiness(
     } else if job.execution_id.is_some() {
         return Err("The producer has an execution but no review branch".into());
     }
-    if let Some(conflict) = current_base_conflict(orch, &intent.job_id).await {
+    if let Some(conflict) = current_base_conflict(orch, job_id).await {
         return Ok(Readiness::Disarm(conflict));
     }
-    let checks = armed_merge_checks_at_head(orch, &intent.job_id, &head).await?;
+    let checks = armed_merge_checks_at_head(orch, job_id, head).await?;
     if !checks.failed.is_empty() {
         return Ok(Readiness::Disarm(format!(
             "checks failed: {}",
@@ -306,7 +315,8 @@ pub async fn arm(
     options: ArmMerge<'_>,
 ) -> Result<String, String> {
     cairn_core::execution::pacing::refuse_paced_actor(orch, options.response_run_id).await?;
-    crate::actions::refuse_deferred_merge_policy(orch, &context.job_id).await?;
+    crate::actions::refuse_deferred_merge_policy(orch, &context.job_id, Some(&options.attribution))
+        .await?;
     let method = options.method.unwrap_or_else(|| "squash".into());
     let (_, head) = pr_state(db, &context.mr_id)
         .await?
@@ -581,6 +591,31 @@ async fn judge_armed(
     live_readiness(orch, db, intent, lag).await
 }
 
+fn armed_by(request: &NewMergeIntent) -> Result<PrResolutionAttribution, String> {
+    match (
+        request.actor_kind.as_str(),
+        request.actor_identity.as_deref(),
+        request.surface.as_str(),
+    ) {
+        ("agent", Some(home), "agent-resource-write") => {
+            Ok(PrResolutionAttribution::agent(home.to_owned()))
+        }
+        ("operator-ui", None, "operator-ui") => Ok(PrResolutionAttribution::operator_ui()),
+        ("internal", Some(batch), crate::batch_coordinator::SURFACE) => Ok(
+            PrResolutionAttribution::internal(crate::batch_coordinator::SURFACE, batch),
+        ),
+        _ => Err("The armed merge has unrecognized attribution".into()),
+    }
+}
+
+pub(crate) async fn policy_refusal(
+    orch: &Orchestrator,
+    job_id: &str,
+    request: &NewMergeIntent,
+) -> Result<Option<String>, String> {
+    crate::actions::deferred_merge_refusal(orch, job_id, Some(&armed_by(request)?)).await
+}
+
 async fn reconcile_locked(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -594,7 +629,15 @@ async fn reconcile_locked(
         return Ok(None);
     };
     let judged = match intent.state {
-        MergeIntentState::Armed => Some(judge_armed(orch, db, &mut intent).await?),
+        MergeIntentState::Armed => Some(match judge_armed(orch, db, &mut intent).await? {
+            Readiness::Disarm(reason) => Readiness::Disarm(reason),
+            judged => {
+                match Box::pin(policy_refusal(orch, &intent.job_id, &intent.request)).await? {
+                    Some(refusal) => Readiness::Disarm(refusal.trim_end_matches('.').to_owned()),
+                    None => judged,
+                }
+            }
+        }),
         MergeIntentState::Landing | MergeIntentState::Settled => None,
     };
     let request = &intent.request;
@@ -648,20 +691,7 @@ async fn reconcile_locked(
                     .map(|status| Some(status.to_string()));
             }
             Some(Readiness::Ready) => {
-                let attribution = match (
-                    request.actor_kind.as_str(),
-                    request.actor_identity.as_deref(),
-                    request.surface.as_str(),
-                ) {
-                    ("agent", Some(home), "agent-resource-write") => {
-                        PrResolutionAttribution::agent(home.to_owned())
-                    }
-                    ("operator-ui", None, "operator-ui") => PrResolutionAttribution::operator_ui(),
-                    ("internal", Some(batch), crate::batch_coordinator::SURFACE) => {
-                        PrResolutionAttribution::internal(crate::batch_coordinator::SURFACE, batch)
-                    }
-                    _ => return Err("The armed merge has unrecognized attribution".into()),
-                };
+                let attribution = armed_by(request)?;
                 let precondition = request
                     .precondition
                     .as_deref()

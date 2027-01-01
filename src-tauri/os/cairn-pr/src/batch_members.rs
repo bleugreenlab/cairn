@@ -16,8 +16,8 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::storage::pr_submissions;
 
 use crate::armed_merge::{
-    live_readiness, notify_armer, readiness, ArmedMergeStatus, CancelOutcome, ForgeLag,
-    MergeCancellation, Readiness,
+    live_readiness, notify_armer, policy_refusal, readiness, ArmedMergeStatus, CancelOutcome,
+    ForgeLag, MergeCancellation, Readiness,
 };
 
 pub(crate) struct Pull {
@@ -202,6 +202,16 @@ async fn advance(
         };
         let outcome = format!("The pull request for `{pinned}` is {}.", pull.status);
         return leave(orch, db, member, ending, outcome).await.map(Some);
+    }
+    if member.status != MemberStatus::Sealed {
+        if let Some(refusal) =
+            Box::pin(policy_refusal(orch, &member.job_id, &member.request)).await?
+        {
+            let outcome = format!("The pull request for `{pinned}` left its batch: {refusal}");
+            return leave(orch, db, member, Ending::Cancelled, outcome)
+                .await
+                .map(Some);
+        }
     }
     match member.status {
         MemberStatus::Batched => {

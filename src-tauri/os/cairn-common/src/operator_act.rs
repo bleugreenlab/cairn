@@ -14,6 +14,8 @@ pub enum OperatorActType {
     PermissionAllowAll,
     #[serde(rename = "base_merge_policy.set")]
     BaseMergePolicySet,
+    #[serde(rename = "base_merge_authority.set")]
+    BaseMergeAuthoritySet,
     #[serde(rename = "conversation.agent_text.set")]
     ConversationAgentTextSet,
     #[serde(rename = "fence.widen_agent")]
@@ -85,6 +87,7 @@ impl OperatorActType {
             Self::PermissionAllowLifetime => "permission.allow_lifetime",
             Self::PermissionAllowAll => "permission.allow_all",
             Self::BaseMergePolicySet => "base_merge_policy.set",
+            Self::BaseMergeAuthoritySet => "base_merge_authority.set",
             Self::ConversationAgentTextSet => "conversation.agent_text.set",
             Self::FenceWidenAgent => "fence.widen_agent",
             Self::FenceAcceptCommand => "fence.accept_command",
@@ -164,6 +167,10 @@ pub enum OperatorAct<'a> {
         project_id: &'a str,
         state: &'a str,
         approval_enrollment_id: Option<&'a str>,
+    },
+    BaseMergeAuthoritySet {
+        project_id: &'a str,
+        authority: &'a str,
     },
     ConversationAgentTextSet {
         address: &'a str,
@@ -352,6 +359,16 @@ impl<'a> OperatorAct<'a> {
                         "approval_enrollment_id",
                         approval_enrollment_id.map_or(Absent, Text),
                     ),
+                ],
+            ),
+            Self::BaseMergeAuthoritySet {
+                project_id,
+                authority,
+            } => (
+                BaseMergeAuthoritySet,
+                vec![
+                    ("project_id", Text(project_id)),
+                    ("authority", Text(authority)),
                 ],
             ),
             Self::ConversationAgentTextSet {
@@ -1457,6 +1474,16 @@ mod tests {
                     manifest_sha256: &"d".repeat(64),
                 },
                 "Move this Cairn installation to halo",
+            )
+            .unwrap(),
+        );
+        assert_vector(
+            fixture(
+                &OperatorAct::BaseMergeAuthoritySet {
+                    project_id: "demo",
+                    authority: "agents",
+                },
+                "Let agents merge into demo's base branch",
             )
             .unwrap(),
         );

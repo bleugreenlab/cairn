@@ -1,6 +1,43 @@
 use crate::storage::LocalDb;
 use cairn_db::turso::params;
 
+pub fn merged_from_an_enrolled_device(
+    permitted: cairn_common::identity::KeyBacking,
+) -> super::resolution::PrResolutionAttribution {
+    super::resolution::PrResolutionAttribution::remote_client(&enrolled_device(permitted)).unwrap()
+}
+
+pub fn enrolled_device(
+    permitted: cairn_common::identity::KeyBacking,
+) -> cairn_common::identity::AppearanceSnapshot {
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
+        KeyBacking, KeyBackingEvidence, PrincipalRef, VerificationRecord,
+    };
+    let verification = VerificationRecord::enrolled_device_credential(
+        "device".into(),
+        "1".into(),
+        CredentialRef::new("remote-client:device").unwrap(),
+        KeyBackingEvidence::new(permitted, KeyBacking::OsBacked),
+        1,
+    )
+    .unwrap();
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::RemoteClient,
+        Address::Device {
+            enrollment_id: "device".into(),
+        },
+        verification,
+        1,
+        None,
+    )
+    .unwrap();
+    let principal = PrincipalRef::Machine {
+        device_id: "installation".into(),
+    };
+    AppearanceSnapshot::new(principal, evidence, Vec::new(), None).unwrap()
+}
+
 pub async fn seed_pr_node_merge_request_for_artifact_job(db: &LocalDb) {
     let snapshot = serde_json::json!({
             "recipe": {

@@ -303,6 +303,18 @@ pub(super) fn gate_resource_change(
         if let Some(refusal) = cairn_tenets::operator_only_policy_refusal(item.payload.as_ref()) {
             return Err(build_failure(index, item, refusal));
         }
+        let names_authority = |payload: &serde_json::Value| {
+            payload.get("baseMergeAuthority").is_some()
+                || payload.get("base_merge_authority").is_some()
+        };
+        if item.payload.as_ref().is_some_and(names_authority) {
+            return Err(build_failure(
+                index,
+                item,
+                "Refused: only the operator changes who may merge into the base branch; ask them \
+                 to use Project Settings. Nothing changed.",
+            ));
+        }
     }
     if kind == ResourceKind::ProjectSettings
         && item.payload.as_ref().is_some_and(|payload| {

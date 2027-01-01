@@ -23,11 +23,13 @@ use crate::security::broker::github::{
 };
 use cairn_core_base::merge_requests::context::LandingSubject;
 use cairn_core_base::merge_requests::landing_journal::{
-    journal_publication_outcome, journal_pull_request_publication, pending_publications, short,
-    MergeAttemptJournal, PendingPublication, PublicationInFlight, PublishedLanding,
+    attempt_initiator, journal_publication_outcome, journal_pull_request_publication,
+    pending_publications, short, MergeAttemptJournal, PendingPublication, PublicationInFlight,
+    PublishedLanding,
 };
 use cairn_core_base::merge_requests::landing_policy::{
-    enforce_human_base_merge_policy, load_stored_base_merge_policy, BaseMergeGate,
+    judge_base_merge, load_base_merge_authority, load_stored_base_merge_policy, BaseMergeGate,
+    RESERVED_FOR_OPERATOR,
 };
 
 const READY_POLLS: usize = 30;
@@ -57,6 +59,7 @@ struct Forge<'a> {
     app_login: String,
     db: &'a LocalDb,
     project_id: &'a str,
+    attempt_id: &'a str,
 }
 
 enum Ready {
@@ -94,8 +97,8 @@ impl Forge<'_> {
         .await
     }
 
-    // WHY: GitHub's merge pins only the head, and the operator can start requiring approval while
-    // this waits without the store lock, so every send is admitted here first.
+    // WHY: GitHub's merge pins only the head, and the operator can tighten either merge policy
+    // while this waits without the store lock, so every send is admitted here first.
     async fn ready(&self) -> Result<Ready, String> {
         let mut waiting = String::new();
         for poll in 0..READY_POLLS {
@@ -134,7 +137,7 @@ impl Forge<'_> {
             } else if state.mergeable.is_none() {
                 "is still working out whether it can be merged".to_string()
             } else {
-                approval_not_required(self.db, self.project_id).await?;
+                policy_still_admits(self.db, self.project_id, self.attempt_id).await?;
                 let base = self.base_now().await?;
                 return Ok(if base == self.base {
                     Ready::Yes
@@ -287,14 +290,23 @@ pub async fn app_login(orch: &Orchestrator) -> Result<String, String> {
     Ok(format!("{slug}[bot]"))
 }
 
-async fn approval_not_required(db: &LocalDb, project_id: &str) -> Result<(), String> {
+async fn policy_still_admits(
+    db: &LocalDb,
+    project_id: &str,
+    attempt_id: &str,
+) -> Result<(), String> {
     let stored = load_stored_base_merge_policy(db, project_id).await?;
-    match enforce_human_base_merge_policy(
+    let authority = load_base_merge_authority(db, project_id).await?;
+    let merged_by = attempt_initiator(db, attempt_id, "landing-recheck").await?;
+    match judge_base_merge(
         &HumanBaseMergePolicyReadState::from_stored(&stored),
+        authority,
+        merged_by.as_ref(),
         true,
     ) {
         BaseMergeGate::Disabled | BaseMergeGate::NotApplicable => Ok(()),
         BaseMergeGate::Unavailable(refusal) => Err(refusal),
+        BaseMergeGate::ReservedForOperator => Err(RESERVED_FOR_OPERATOR.to_string()),
         BaseMergeGate::RequiresHumanApproval { .. } => Err(
             "this project requires phone approval for merges into its base branch; merge again to \
              ask for it"
@@ -817,6 +829,7 @@ pub(super) async fn land(
         app_login: app_login(orch).await.map_err(refused)?,
         db: &db,
         project_id: &subject.project_id,
+        attempt_id: journal.attempt_id,
         orch,
         owner,
         repo,

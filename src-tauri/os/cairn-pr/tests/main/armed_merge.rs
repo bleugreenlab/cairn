@@ -177,6 +177,19 @@ impl Scenario {
     }
 
     async fn arm(&self) {
+        self.arm_as(
+            PrResolutionAttribution::agent(self.armer_home.clone()),
+            Some(self.armer.clone()),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn arm_as(
+        &self,
+        attribution: PrResolutionAttribution,
+        subscriber_job_id: Option<String>,
+    ) -> Result<String, String> {
         arm(
             &self.orch,
             self.db(),
@@ -184,13 +197,12 @@ impl Scenario {
             ArmMerge {
                 method: None,
                 precondition: None,
-                attribution: PrResolutionAttribution::agent(self.armer_home.clone()),
-                subscriber_job_id: Some(self.armer.clone()),
+                attribution,
+                subscriber_job_id,
                 response_run_id: None,
             },
         )
         .await
-        .unwrap();
     }
 
     async fn assert_waiting_for(&self, gate: &str) {
@@ -678,6 +690,65 @@ async fn a_ready_head_lands_during_arm() {
     s.arm().await;
     assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "merged");
     s.assert_landed().await;
+}
+
+#[tokio::test]
+async fn reserving_the_base_disarms_an_agents_merge_and_refuses_another() {
+    let Some(s) = Scenario::new(false, false).await else {
+        return;
+    };
+    s.arm().await;
+    s.assert_waiting_for("review").await;
+    reserve_base_merges(s.db(), &s.context.project_id).await;
+    reconcile_affected(&s.orch, &s.review).await.unwrap();
+    s.assert_disarmed("tell the operator").await;
+
+    let refused = s
+        .arm_as(
+            PrResolutionAttribution::agent(s.armer_home.clone()),
+            Some(s.armer.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.contains("tell the operator"), "{refused}");
+}
+
+#[tokio::test]
+async fn saving_only_you_tells_an_agent_whose_merge_still_waits() {
+    use cairn_core_base::merge_requests::testing::enrolled_device;
+    let Some(s) = Scenario::new(true, false).await else {
+        return;
+    };
+    s.arm().await;
+    s.assert_waiting_for("review").await;
+    s.assert_waiting_for("test-lane").await;
+    cairn_core::projects::base_merge_authority::change_authority(
+        &s.orch,
+        s.db(),
+        &s.context.project_id,
+        cairn_core::models::BaseMergeAuthority::Operator,
+        &enrolled_device(cairn_common::identity::KeyBacking::OsBacked),
+    )
+    .await
+    .unwrap();
+    s.assert_disarmed("tell the operator").await;
+}
+
+#[tokio::test]
+async fn an_operators_armed_merge_lands_on_a_reserved_base() {
+    let Some(s) = Scenario::new(false, false).await else {
+        return;
+    };
+    s.arm_as(PrResolutionAttribution::operator_ui(), None)
+        .await
+        .unwrap();
+    reserve_base_merges(s.db(), &s.context.project_id).await;
+    reconcile_affected(&s.orch, &s.review).await.unwrap();
+    s.assert_waiting_for("review").await;
+    s.finish_review("approved").await;
+    reconcile_affected(&s.orch, &s.review).await.unwrap();
+    s.settled().await;
+    assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "merged");
 }
 
 #[tokio::test]

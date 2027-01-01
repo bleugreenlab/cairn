@@ -375,6 +375,15 @@ pub async fn create_merge_request(
     id
 }
 
+pub async fn reserve_base_merges(db: &LocalDb, project_id: &str) {
+    db.execute(
+        "UPDATE projects SET base_merge_authority = 'operator' WHERE id = ?1",
+        params![project_id],
+    )
+    .await
+    .unwrap();
+}
+
 pub async fn mr_status(db: &LocalDb, mr_id: &str) -> String {
     let mr_id = mr_id.to_string();
     db.read(|conn| {

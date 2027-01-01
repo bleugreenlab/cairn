@@ -1302,6 +1302,7 @@ fn render_unbound_section(
     now: i64,
     artifact_uri: &str,
     artifact_body: Option<&str>,
+    reserved: bool,
 ) -> String {
     let local_only = matches!(unbound.publication, Some(Publication::LocalOnly));
     let mut out = if local_only {
@@ -1342,7 +1343,7 @@ fn render_unbound_section(
         out.push('\n');
     }
     match cache.state {
-        PrState::Open => out.push_str(&open_pr_actions(artifact_uri, false)),
+        PrState::Open => out.push_str(&open_pr_actions(artifact_uri, false, reserved)),
         PrState::Unpublished => out.push_str(&format!(
             "\n## actions\n- [refresh]({uri}): patch with action:\"refresh\" to re-check GitHub and bind the pull request if one now exists.\n- [close]({uri}): patch with action:\"close\" to abandon this change: it resolves the issue as closed, stopping its live work, and retires its branch, which is then the only copy of its commits; continuing takes a successor issue.",
             uri = artifact_uri
@@ -1493,6 +1494,13 @@ pub async fn render_live_pr_section(
     hydrate_conflict_wake(orch, &mr_context.job_id, &mut hydrated_cache).await;
     let cache = &hydrated_cache;
     let now = chrono::Utc::now().timestamp();
+    let reserved = super::merge::reserved_for_operator(
+        orch,
+        &db,
+        &mr_context.project_id,
+        cache.target_branch.as_deref(),
+    )
+    .await;
     if let Some(unbound) = snapshot.unbound.as_ref() {
         let mut out = render_unbound_section(
             cache,
@@ -1501,6 +1509,7 @@ pub async fn render_live_pr_section(
             now,
             artifact_uri,
             artifact_body,
+            reserved,
         );
         if let Some(note) = snapshot
             .conflict_observation
@@ -1697,16 +1706,26 @@ pub async fn render_live_pr_section(
     }
 
     if matches!(cache.state, PrState::Open) {
-        out.push_str(&open_pr_actions(artifact_uri, divergence.is_some()));
+        out.push_str(&open_pr_actions(
+            artifact_uri,
+            divergence.is_some(),
+            reserved,
+        ));
     }
 
     Some(out)
 }
 
-fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
+fn open_pr_actions(uri: &str, offer_publish: bool, reserved: bool) -> String {
     let mut actions = String::from("\n## actions");
+    if reserved {
+        actions.push_str(
+            "\nThis project reserves merges into its base branch for the operator, so an agent's merge or merge_when_ready is refused. When this pull request is ready, tell the operator.",
+        );
+    }
     for action in PrAction::ALL {
         let (guidance, options) = match action {
+            PrAction::MergeWhenReady | PrAction::Merge if reserved => continue,
             PrAction::MergeWhenReady => ("to arm the submitted head until its applicable checks pass and canonical review approves. Optional method defaults to squash; optional precondition:\"pinBump\" requires a verified upstream tool-pin bump.", ""),
             PrAction::CancelMerge => ("to disarm a waiting merge.", ""),
             PrAction::Merge => ("(optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). Agents should use merge_when_ready to wait for all applicable checks and canonical review on the submitted head. A fix for a main red may merge on targeted evidence its merge note names.", ",method:\"squash\""),

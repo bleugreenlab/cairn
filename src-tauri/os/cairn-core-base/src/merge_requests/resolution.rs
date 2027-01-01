@@ -74,6 +74,39 @@ impl PrResolutionAttribution {
             surface: path,
         }
     }
+    pub fn from_authority_decision(decision: &str, surface: &'static str) -> Option<Self> {
+        let decision: serde_json::Value = serde_json::from_str(decision).ok()?;
+        let actor_kind = match decision.get("legacyActorKind")?.as_str()? {
+            "operator-ui" => "operator-ui",
+            "operator-cli" => "operator-cli",
+            "operator-remote" => "operator-remote",
+            "agent" => "agent",
+            "internal" => "internal",
+            _ => return None,
+        };
+        Some(Self {
+            actor_kind,
+            actor_identity: decision
+                .get("legacyActorIdentity")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            surface,
+        })
+    }
+    pub fn is_operator(&self) -> bool {
+        match self.actor_kind {
+            "operator-ui" => true,
+            "operator-remote" => self
+                .actor_identity
+                .as_deref()
+                .and_then(|appearance| {
+                    serde_json::from_str::<cairn_common::identity::AppearanceSnapshot>(appearance)
+                        .ok()
+                })
+                .is_some_and(|appearance| appearance.acts_as_desktop()),
+            _ => false,
+        }
+    }
     pub fn github_observation() -> Self {
         Self {
             actor_kind: "unjournaled",

@@ -14,6 +14,35 @@ pub fn is_merge_queue_attempt(attempt_id: &str) -> bool {
     attempt_id.starts_with(MERGE_QUEUE_ATTEMPT_PREFIX)
 }
 
+// WHY: cairn-core's landing transaction and cairn-pr's `child_landing` journal each publication as
+// `{attempt}-publication-{n}`; an approval ceremony publishes under its own id.
+fn base_attempt_id(attempt_id: &str) -> &str {
+    attempt_id
+        .rsplit_once("-publication-")
+        .filter(|(_, n)| n.parse::<u32>().is_ok())
+        .map_or(attempt_id, |(base, _)| base)
+}
+
+pub async fn attempt_initiator(
+    db: &LocalDb,
+    attempt_id: &str,
+    surface: &'static str,
+) -> Result<Option<super::resolution::PrResolutionAttribution>, String> {
+    let decision = db
+        .query_opt(
+            "SELECT authority_decision_json FROM merge_attempt_events
+              WHERE attempt_id = ?1 AND sequence = 0",
+            params![base_attempt_id(attempt_id).to_string()],
+            |row| row.opt_text(0),
+        )
+        .await
+        .map_err(|error| format!("who started this merge is unreadable: {error}"))?
+        .flatten();
+    Ok(decision.as_deref().and_then(|decision| {
+        super::resolution::PrResolutionAttribution::from_authority_decision(decision, surface)
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationOutcome {
     Refused(String),
@@ -270,13 +299,28 @@ pub async fn journal_merge_attempt_event(
     state: &str,
     entry: &JournalEntry,
 ) -> Result<(), String> {
+    insert_attempt_event(db, attempt, sequence, state, entry, false)
+        .await
+        .map(|_| ())
+}
+
+async fn insert_attempt_event(
+    db: &LocalDb,
+    attempt: &MergeAttemptJournal<'_>,
+    sequence: i64,
+    state: &str,
+    entry: &JournalEntry,
+    only_while_agents_merge: bool,
+) -> Result<bool, String> {
     db.execute(
         "INSERT INTO merge_attempt_events (
             event_id, attempt_id, sequence, project_id, merge_request_id, job_id,
             state, target_ref, source_ref, intent_digest_sha256, challenge_id, approval_id,
             policy_json, human_principal_json, human_appearance_json, verification_json,
             detail, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
+            WHERE ?19 = 0 OR EXISTS (
+                SELECT 1 FROM projects WHERE id = ?4 AND base_merge_authority = 'agents')",
         params![
             Uuid::new_v4().to_string(),
             attempt.attempt_id,
@@ -296,11 +340,34 @@ pub async fn journal_merge_attempt_event(
             entry.verification_json.as_deref(),
             journal_detail(attempt, entry.detail.as_deref()).as_deref(),
             chrono::Utc::now().timestamp(),
+            i64::from(only_while_agents_merge),
         ],
     )
     .await
-    .map_err(|error| format!("Failed to journal merge attempt event: {error}"))?;
-    Ok(())
+    .map(|inserted| inserted == 1)
+    .map_err(|error| format!("Failed to journal merge attempt event: {error}"))
+}
+
+async fn lands_only_while_agents_merge(
+    db: &LocalDb,
+    attempt: &MergeAttemptJournal<'_>,
+) -> Result<bool, String> {
+    if attempt.merge_request_id.is_none() {
+        return Ok(false);
+    }
+    let (outside_base, _) = super::landing_policy::BaseMergeGate::NotApplicable.journal();
+    let crosses_base = db
+        .query_opt_text(
+            "SELECT state FROM merge_attempt_events WHERE attempt_id = ?1 AND sequence = 0",
+            params![base_attempt_id(attempt.attempt_id).to_string()],
+        )
+        .await
+        .map_err(|error| format!("the merge's policy decision is unreadable: {error}"))?
+        .is_none_or(|state| state != outside_base);
+    Ok(crosses_base
+        && !attempt_initiator(db, attempt.attempt_id, "landing-publication")
+            .await?
+            .is_some_and(|merged_by| merged_by.is_operator()))
 }
 
 pub async fn journal_policy_gate_event(
@@ -587,7 +654,11 @@ async fn journal_publication_intent_at(
         pull_request,
     })
     .map_err(|error| error.to_string())?;
-    journal_merge_attempt_event(
+    let only_while_agents_merge =
+        sequence == INTENT_SEQUENCE && lands_only_while_agents_merge(db, attempt).await?;
+    // WHY: the intent is written only if agents may still merge in that same statement, so a save
+    // that reserves the base falls wholly before this landing or wholly after it.
+    let recorded = insert_attempt_event(
         db,
         attempt,
         sequence,
@@ -596,8 +667,14 @@ async fn journal_publication_intent_at(
             detail: Some(detail),
             ..JournalEntry::default()
         },
+        only_while_agents_merge,
     )
-    .await
+    .await?;
+    if recorded {
+        Ok(())
+    } else {
+        Err(super::landing_policy::RESERVED_FOR_OPERATOR.to_string())
+    }
 }
 
 pub async fn begin_landing_publication(

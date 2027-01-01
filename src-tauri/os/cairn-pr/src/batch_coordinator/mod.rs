@@ -30,6 +30,7 @@ use crate::armed_merge::{self, ArmMerge};
 use crate::batch_members;
 
 pub(crate) mod guard;
+mod policy;
 mod records;
 mod remediation;
 
@@ -627,6 +628,16 @@ impl<'a> Project<'a> {
     ) -> Result<(), String> {
         let carried_by_an_agent = batch.remediation_execution_id.is_some();
         let intent = merge_intents::get(&self.db, &pull.id).await?;
+        let settled = intent
+            .as_ref()
+            .is_none_or(|intent| intent.state == MergeIntentState::Settled);
+        if settled {
+            if let Some(refusal) = self.arming_refusal(pull).await? {
+                return self
+                    .leave_to_a_person(batch, issue, members, pull, &refusal)
+                    .await;
+            }
+        }
         match intent {
             Some(intent) if intent.state != MergeIntentState::Settled => {
                 if carried_by_an_agent || intent.request.head_sha != pull.head {
@@ -779,6 +790,9 @@ impl<'a> Project<'a> {
             ..pull.clone()
         };
         handoff::file_missing_lanes(self.orch, &pull.job_id, &pull.head).await?;
+        if self.arming_refusal(&pull).await?.is_some() {
+            return Ok(());
+        }
         self.arm(&pull).await
     }
 

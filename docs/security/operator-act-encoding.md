@@ -49,6 +49,7 @@ string fields are displayed.
 | `permission.allow_lifetime` | `request_id`, `scope`, `mode`, `lifetime` |
 | `permission.allow_all` | `request_id`, `node`, `agent_id` |
 | `base_merge_policy.set` | `project_id`, `state`, `approval_enrollment_id` (string or absent) |
+| `base_merge_authority.set` | `project_id`, `authority` |
 | `conversation.agent_text.set` | `address`, `target`, `enabled` (boolean) |
 | `fence.widen_agent` | `target`, `from`, `to` |
 | `fence.accept_command` | `project_id`, `command` |
@@ -462,3 +463,15 @@ Hex bytes:
 ```
 
 SHA-256: `42836bd26ec0db0da4edd1e44fbbdb208c859caf1c86218056b9c768d41d8b8f`
+
+### base_merge_authority.set
+
+Summary: Let agents merge into demo's base branch
+
+Hex bytes:
+
+```text
+636169726e2e6f70657261746f725f6163742e763100000100000018626173655f6d657267655f617574686f726974792e736574000100000009696e7374616c6c2d3100000018617070726f76616c732e636169726e2e636f6d7075746572303030303030303030303030303030303030303030303030303030303030303000000000000003e8000000000001d8a8000000284c6574206167656e7473206d6572676520696e746f2064656d6f27732062617365206272616e636800020000000a70726f6a6563745f6964010000000464656d6f00000009617574686f7269747901000000066167656e7473
+```
+
+SHA-256: `4d38e68e724cc95a56dc146561f7cd3b5af1b0a2d0d7a6725846ae5e0bd50ec1`

@@ -1,4 +1,5 @@
 pub mod acquire;
+pub mod base_merge_authority;
 pub mod codemap;
 pub mod crud;
 pub mod default_branch;

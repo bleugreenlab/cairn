@@ -157,6 +157,21 @@ pub async fn outstanding_at_request_head(
     .map_err(|e| e.to_string())
 }
 
+pub async fn outstanding_in_project(db: &LocalDb, project_id: &str) -> Result<Vec<String>, String> {
+    db.query_all(
+        "SELECT mr.job_id
+         FROM merge_intents i JOIN merge_requests mr ON mr.id = i.merge_request_id
+         WHERE mr.project_id = ?1 AND i.notified = 0
+         UNION
+         SELECT job_id FROM batch_merge_members
+         WHERE project_id = ?1 AND status IN ('batched', 'rebasing')",
+        params![project_id],
+        |row| row.text(0),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 pub async fn repin(db: &LocalDb, request: &NewMergeIntent, head: &str) -> Result<bool, String> {
     db.execute(
         "UPDATE merge_intents SET head_sha = ?4

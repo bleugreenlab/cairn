@@ -1510,7 +1510,7 @@ async fn landing_refuses_a_moved_pin_or_changed_policy_and_preserves_active_revi
     };
     assert!(land("replaced").await.unwrap_err().contains("replaced"));
 
-    actions::refuse_deferred_merge_policy(&orch, &job)
+    actions::refuse_deferred_merge_policy(&orch, &job, None)
         .await
         .unwrap();
     db.execute(
@@ -1522,7 +1522,7 @@ async fn landing_refuses_a_moved_pin_or_changed_policy_and_preserves_active_revi
     )
     .await
     .unwrap();
-    let policy = actions::refuse_deferred_merge_policy(&orch, &job)
+    let policy = actions::refuse_deferred_merge_policy(&orch, &job, None)
         .await
         .unwrap_err();
     assert!(policy.contains("approval flow"), "{policy}");
@@ -1579,6 +1579,159 @@ async fn landing_refuses_a_moved_pin_or_changed_policy_and_preserves_active_revi
     .await
     .unwrap();
     assert_eq!(mr_status(db, &mr).await, "merged");
+}
+
+#[tokio::test]
+async fn a_reserved_base_refuses_every_merger_but_the_operator() {
+    let Some(bin) = common::jj_bin() else {
+        return;
+    };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let project = create_project(&db, "reserved", repo.path().to_str().unwrap()).await;
+    let issue = create_issue(&db, &project, 1).await;
+    let execution = "exec-reserved";
+    insert_execution(&db, execution, &project, &issue).await;
+    let job = create_job_with_execution(&db, &project, &issue, Some(execution)).await;
+    let mr = create_local_merge_request(&db, &job, &project, &issue).await;
+    let (cfg, orch, _rx) = orchestrator_with_effect_channel(db, MockHttpClient::new()).await;
+    let config = cfg.path().join("config");
+    provision_jj_merge(&config, repo.path());
+    let db = &orch.db.local;
+    let source = jj_bookmark_commit(&bin, &config, repo.path(), "feature");
+    let base = jj_bookmark_commit(&bin, &config, repo.path(), "main");
+    seed_active_review(db, &project, &issue, execution, &source).await;
+    reserve_base_merges(db, &project).await;
+    db.execute(
+        "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
+        params![
+            r#"{"version":1,"state":"enabled","approval_enrollment_id":"cae_test"}"#,
+            project.as_str()
+        ],
+    )
+    .await
+    .unwrap();
+
+    let agent = actions::PrResolutionAttribution::agent("cairn://p/reserved/1/1/builder".into());
+    let recipe = actions::PrResolutionAttribution::internal("recipe-merge-action", "action");
+    let device = cairn_core_base::merge_requests::testing::merged_from_an_enrolled_device;
+    let tablet = device(cairn_common::identity::KeyBacking::PrivateFile);
+    for merged_by in [Some(agent.clone()), Some(recipe), Some(tablet), None] {
+        let refused = actions::merge_pr_for_job(&orch, &job, None, merged_by, None)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("tell the operator"), "{refused}");
+        assert!(!refused.contains("merge_when_ready"), "{refused}");
+    }
+    let states = db
+        .query_all("SELECT state FROM merge_attempt_events", (), |row| {
+            row.text(0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(states, ["violation"; 4], "no approval was asked for");
+    assert!(
+        actions::refuse_deferred_merge_policy(&orch, &job, Some(&agent))
+            .await
+            .unwrap_err()
+            .contains("tell the operator")
+    );
+    let operator = actions::PrResolutionAttribution::operator_ui();
+    assert!(
+        actions::refuse_deferred_merge_policy(&orch, &job, Some(&operator))
+            .await
+            .unwrap_err()
+            .contains("approval flow"),
+        "the operator still answers to the phone"
+    );
+    assert_eq!(mr_status(db, &mr).await, "open");
+    assert_eq!(jj_bookmark_commit(&bin, &config, repo.path(), "main"), base);
+
+    let live = actions::render_live_pr_section(&orch, &job, "cairn://pr", false, None)
+        .await
+        .unwrap();
+    assert!(live.contains("tell the operator"), "{live}");
+    assert!(!live.contains("action:\"merge"), "{live}");
+
+    db.execute(
+        "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
+        params![r#"{"version":1,"state":"disabled"}"#, project.as_str()],
+    )
+    .await
+    .unwrap();
+    let mac = device(cairn_common::identity::KeyBacking::OsBacked);
+    actions::merge_pr_for_operator(&orch, &job, None, Some(mac))
+        .await
+        .unwrap();
+    assert_eq!(mr_status(db, &mr).await, "merged");
+}
+
+#[tokio::test]
+async fn reserving_the_base_stops_an_agents_merge_already_under_way() {
+    let Some(bin) = common::jj_bin() else {
+        return;
+    };
+    for (key, operator) in [("underway-agent", false), ("underway-operator", true)] {
+        let (_temp, db) = common::migrated_db().await;
+        let repo = temp_jj_project();
+        let project = create_project(&db, key, repo.path().to_str().unwrap()).await;
+        let issue = create_issue(&db, &project, 1).await;
+        let execution = format!("exec-{key}");
+        insert_execution(&db, &execution, &project, &issue).await;
+        let job = create_job_with_execution(&db, &project, &issue, Some(&execution)).await;
+        let mr = create_local_merge_request(&db, &job, &project, &issue).await;
+        let (cfg, orch, _rx) = orchestrator_with_effect_channel(db, MockHttpClient::new()).await;
+        let config = cfg.path().join("config");
+        provision_jj_merge(&config, repo.path());
+        let db = &orch.db.local;
+        let base = jj_bookmark_commit(&bin, &config, repo.path(), "main");
+
+        let store = jj::project_store_dir(&config, repo.path());
+        let held = orch
+            .reserve_branches(
+                &store,
+                &["main"],
+                "another landing",
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let attribution = if operator {
+            actions::PrResolutionAttribution::operator_ui()
+        } else {
+            actions::PrResolutionAttribution::agent(format!("cairn://p/{key}/1/1/builder"))
+        };
+        let merging = cairn_common::task::spawn({
+            let (orch, job) = (orch.clone(), job.clone());
+            async move { actions::merge_pr_for_job(&orch, &job, None, Some(attribution), None).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while db
+                .query_opt_i64("SELECT 1 FROM merge_attempt_events LIMIT 1", ())
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the merge passes its first gate");
+        reserve_base_merges(db, &project).await;
+        drop(held);
+
+        let merged = merging.await.unwrap();
+        let landed = jj_bookmark_commit(&bin, &config, repo.path(), "main");
+        if operator {
+            merged.unwrap();
+            assert_ne!(landed, base);
+        } else {
+            assert_eq!(landed, base, "{merged:?}");
+            let refused = merged.unwrap_err();
+            assert!(refused.contains("tell the operator"), "{refused}");
+            assert_eq!(mr_status(db, &mr).await, "open");
+        }
+    }
 }
 
 pub(super) async fn seed_active_review(
@@ -1753,6 +1906,7 @@ async fn a_fast_forward_merge_reply_names_the_commit_its_integration_branch_rece
         "agent/integration",
     );
     let source = jj_bookmark_commit(&bin, &config_dir, repo.path(), "feature");
+    reserve_base_merges(&orch.db.local, &project).await;
 
     let reply = actions::merge_pr_for_job(&orch, &job, None, None, None)
         .await

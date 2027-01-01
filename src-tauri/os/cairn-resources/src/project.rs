@@ -2047,7 +2047,24 @@ pub(super) async fn read_project_settings(
     let resolved_branch = context
         .effective_live_default_branch(&orch.config_dir)
         .unwrap_or_else(|_| default_branch.unwrap_or_else(|| "main".to_string()));
-    out.push_str(&format!("- defaultBranch: `{resolved_branch}`\n\n"));
+    out.push_str(&format!("- defaultBranch: `{resolved_branch}`\n"));
+    let authority = cairn_core_base::merge_requests::landing_policy::load_base_merge_authority(
+        &routed_db,
+        &project_id,
+    )
+    .await?;
+    out.push_str(&format!(
+        "- baseMergeAuthority: `{}` ({}; only the operator changes this, in Project Settings)\n\n",
+        authority.as_str(),
+        match authority {
+            cairn_core::models::BaseMergeAuthority::Agents => {
+                "agents may merge green pull requests into the base branch"
+            }
+            cairn_core::models::BaseMergeAuthority::Operator => {
+                "only the operator merges into the base branch"
+            }
+        }
+    ));
     if let Err(error) = &settings {
         out.push_str(&format!("Configuration unavailable: {error}\n\n"));
     }

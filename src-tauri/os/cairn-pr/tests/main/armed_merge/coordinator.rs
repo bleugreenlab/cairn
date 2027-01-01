@@ -70,6 +70,54 @@ impl Scenario {
         (batch, carrier)
     }
 
+    async fn give_issue_a_thread(&self) {
+        self.db()
+            .execute_script(format!(
+                "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+                   VALUES ('owner', '{project}', 'owner', 1, 1);
+                 INSERT INTO jobs(id, project_id, thread_id, status, created_at, updated_at)
+                   VALUES ('owner-job', '{project}', 'owner', 'idle', 1, 1);
+                 UPDATE threads SET session_job_id = 'owner-job' WHERE id = 'owner';
+                 UPDATE issues SET parent_thread_id = 'owner' WHERE id = '{issue}';",
+                project = self.context.project_id,
+                issue = self.context.issue_id.as_deref().unwrap(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn replace_thread_session(&self, job: &str) {
+        self.db()
+            .execute_script(format!(
+                "INSERT INTO jobs(id, project_id, thread_id, status, created_at, updated_at)
+                   VALUES ('{job}', '{project}', 'owner', 'idle', 1, 1);
+                 UPDATE threads SET session_job_id = '{job}' WHERE id = 'owner';",
+                project = self.context.project_id,
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn thread_notices(&self, key: &str) -> i64 {
+        self.number(&format!(
+            "SELECT COUNT(*) FROM attention_pushes p JOIN messages m ON m.id = p.fingerprint
+               JOIN jobs j ON j.id = p.recipient
+              WHERE j.thread_id = 'owner' AND m.id LIKE '{key}:%'"
+        ))
+        .await
+    }
+
+    async fn merge_as_operator(&self, job: &str) {
+        cairn_pr::actions::merge_pr_for_operator(
+            &self.orch,
+            job,
+            None,
+            Some(PrResolutionAttribution::operator_ui()),
+        )
+        .await
+        .unwrap();
+    }
+
     async fn cancel_member_in_place(&self) {
         self.db()
             .execute(
@@ -261,19 +309,7 @@ async fn a_cancelled_members_commit_stops_every_merge_but_the_operators() {
     s.coordinate().await;
     let (batch, carrier) = s.open_batch_pull().await;
     s.cancel_member_in_place().await;
-    s.db()
-        .execute_script(format!(
-            "INSERT INTO threads(id, project_id, name, created_at, updated_at)
-               VALUES ('owner', '{project}', 'owner', 1, 1);
-             INSERT INTO jobs(id, project_id, thread_id, status, created_at, updated_at)
-               VALUES ('owner-job', '{project}', 'owner', 'idle', 1, 1);
-             UPDATE threads SET session_job_id = 'owner-job' WHERE id = 'owner';
-             UPDATE issues SET parent_thread_id = 'owner' WHERE id = '{issue}';",
-            project = s.context.project_id,
-            issue = s.context.issue_id.as_deref().unwrap(),
-        ))
-        .await
-        .unwrap();
+    s.give_issue_a_thread().await;
     for brought_back in [false, true] {
         if brought_back {
             s.revert_and_bring_back(&batch).await;
@@ -291,24 +327,13 @@ async fn a_cancelled_members_commit_stops_every_merge_but_the_operators() {
         assert_eq!(s.main(), s.base);
     }
 
-    cairn_pr::actions::merge_pr_for_operator(
-        &s.orch,
-        &carrier,
-        None,
-        Some(PrResolutionAttribution::operator_ui()),
-    )
-    .await
-    .unwrap();
+    s.merge_as_operator(&carrier).await;
     assert_ne!(s.main(), s.base);
     s.coordinate().await;
     s.coordinate().await;
     assert_eq!(s.batch_row().await.state, BatchState::Merged);
     assert_eq!(
-        s.number(
-            "SELECT COUNT(*) FROM attention_pushes p JOIN messages m ON m.id = p.fingerprint
-              WHERE p.recipient = 'owner-job' AND m.id LIKE 'batch-landed-cancelled:%'"
-        )
-        .await,
+        s.thread_notices("batch-landed-cancelled").await,
         1,
         "its thread hears once that the change landed anyway"
     );
@@ -321,7 +346,68 @@ async fn a_cancelled_members_commit_stops_every_merge_but_the_operators() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
+async fn a_green_batch_on_a_reserved_base_waits_for_the_operator_and_says_so_once() {
+    let config = serde_json::json!({"batchedMerge": {"enabled": true, "maxLines": 1}});
+    let Some(s) = Scenario::with_config(Some(config), false).await else {
+        return;
+    };
+    s.give_issue_a_thread().await;
+    s.finish_review("approved").await;
+    s.arm().await;
+    s.coordinate().await;
+    let (_, carrier) = s.open_batch_pull().await;
+    reserve_base_merges(s.db(), &s.context.project_id).await;
+    s.coordinate().await;
+    s.coordinate().await;
+    assert_eq!(s.main(), s.base);
+    assert_eq!(s.batch_row().await.state, BatchState::Active);
+    assert_eq!(s.member().await.status, MemberStatus::Sealed);
+    assert_eq!(s.thread_notices("batch-ready").await, 1);
+
+    s.replace_thread_session("second-session").await;
+    s.coordinate().await;
+    assert_eq!(
+        s.thread_notices("batch-ready").await,
+        2,
+        "the first session was replaced before it read the notice"
+    );
+    s.db()
+        .execute(
+            "UPDATE attention_pushes SET delivered_event_id = 'read'
+              WHERE recipient = 'second-session'",
+            (),
+        )
+        .await
+        .unwrap();
+    s.replace_thread_session("third-session").await;
+    s.coordinate().await;
+    assert_eq!(
+        s.thread_notices("batch-ready").await,
+        2,
+        "the thread has read it, so its next session is not told again"
+    );
+
+    s.merge_as_operator(&carrier).await;
+    s.coordinate().await;
+    assert_ne!(s.main(), s.base);
+    assert_eq!(s.batch_row().await.state, BatchState::Merged);
+    assert_eq!(s.member().await.status, MemberStatus::Merged);
+    assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "merged");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(jj)]
 async fn a_cancelled_change_is_taken_off_the_branch_and_the_rest_lands() {
+    cancelled_change_is_taken_off(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(jj)]
+async fn a_cancelled_change_is_taken_off_a_batch_that_waits_for_the_operator() {
+    cancelled_change_is_taken_off(true).await;
+}
+
+async fn cancelled_change_is_taken_off(reserved: bool) {
     let config = serde_json::json!({"batchedMerge": {"enabled": true}});
     let Some(s) = Scenario::with_config(Some(config), false).await else {
         return;
@@ -337,7 +423,7 @@ async fn a_cancelled_change_is_taken_off_the_branch_and_the_rest_lands() {
     jj::create_bookmark_at_commit(&store, &interrupted.branch, &s.base).unwrap();
     s.coordinate().await;
     assert_eq!(s.batch_row().await.id, interrupted.id, "the seal resumes");
-    let (batch, _) = s.open_batch_pull().await;
+    let (batch, carrier) = s.open_batch_pull().await;
     let sealed = members::of_batch(s.db(), batch.issue_id.as_deref().unwrap())
         .await
         .unwrap();
@@ -350,8 +436,16 @@ async fn a_cancelled_change_is_taken_off_the_branch_and_the_rest_lands() {
         )
         .await
         .unwrap();
+    if reserved {
+        reserve_base_merges(s.db(), &s.context.project_id).await;
+    }
     s.coordinate().await;
     s.coordinate().await;
+    if reserved {
+        assert_eq!(s.main(), s.base);
+        s.merge_as_operator(&carrier).await;
+        s.coordinate().await;
+    }
     assert_eq!(s.batch_row().await.state, BatchState::Merged);
     assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "merged");
     assert_eq!(mr_status(s.db(), &second).await, "open");
@@ -379,6 +473,16 @@ async fn a_batch_whose_last_member_leaves_closes_without_landing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
 async fn a_red_batch_starts_one_builder_on_its_own_branch() {
+    red_batch_starts_one_builder(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(jj)]
+async fn a_red_batch_on_a_reserved_base_starts_one_builder() {
+    red_batch_starts_one_builder(true).await;
+}
+
+async fn red_batch_starts_one_builder(reserved: bool) {
     let check = serde_json::json!({"command": "true", "when": BATCH});
     let Some(mut s) = Scenario::due(Some(check)).await else {
         return;
@@ -393,6 +497,9 @@ async fn a_red_batch_starts_one_builder_on_its_own_branch() {
         .unwrap();
     }
     s.coordinate().await;
+    if reserved {
+        reserve_base_merges(s.db(), &s.context.project_id).await;
+    }
     let (batch, carrier) = s.open_batch_pull().await;
     s.coordinate().await;
     assert_eq!(

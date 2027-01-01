@@ -54,51 +54,16 @@ fn intent_detail(publication: &Publication) -> Result<String, String> {
     .map_err(|error| format!("the publication intent is unserializable: {error}"))
 }
 
-// WHY: cairn-core's landing transaction and `child_landing` journal each publication as
-// `{attempt}-publication-{n}`; an approval ceremony publishes under its own id.
-fn base_attempt_id(attempt_id: &str) -> &str {
-    attempt_id
-        .rsplit_once("-publication-")
-        .filter(|(_, n)| n.parse::<u32>().is_ok())
-        .map_or(attempt_id, |(base, _)| base)
-}
-
 async fn recovery_attribution(db: &LocalDb, attempt_id: &str) -> PrResolutionAttribution {
-    let decision = db
-        .query_opt(
-            "SELECT authority_decision_json FROM merge_attempt_events
-              WHERE attempt_id = ?1 AND sequence = 0",
-            params![base_attempt_id(attempt_id).to_string()],
-            |row| row.opt_text(0),
-        )
-        .await
-        .ok()
-        .flatten()
-        .flatten();
-    decision
-        .as_deref()
-        .and_then(initiating_attribution)
-        .unwrap_or_else(|| PrResolutionAttribution::internal(RECOVERY_SURFACE, attempt_id))
-}
-
-fn initiating_attribution(decision: &str) -> Option<PrResolutionAttribution> {
-    let decision: serde_json::Value = serde_json::from_str(decision).ok()?;
-    let actor_kind = match decision.get("legacyActorKind")?.as_str()? {
-        "operator-ui" => "operator-ui",
-        "operator-cli" => "operator-cli",
-        "operator-remote" => "operator-remote",
-        "agent" => "agent",
-        "internal" => "internal",
-        _ => return None,
-    };
-    Some(PrResolutionAttribution {
-        actor_kind,
-        actor_identity: decision
-            .get("legacyActorIdentity")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        surface: RECOVERY_SURFACE,
-    })
+    cairn_core_base::merge_requests::landing_journal::attempt_initiator(
+        db,
+        attempt_id,
+        RECOVERY_SURFACE,
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| PrResolutionAttribution::internal(RECOVERY_SURFACE, attempt_id))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2916,8 +2881,9 @@ mod tests {
     #[test]
     fn an_unknown_initiating_actor_is_not_attributed() {
         assert_eq!(
-            initiating_attribution(
-                r#"{"legacyActorKind":"agent","legacyActorIdentity":"cairn://p/x/1/1/builder"}"#
+            PrResolutionAttribution::from_authority_decision(
+                r#"{"legacyActorKind":"agent","legacyActorIdentity":"cairn://p/x/1/1/builder"}"#,
+                RECOVERY_SURFACE,
             ),
             Some(PrResolutionAttribution {
                 actor_kind: "agent",
@@ -2925,11 +2891,12 @@ mod tests {
                 surface: RECOVERY_SURFACE,
             })
         );
-        assert_eq!(
-            initiating_attribution(r#"{"legacyActorKind":"someone"}"#),
-            None
-        );
-        assert_eq!(initiating_attribution("not json"), None);
+        for unknown in [r#"{"legacyActorKind":"someone"}"#, "not json"] {
+            assert_eq!(
+                PrResolutionAttribution::from_authority_decision(unknown, RECOVERY_SURFACE),
+                None
+            );
+        }
     }
 
     #[tokio::test]

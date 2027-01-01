@@ -418,6 +418,7 @@ mod compile_footer_tests {
                 None,
                 None,
                 line,
+                None,
             )
         };
         let launch = cairn_core::execution::checks_base_compile::launch_advisory(

@@ -7,6 +7,34 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum BaseMergeAuthority {
+    Agents,
+    Operator,
+}
+
+impl BaseMergeAuthority {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "agents" => Some(Self::Agents),
+            "operator" => Some(Self::Operator),
+            _ => None,
+        }
+    }
+
+    pub fn from_stored(value: &str) -> Self {
+        Self::parse(value).unwrap_or(Self::Operator)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Operator => "operator",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum HumanBaseMergePolicyState {
     Disabled,
     Enabled,

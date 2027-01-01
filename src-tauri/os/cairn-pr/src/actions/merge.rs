@@ -14,8 +14,9 @@ pub(super) use cairn_core_base::merge_requests::landing_journal::{
     JournalEntry, MergeAttemptJournal,
 };
 pub(super) use cairn_core_base::merge_requests::landing_policy::{
-    enforce_human_base_merge_policy, load_stored_base_merge_policy, unsettled_approval_refusal,
-    BaseMergeGate,
+    enforce_human_base_merge_policy, judge_base_merge, load_base_merge_authority,
+    load_stored_base_merge_policy, unsettled_approval_refusal, BaseMergeGate,
+    RESERVED_FOR_OPERATOR,
 };
 
 pub use cairn_core_base::merge_requests::resolution::{
@@ -36,7 +37,7 @@ async fn journal_merge_attempt_outcome(
 }
 
 use cairn_core_base::storage::LocalDb;
-use cairn_db::models::HumanBaseMergePolicyReadState;
+use cairn_db::models::{BaseMergeAuthority, HumanBaseMergePolicyReadState};
 use cairn_db::turso::params;
 use std::path::Path;
 use std::sync::Arc;
@@ -298,16 +299,42 @@ async fn read_landing_policy(
     db: &LocalDb,
     context: &MergeMrContext,
     resolved_default: &str,
+    merged_by: Option<&super::PrResolutionAttribution>,
 ) -> Result<(String, HumanBaseMergePolicyReadState, BaseMergeGate), String> {
     let stored = load_stored_base_merge_policy(db, &context.project_id).await?;
+    let authority = load_base_merge_authority(db, &context.project_id).await?;
     let policy = HumanBaseMergePolicyReadState::from_stored(&stored);
-    let gate = enforce_human_base_merge_policy(&policy, context.target_branch == resolved_default);
+    let gate = judge_base_merge(
+        &policy,
+        authority,
+        merged_by,
+        context.target_branch == resolved_default,
+    );
     Ok((stored, policy, gate))
+}
+
+pub(super) async fn reserved_for_operator(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    target: Option<&str>,
+) -> bool {
+    match load_base_merge_authority(db, project_id).await {
+        Ok(BaseMergeAuthority::Agents) => false,
+        Ok(BaseMergeAuthority::Operator) => {
+            match resolve_project_default_branch(orch, project_id, "").await {
+                Ok(default) => target.is_none_or(|target| target == default),
+                Err(_) => true,
+            }
+        }
+        Err(_) => true,
+    }
 }
 
 fn deferred_policy_holds(gate: &BaseMergeGate) -> Result<(), String> {
     match gate {
         BaseMergeGate::Unavailable(refusal) => Err(refusal.clone()),
+        BaseMergeGate::ReservedForOperator => Err(RESERVED_FOR_OPERATOR.to_string()),
         BaseMergeGate::RequiresHumanApproval { .. } => Err(
             "This target requires human approval. Use action: \"merge\" to start the approval flow."
                 .to_string(),
@@ -316,15 +343,30 @@ fn deferred_policy_holds(gate: &BaseMergeGate) -> Result<(), String> {
     }
 }
 
-pub async fn refuse_deferred_merge_policy(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
+pub async fn refuse_deferred_merge_policy(
+    orch: &Orchestrator,
+    job_id: &str,
+    armed_by: Option<&super::PrResolutionAttribution>,
+) -> Result<(), String> {
+    match deferred_merge_refusal(orch, job_id, armed_by).await? {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn deferred_merge_refusal(
+    orch: &Orchestrator,
+    job_id: &str,
+    armed_by: Option<&super::PrResolutionAttribution>,
+) -> Result<Option<String>, String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let context = resolve_merge_mr_context_for_job(&db, job_id).await?;
     let default =
         resolve_project_default_branch(orch, &context.project_id, &context.default_branch).await?;
-    let (_, _, gate) = read_landing_policy(&db, &context, &default).await?;
-    deferred_policy_holds(&gate)
+    let (_, _, gate) = read_landing_policy(&db, &context, &default, armed_by).await?;
+    Ok(deferred_policy_holds(&gate).err())
 }
 
 async fn expected_merge_head_holds(
@@ -624,6 +666,27 @@ async fn merge_pr_for_job_past_barrier(
     if let Some(expected) = expected {
         expected_merge_head_holds(&db, &merge_context, expected).await?;
     }
+    let resolved_default = resolve_project_default_branch(
+        orch,
+        &merge_context.project_id,
+        &merge_context.default_branch,
+    )
+    .await?;
+    let (stored_policy, policy, gate) =
+        read_landing_policy(&db, &merge_context, &resolved_default, attribution.as_ref()).await?;
+    if gate == BaseMergeGate::ReservedForOperator {
+        let (state, detail) = gate.journal();
+        journal_policy_gate_event(
+            &db,
+            &cairn_core_base::merge_requests::context::LandingSubject::from(&merge_context),
+            state,
+            &stored_policy,
+            attribution.as_ref(),
+            detail,
+        )
+        .await?;
+        return Err(RESERVED_FOR_OPERATOR.to_string());
+    }
     if replies_with_lanes && expected.is_none() {
         refuse_active_agent_review(&db, &merge_context).await?;
     }
@@ -641,14 +704,6 @@ async fn merge_pr_for_job_past_barrier(
     let merge_started = std::time::Instant::now();
 
     let gate_started = std::time::Instant::now();
-    let resolved_default = resolve_project_default_branch(
-        orch,
-        &merge_context.project_id,
-        &merge_context.default_branch,
-    )
-    .await?;
-    let (stored_policy, policy, gate) =
-        read_landing_policy(&db, &merge_context, &resolved_default).await?;
     if let Some((mr_id, _)) = expected {
         deferred_policy_holds(&gate)?;
         crate::armed_merge::require_ready(orch, &db, mr_id).await?;
@@ -767,6 +822,7 @@ async fn merge_pr_for_job_past_barrier(
     let pin_bump_detail = pin_bump.as_ref().map(ToString::to_string);
     let approval_enrollment = match gate {
         BaseMergeGate::Unavailable(refusal) => return Err(refusal),
+        BaseMergeGate::ReservedForOperator => return Err(RESERVED_FOR_OPERATOR.to_string()),
         BaseMergeGate::RequiresHumanApproval { enrollment_id } => Some(enrollment_id),
         BaseMergeGate::NotApplicable | BaseMergeGate::Disabled => None,
     };

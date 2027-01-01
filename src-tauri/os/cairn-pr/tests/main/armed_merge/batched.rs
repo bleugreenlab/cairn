@@ -502,6 +502,46 @@ async fn the_operators_direct_merge_ends_the_membership_as_merged() {
 }
 
 #[tokio::test]
+async fn reserving_the_base_keeps_an_agents_merge_out_of_every_batch() {
+    let Some(s) = Scenario::batching().await else {
+        return;
+    };
+    s.arm().await;
+    reserve_base_merges(s.db(), &s.context.project_id).await;
+    s.finish_review("approved").await;
+    s.reconcile().await;
+    s.assert_disarmed("tell the operator").await;
+
+    for repairing in [false, true] {
+        let Some(s) = Scenario::batched().await else {
+            return;
+        };
+        if repairing {
+            s.begin_repair().await;
+        }
+        reserve_base_merges(s.db(), &s.context.project_id).await;
+        s.reconcile().await;
+        s.assert_left(MemberStatus::Cancelled, "tell the operator")
+            .await;
+        assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "open");
+    }
+}
+
+#[tokio::test]
+async fn an_operators_merge_waits_in_a_batch_on_a_reserved_base() {
+    let Some(s) = Scenario::batching().await else {
+        return;
+    };
+    reserve_base_merges(s.db(), &s.context.project_id).await;
+    s.finish_review("approved").await;
+    s.arm_as(PrResolutionAttribution::operator_ui(), None)
+        .await
+        .unwrap();
+    s.reconcile().await;
+    assert_eq!(s.member().await.status, MemberStatus::Batched);
+}
+
+#[tokio::test]
 async fn cancelling_takes_a_member_out_and_a_reason_ejects_it() {
     for (reason, status, expected) in [
         (None, MemberStatus::Cancelled, "taken out of its batch"),

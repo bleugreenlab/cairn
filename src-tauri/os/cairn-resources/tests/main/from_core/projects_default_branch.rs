@@ -125,3 +125,85 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
         "defaultBranch: develop\n"
     );
 }
+
+#[tokio::test]
+async fn a_guarded_base_is_moved_and_unguarded_only_by_the_operator() {
+    use cairn_common::protocol::DispatchOrigin;
+    let fixture = unversioned_fixture().await;
+    let patch = |payload: serde_json::Value, run: Option<&str>, origin: Option<DispatchOrigin>| {
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/tmp".to_string(),
+            run_id: run.map(str::to_string),
+            tool: "change".to_string(),
+            payload: serde_json::json!({}),
+            tool_use_id: None,
+            origin,
+            callback_id: None,
+        };
+        let item = ChangeItem {
+            target: "cairn://p/demo/settings".to_string(),
+            mode: ChangeMode::Patch,
+            payload: Some(payload),
+        };
+        let orch = &fixture.orch;
+        async move {
+            cairn_resources::testing::mutations::dispatch_resource_change_under_store(
+                orch, &request, 0, &item, false, None,
+            )
+            .await
+            .map(|change| change.summary)
+            .map_err(|failure| failure.error)
+        }
+    };
+    let develop = || serde_json::json!({"defaultBranch": "develop"});
+    let before = fixture.stored_default().await;
+    let set = |column: &'static str, value: &'static str| {
+        let db = fixture.orch.db.local.clone();
+        async move {
+            db.execute(
+                format!("UPDATE projects SET {column} = ?1 WHERE key = 'demo'"),
+                (value,),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let phone = r#"{"version":1,"state":"enabled","approval_enrollment_id":"cae_1"}"#;
+    for (column, guarded, open) in [
+        ("base_merge_authority", "operator", "agents"),
+        (
+            "human_base_merge_policy",
+            phone,
+            r#"{"version":1,"state":"disabled"}"#,
+        ),
+    ] {
+        set(column, guarded).await;
+        for payload in [
+            develop(),
+            serde_json::json!({"default_branch": "develop"}),
+            serde_json::json!({"defaultBranch": null}),
+        ] {
+            let refused = patch(payload, None, None).await.unwrap_err();
+            assert!(refused.contains("only the operator"), "{column}: {refused}");
+        }
+        assert_eq!(fixture.stored_default().await, before);
+        set(column, open).await;
+    }
+
+    let refused = patch(
+        serde_json::json!({"baseMergeAuthority": "agents"}),
+        Some("run"),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("Project Settings"), "{refused}");
+
+    set("base_merge_authority", "operator").await;
+    patch(develop(), None, Some(DispatchOrigin::DesktopOperator))
+        .await
+        .unwrap();
+    assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
+}
