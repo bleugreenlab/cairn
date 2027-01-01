@@ -283,6 +283,19 @@ pub fn destroy_moved_key(custody: &dyn KeyCustody, key_id: &str) -> Result<(), H
     }
 }
 
+// WHY: asked before anything is installed, so it takes no lease, and a key kept in a file is looked for
+// only there. A development build on a Mac would otherwise read the login keychain as well.
+pub fn held_key_id(custody: &dyn KeyCustody) -> Result<Option<String>, String> {
+    let read = custody
+        .load_without_prompting()
+        .unwrap_or_else(|| custody.load());
+    match read {
+        KeyRead::Absent => Ok(None),
+        KeyRead::Present(dek) => Ok(Some(Keys::derive(&dek).key_id)),
+        KeyRead::Unavailable(reason) => Err(reason),
+    }
+}
+
 pub struct MovedStore {
     pub packet: KeyPacket,
     pub store: Vec<u8>,

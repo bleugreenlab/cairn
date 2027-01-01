@@ -405,7 +405,8 @@ impl DbJob {
             sha256_compressed: stream.sha256_compressed.clone(),
             object_key: key,
             files: names,
-            verify: compacted.verify,
+            verify: Some(compacted.verify),
+            plain_file: false,
             archive: ctx.archive.clone(),
         };
         let manifest_key = match object_key(ctx, snapshot, manifest::MANIFEST_NAME) {
@@ -428,6 +429,184 @@ impl DbJob {
         }
         finish
     }
+}
+
+const FOLD_ATTEMPTS: usize = 5;
+
+async fn fold(db: &LocalDb) -> Result<(), String> {
+    let pass = db
+        .checkpoint(
+            FOLD_ATTEMPTS,
+            Duration::from_millis(200),
+            cairn_core_base::storage::DrainBudget::PRODUCTION,
+        )
+        .await
+        .map_err(|error| format!("finish the database's log: {error}"))?;
+    // WHY: a pass that maintenance skipped carries no error, and it folded nothing.
+    match (&pass.error, &pass.maintenance_read) {
+        (Some(error), _) => Err(format!("finish the database's log: {error}")),
+        (None, Some(reader)) => Err(format!(
+            "the database's log could not be finished while {reader:?} was reading it. Try again"
+        )),
+        (None, None) => Ok(()),
+    }
+}
+
+fn refuse_plain_file(manifest: &DbManifest) -> Result<(), String> {
+    if manifest.plain_file {
+        Err("this copy of cairn.db was made for a move to another machine and is not a backup archive; only `cairn-orch move restore` reads it".into())
+    } else {
+        Ok(())
+    }
+}
+
+// WHY: the clone has to be on the database's own volume, and the folder it goes to may be on another.
+fn place_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            let partial = to.with_extension("partial");
+            std::fs::copy(from, &partial)?;
+            std::fs::rename(&partial, to)
+        }
+        renamed => renamed,
+    }
+}
+
+fn file_digest(path: &Path) -> Result<(String, u64), String> {
+    let failed = |error: std::io::Error| format!("read {}: {error}", path.display());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let mut digest = Sha256::new();
+    let bytes = std::io::copy(&mut file, &mut digest).map_err(failed)?;
+    Ok((format!("{:x}", digest.finalize()), bytes))
+}
+
+// WHY: a commit that is still only in one of the logs would be missing from the main file, and that is
+// all that travels.
+fn refuse_unfolded(database: &Path) -> Result<(), String> {
+    let [_, wal, log] = db_set_paths(database);
+    for path in [wal, log] {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > 0 => {
+                return Err(format!(
+                    "{} still holds {} bytes, so the database was not copied. Try again",
+                    path.display(),
+                    meta.len()
+                ))
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("read {}: {error}", path.display()))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// WHY: only for an installation that is quiet, where nothing else writes. It copies no byte on a volume
+// that clones, so an 83 GB database needs neither an hour nor the space of a second one. A store that is
+// not a folder gets the compacted snapshot instead.
+pub(super) async fn export_plain(ctx: &JobContext) -> Result<Option<SnapshotId>, String> {
+    let snapshot = SnapshotId::mint(Utc::now());
+    let key = object_key(ctx, &snapshot, SET_NAME)?;
+    let Some(target) = ctx.backend.local_path(&key) else {
+        return Ok(None);
+    };
+    let live = live_estimate(&ctx.db).await?;
+    let head = migration_head(&ctx.db).await?;
+    fold(&ctx.db).await?;
+    let staging = ctx.staging_root().join(format!("plain-{snapshot}"));
+    let clone = staging.join(SET_NAME);
+    let captured_at = Utc::now();
+    let exported = async {
+        ctx.db
+            .clone_snapshot(&clone, CAPTURE_DEADLINE)
+            .await
+            .map_err(|error| format!("copy the database: {error}"))?;
+        if ctx.cancelled() {
+            return Err("the export was stopped".to_string());
+        }
+        tokio::task::spawn_blocking(move || {
+            refuse_unfolded(&clone)?;
+            let digest = file_digest(&clone)?;
+            let failed = |error: std::io::Error| format!("place the database: {error}");
+            std::fs::create_dir_all(target.parent().expect("a key has a parent"))
+                .map_err(failed)?;
+            place_file(&clone, &target).map_err(failed)?;
+            Ok(digest)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    .await;
+    remove_tree(&staging);
+    let (sha256, bytes) = exported?;
+    let manifest = DbManifest {
+        format_version: FORMAT_VERSION,
+        kind: DbManifest::KIND.into(),
+        snapshot_id: snapshot.clone(),
+        instance_id: ctx.instance_id.clone(),
+        created_at: Utc::now().to_rfc3339(),
+        captured_at: captured_at.to_rfc3339(),
+        cairn_version: env!("CARGO_PKG_VERSION").into(),
+        migration_head: head,
+        compacted: false,
+        source_set_bytes: bytes,
+        live_estimate_bytes: live,
+        uncompressed_bytes: bytes,
+        compressed_bytes: bytes,
+        sha256_uncompressed: sha256.clone(),
+        sha256_compressed: sha256,
+        object_key: key,
+        files: vec![SET_NAME.into()],
+        verify: None,
+        plain_file: true,
+        archive: ctx.archive.clone(),
+    };
+    let manifest_key = object_key(ctx, &snapshot, manifest::MANIFEST_NAME)?;
+    manifest::commit(ctx.backend.as_ref(), &manifest_key, &manifest)
+        .await
+        .map_err(backup_error)?;
+    Ok(Some(snapshot))
+}
+
+// WHY: hashed after it reached this disk, so the digest covers the write here and not only the
+// transfer. The full integrity check reads every page and is left to the background sweep.
+pub(super) async fn restore_plain(
+    source: &SnapshotSource,
+    manifest: &DbManifest,
+    into: &Path,
+) -> Result<(), String> {
+    let sent = source
+        .backend
+        .local_path(&manifest.object_key)
+        .ok_or("the database's own file is restored only from a folder")?;
+    if manifest.files != [SET_NAME] {
+        return Err("this copy lists more than the database's own file".into());
+    }
+    let (target, expected) = (into.join(SET_NAME), manifest.sha256_uncompressed.clone());
+    tokio::task::spawn_blocking(move || {
+        let failed = |error: std::io::Error| format!("copy the database: {error}");
+        if !std::fs::symlink_metadata(&sent).map_err(failed)?.is_file() {
+            return Err(format!("{} is not a regular file", sent.display()));
+        }
+        std::fs::copy(&sent, &target).map_err(failed)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .and_then(|file| file.sync_all())
+            .map_err(failed)?;
+        if file_digest(&target)?.0 == expected {
+            Ok(())
+        } else {
+            Err("the database that arrived is not the one that was sent".into())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub(super) async fn fold_restored(db: &LocalDb) -> Result<(), String> {
+    fold(db).await
 }
 
 pub(crate) async fn prune(
@@ -655,9 +834,12 @@ impl BackupJob for DbJob {
                 compressed_bytes: manifest.compressed_bytes,
                 uncompressed_bytes: manifest.uncompressed_bytes,
                 detail: format!(
-                    "{} tables, {} rows, migration {}",
-                    manifest.verify.tables,
-                    manifest.verify.rows,
+                    "{}migration {}",
+                    manifest
+                        .verify
+                        .as_ref()
+                        .map(|verify| format!("{} tables, {} rows, ", verify.tables, verify.rows))
+                        .unwrap_or_default(),
                     manifest.migration_head.as_deref().unwrap_or("none")
                 ),
             });
@@ -673,6 +855,7 @@ impl BackupJob for DbJob {
     ) -> Result<String, String> {
         let snapshot = SnapshotId::parse(snapshot)?;
         let (manifest, _) = read_manifest(&ctx.source(), &snapshot).await?;
+        refuse_plain_file(&manifest)?;
         let (_, report) = pipeline::download_decompressed(
             ctx.backend.as_ref(),
             &manifest.object_key,
@@ -698,6 +881,7 @@ impl BackupJob for DbJob {
         options: &RestoreOptions,
     ) -> Result<String, String> {
         let (manifest, _) = read_manifest(&ctx.source(), snapshot).await?;
+        refuse_plain_file(&manifest)?;
         let RestoredSet {
             downloaded: report,
             counts,
@@ -747,5 +931,26 @@ impl BackupJob for DbJob {
         }
         out.push_str(&swap_instructions(publish_as, ctx.db.path()));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_that_still_holds_data_refuses_a_plain_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join(SET_NAME);
+        std::fs::write(&database, "pages").unwrap();
+        assert_eq!(refuse_unfolded(&database), Ok(()));
+        let [_, wal, log] = db_set_paths(&database);
+        for path in [wal, log] {
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(refuse_unfolded(&database), Ok(()));
+            std::fs::write(&path, "commit").unwrap();
+            assert!(refuse_unfolded(&database).unwrap_err().contains("6 bytes"));
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }

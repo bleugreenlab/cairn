@@ -11,8 +11,8 @@ use cairn_secret_store::{Family, Locator, Scope};
 use sha2::{Digest, Sha256};
 
 use super::store::AUTH_FIELD;
-use crate::config::secrets::place;
-use crate::security::broker::store as slots;
+use crate::config::secrets::{credential_key, place};
+use crate::security::broker::{self, store as slots};
 use crate::security::secret_store;
 
 const SIGN_IN_SCOPE: &str = "mcp-oauth-sign-in";
@@ -42,6 +42,29 @@ fn login_name(locator: &Locator) -> String {
 
 fn slot(key: &str) -> Result<Locator, String> {
     place(key)?.oauth(AUTH_FIELD)
+}
+
+// WHY: a slot names its project by id, and a key names it by where its checkout is now.
+fn key_of(locator: &Locator) -> Result<String, String> {
+    let checkout = match &locator.scope {
+        Scope::Workspace => None,
+        Scope::Project(id) => Some(
+            broker::slot::checkout_of(id)?
+                .ok_or_else(|| format!("The project of {} is not known", login_name(locator)))?,
+        ),
+    };
+    Ok(credential_key(
+        &locator.owner,
+        checkout.as_deref().map(std::path::Path::new),
+    ))
+}
+
+fn logins() -> Result<BTreeMap<String, Locator>, String> {
+    Ok(slots::list_every_scope(Family::McpOAuth)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|slot| (lease_scope(&slot.locator), slot.locator))
+        .collect())
 }
 
 fn refuse_while_moving(home: &std::path::Path) -> Result<(), String> {
@@ -165,18 +188,45 @@ impl Relocation {
     }
 }
 
+// WHY: one ordinary renewal settles the doubt. Either a new token is saved, or the provider refuses the
+// old one and the login has to be made again. What is still in doubt afterwards is returned by name.
+pub async fn retry_unsaved_renewals() -> Result<Vec<String>, String> {
+    let home = secret_store::home()?;
+    let doubtful: Vec<String> = unsaved_renewal::outstanding(&home)?
+        .into_iter()
+        .filter_map(|unsaved| match unsaved {
+            unsaved_renewal::Outstanding::Login(renewal) => Some(renewal.scope),
+            unsaved_renewal::Outstanding::Unreadable { .. } => None,
+        })
+        .collect();
+    if doubtful.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys = off_the_runtime(move || {
+        let mut logins = logins()?;
+        Ok(doubtful
+            .iter()
+            .filter_map(|scope| logins.remove(scope))
+            .filter_map(|login| key_of(&login).ok())
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    for key in keys {
+        super::store::renew_now(&key).await;
+    }
+    Ok(unsaved_renewal::outstanding(&home)?
+        .iter()
+        .map(ToString::to_string)
+        .collect())
+}
+
 pub fn drain_renewals(wait: Duration) -> Result<(), String> {
     let home = secret_store::home()?;
     if refuse_while_moving(&home).is_ok() {
         return Err("renewals are not stopped, so waiting for them proves nothing".into());
     }
     drop(creating_lease(wait)?);
-    let logins: BTreeMap<String, Locator> = slots::list_every_scope(Family::McpOAuth)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .map(|slot| (lease_scope(&slot.locator), slot.locator))
-        .collect();
-    for locator in logins.values() {
+    for locator in logins()?.values() {
         drop(LoginLease::at(locator, wait)?);
     }
     let unsaved = unsaved_renewal::outstanding(&home)?;

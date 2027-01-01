@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
+use cairn_common::home_entries::PROVIDER_ACCOUNTS_FILE;
 use cairn_core_base::storage::db_set_paths;
 use cairn_storage::backup::manifest::{JjManifest, MoveManifest};
 use cairn_storage::backup::tree::{self, Index};
 
-use super::super::db_job::{open_store, restore_set, SET_NAME};
+use super::super::db_job::{fold_restored, open_store, restore_plain, restore_set, SET_NAME};
 use super::super::jj_job::restore_into;
 use super::super::{backup_error, SnapshotSource};
 use super::paths::{
@@ -20,7 +21,17 @@ const SETTINGS: &str = "settings.yaml";
 fn refuse_live(plan: &Plan) -> Result<(), String> {
     let home = &plan.home;
     let mut live: Vec<PathBuf> = db_set_paths(&home.join(SET_NAME)).to_vec();
-    live.extend([STORES, blobs::ARCHIVE, blobs::BUCKETS, SETTINGS, ".git"].map(|n| home.join(n)));
+    live.extend(
+        [
+            STORES,
+            blobs::ARCHIVE,
+            blobs::BUCKETS,
+            SETTINGS,
+            PROVIDER_ACCOUNTS_FILE,
+            ".git",
+        ]
+        .map(|n| home.join(n)),
+    );
     if let Some(found) = live.iter().find(|path| occupied(path)) {
         return Err(format!(
             "{} is already a Cairn home (it holds {}); a move needs a new one",
@@ -164,13 +175,18 @@ async fn build(
 
     let set = session.work("db")?;
     let database = set.join(SET_NAME);
-    restore_set(source, &parts.database, &set, false).await?;
+    if parts.database.plain_file {
+        restore_plain(source, &parts.database, &set).await?;
+    } else {
+        restore_set(source, &parts.database, &set, false).await?;
+    }
     let db = open_store(&database).await?;
     check_identity(&db, manifest).await?;
     rewrite(&db, plan).await?;
     if manifest.storage_backend == "s3" {
         forget_archive_root(&db).await?;
     }
+    fold_restored(&db).await?;
     drop(db);
 
     let stores = session.work(STORES)?;
@@ -229,10 +245,19 @@ async fn build(
     if has_buckets {
         session.place(&buckets, &plan.home.join(blobs::BUCKETS))?;
     }
-    if let Some(settings) = settings {
-        let staged = session.work("settings")?.join(SETTINGS);
-        write_private(&staged, &settings)?;
-        session.place(&staged, &plan.home.join(SETTINGS))?;
+    for (work, name, text) in [
+        ("settings", SETTINGS, settings),
+        (
+            "accounts",
+            PROVIDER_ACCOUNTS_FILE,
+            manifest.provider_accounts.clone(),
+        ),
+    ] {
+        if let Some(text) = text {
+            let staged = session.work(work)?.join(name);
+            write_private(&staged, &text)?;
+            session.place(&staged, &plan.home.join(name))?;
+        }
     }
     let report = check_all(manifest, parts, plan, &index, &database, jj_binary).await?;
 

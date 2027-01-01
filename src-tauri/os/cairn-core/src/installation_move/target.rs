@@ -366,8 +366,10 @@ pub async fn confirm(
     home: &Path,
     approval: &SignedApproval,
     build: &BuildIdentity,
+    custody: &dyn KeyCustody,
 ) -> Result<TargetConfirmation, String> {
     let (waiting, copy) = restored(home, &approval.terms.move_id)?;
+    super::offer::refuse_data_key_other_than(custody, Some(&copy.secret_store.key_id))?;
     confirm_on_target(
         &open(home).await?,
         &scope(&copy)?,

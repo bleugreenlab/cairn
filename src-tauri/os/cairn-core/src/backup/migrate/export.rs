@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use cairn_common::auth::LEGACY_PROVIDER_CREDENTIALS_FILE;
+use cairn_common::home_entries::{PROVIDER_ACCOUNTS_FILE, PROVIDER_MIGRATION_FILE};
 use cairn_common::installation_move::SealedStore;
 use cairn_config::settings::get_settings_path;
 use cairn_db::storage::backups::{BackupOutcome, RunFinish};
@@ -29,6 +31,32 @@ fn committed(finish: RunFinish, what: &str) -> Result<(SnapshotId, Option<String
             finish.detail.unwrap_or_default()
         )),
     }
+}
+
+fn read_if_present(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read {}: {error}", path.display())),
+    }
+}
+
+// WHY: until the migration's own record is gone, some logins are not in the sealed store yet, so the
+// list would name accounts whose logins stay behind.
+fn provider_accounts(home: &Path) -> Result<Option<String>, String> {
+    let unfinished = home.join(PROVIDER_MIGRATION_FILE);
+    if std::fs::symlink_metadata(&unfinished).is_ok() {
+        return Err(
+            "The provider sign-ins have not all reached the secret store yet, so they cannot move. \
+             Abandon this move, start Cairn and let that finish first"
+                .into(),
+        );
+    }
+    let accounts = read_if_present(&home.join(PROVIDER_ACCOUNTS_FILE))?;
+    if accounts.is_none() && home.join(LEGACY_PROVIDER_CREDENTIALS_FILE).exists() {
+        return Err("The provider accounts are still in an older file that does not move. Abandon this move and start Cairn first".into());
+    }
+    Ok(accounts)
 }
 
 async fn store_generation(store: &str) -> Result<String, String> {
@@ -98,6 +126,7 @@ pub async fn export(
             blockers.join("; ")
         ));
     }
+    let provider_accounts = provider_accounts(&ctx.home)?;
     let device_id = cairn_core_base::account::device::installation_device_id(&ctx.db).await?;
     let move_id = SnapshotId::mint(Utc::now());
 
@@ -131,11 +160,16 @@ pub async fn export(
             git_config: project.git_config.clone(),
         });
     }
-    let database = Subject {
-        id: DB_SUBJECT.into(),
-        label: DB_SUBJECT.into(),
+    let snapshot_id = match db_job::export_plain(ctx).await? {
+        Some(snapshot) => snapshot,
+        None => {
+            let database = Subject {
+                id: DB_SUBJECT.into(),
+                label: DB_SUBJECT.into(),
+            };
+            committed(DbJob.run(ctx, &database, None).await, DB_SUBJECT)?.0
+        }
     };
-    let (snapshot_id, _) = committed(DbJob.run(ctx, &database, None).await, DB_SUBJECT)?;
     let (_, manifest_sha256) = db_job::read_manifest(&ctx.source(), &snapshot_id).await?;
     let db_snapshot = SnapshotRef {
         snapshot_id,
@@ -161,12 +195,7 @@ pub async fn export(
         }
     }
 
-    let settings = get_settings_path(&ctx.home);
-    let settings_yaml = match std::fs::read_to_string(&settings) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("read {}: {error}", settings.display())),
-    };
+    let settings_yaml = read_if_present(&get_settings_path(&ctx.home))?;
     let manifest = MoveManifest {
         format_version: FORMAT_VERSION,
         kind: MoveManifest::KIND.into(),
@@ -186,6 +215,7 @@ pub async fn export(
         },
         projects,
         settings_yaml,
+        provider_accounts,
         blobs,
     };
     let key = format!(

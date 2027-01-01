@@ -160,6 +160,9 @@ pub struct Deletion {
 #[async_trait]
 pub trait BlobBackend: Send + Sync {
     async fn head(&self, key: &str) -> Result<Option<BlobMeta>, StorageError>;
+    fn local_path(&self, _key: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     async fn get_bytes(&self, key: &str) -> Result<Option<Bytes>, StorageError>;
     async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, StorageError>;
     async fn get_range(&self, key: &str, range: ByteRange) -> Result<Option<Bytes>, StorageError>;

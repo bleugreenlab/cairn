@@ -73,6 +73,52 @@ pub fn outstanding_migrations() -> Result<Vec<Outstanding>, Unavailable> {
         .outstanding()
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CredentialsLeft {
+    pub waiting: Vec<String>,
+    pub enter_again: Vec<String>,
+    pub originals: Vec<String>,
+}
+
+fn sort_credentials(outstanding: Vec<Outstanding>) -> CredentialsLeft {
+    let mut left = CredentialsLeft::default();
+    for entry in outstanding {
+        let label = entry
+            .label
+            .unwrap_or_else(|| format!("everything in {}", entry.source));
+        match entry.state {
+            OutstandingState::NeedsReentry(_) => left.enter_again.push(label),
+            OutstandingState::OriginalRemains(_) => left.originals.push(label),
+            OutstandingState::Failed(reason)
+            | OutstandingState::Unlisted(Some(reason))
+            | OutstandingState::Listing {
+                last_error: Some(reason),
+                ..
+            } => left.waiting.push(format!("{label} ({reason})")),
+            OutstandingState::Unlisted(None)
+            | OutstandingState::Listing { .. }
+            | OutstandingState::Waiting
+            | OutstandingState::Reading { .. } => left.waiting.push(label),
+        }
+    }
+    left
+}
+
+// WHY: with no place registered, an empty answer would mean that nothing was looked for. Test builds
+// never register one.
+pub(crate) fn credentials_left() -> Result<CredentialsLeft, String> {
+    if migration::sources().is_empty() && !cfg!(any(test, feature = "test-utils")) {
+        return Err("Cairn cannot tell whether a credential is still waiting in an old place, because none of those places is known here".into());
+    }
+    outstanding_migrations()
+        .map(sort_credentials)
+        .map_err(|error| format!("The secret store cannot be read: {}", error.reason()))
+}
+
+pub fn retry_credentials() {
+    start_migration(true);
+}
+
 pub(crate) fn forget_original(
     locator: &cairn_secret_store::Locator,
 ) -> Result<bool, cairn_secret_store::StoreError> {

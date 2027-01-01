@@ -367,6 +367,9 @@ pub fn account_lease_scope(provider: ApiProvider, account_id: &str) -> String {
     }
 }
 
+// WHY: held for the whole of a Codex sign-in's save, because a new account has no lease of its own yet.
+pub const CODEX_SIGN_IN_LEASE: &str = "openai-sign-in";
+
 pub const API_KEY_FIELD: &str = "api_key";
 pub const OAUTH_FIELD: &str = "oauth";
 

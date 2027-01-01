@@ -560,6 +560,20 @@ pub async fn preflight(
             .await
             .map_err(|error| error.to_string())?;
     audit_database(db, &mut findings).await?;
+    if let Some(own) = projects.iter().find(|p| p.workspace && !p.carried) {
+        let open = crate::projects::crud::open_workspace_branches(db)
+            .await?
+            .len();
+        if open > 0 {
+            findings.warn(
+                FindingCode::LeftBehind,
+                Some(&own.key),
+                format!(
+                    "{open} of its branches are still open, so no agent can start in this project on the other machine without its repository. Close them first, or move the repository"
+                ),
+            );
+        }
+    }
 
     let archive = read_archive_strict(home)?;
     let archive_root = archive.root(home);

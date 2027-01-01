@@ -1799,6 +1799,11 @@ impl Orchestrator {
     }
 
     pub fn open_cli_sign_in(&self, backend: &str) -> Result<(), String> {
+        if let Some(refusal) =
+            cairn_common::installation_move::ordinary_start_refusal(&self.config_dir)
+        {
+            return Err(refusal);
+        }
         if backend != AGY_BACKEND_KEY {
             return Err(format!("{backend} has no CLI sign-in to open"));
         }

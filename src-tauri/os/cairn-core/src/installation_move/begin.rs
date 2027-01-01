@@ -1,0 +1,104 @@
+use std::future::Future;
+use std::path::Path;
+use std::time::Duration;
+
+use cairn_common::installation_move::{
+    read_record, remove_record, write_record, ExportChoices, MovePhase, MoveRecord, Reservation,
+    SshDestination, RECORD_VERSION,
+};
+use serde::Deserialize;
+
+use super::check::{check, refuse_open_sign_ins};
+use super::export::blocking;
+use super::BuildIdentity;
+use crate::backup::now_ms;
+use crate::orchestrator::Orchestrator;
+use crate::security::mcp_oauth::drain_renewals;
+use crate::teardown::QuiesceGuard;
+
+pub const BEGIN_COMMAND: &str = "installation_move_begin";
+const LOGIN_WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BeginRequest {
+    pub destination: SshDestination,
+    #[serde(default)]
+    pub choices: ExportChoices,
+}
+
+// WHY: only after the record says `quiet`. From then on no renewal starts, so taking every lease once
+// proves that none is still running.
+pub(super) async fn settle_logins(orch: &Orchestrator) -> Result<(), String> {
+    blocking(|| drain_renewals(LOGIN_WAIT)).await?;
+    let held = orch.clone();
+    blocking(move || held.subscriptions().drain_renewals(&held, LOGIN_WAIT)).await
+}
+
+// WHY: after the drain and the last look for open sign-ins. A Claude sign-in that ended in between was
+// refused, and its login is still in its CLI home.
+pub(super) async fn refuse_left_in_cli_homes(orch: &Orchestrator) -> Result<(), String> {
+    let held = orch.clone();
+    blocking(move || held.subscriptions().settle_cli_logins(&held, false)).await
+}
+
+fn put_back(home: &Path, earlier: Option<&MoveRecord>) -> std::io::Result<()> {
+    match earlier {
+        Some(record) => write_record(home, record),
+        None => remove_record(home),
+    }
+}
+
+// WHY: work is stopped last. Everything before it can fail and leave Cairn running as it was, with
+// the earlier record back in place. A stop in between leaves a quiet home, which can be abandoned.
+pub async fn begin(
+    orch: &Orchestrator,
+    request: BeginRequest,
+    build: BuildIdentity,
+    build_id: &str,
+    stop_work: impl Future<Output = Result<QuiesceGuard, String>>,
+) -> Result<String, String> {
+    let home = orch.config_dir.as_path();
+    let _step = orch.backups.move_exports.step().await;
+    request.destination.check()?;
+    if let Some(refusal) = check(orch, &request.choices, build).await?.refusal() {
+        return Err(refusal);
+    }
+    let taking = orch.clone();
+    blocking(move || taking.subscriptions().settle_cli_logins(&taking, true)).await?;
+    let earlier = read_record(home)?;
+    let record = MoveRecord {
+        version: RECORD_VERSION,
+        move_id: uuid::Uuid::new_v4().to_string(),
+        since_ms: now_ms(),
+        destination: Some(request.destination),
+        state: MovePhase::Quiet {
+            reservation: Reservation::Owed,
+            build_id: Some(build_id.to_string()),
+            export: None,
+            choices: request.choices,
+        },
+    };
+    write_record(home, &record)
+        .map_err(|error| format!("The move could not be recorded: {error}"))?;
+    let stopped = async {
+        settle_logins(orch).await?;
+        // WHY: one can start between the check and the record.
+        refuse_open_sign_ins(orch)?;
+        refuse_left_in_cli_homes(orch).await?;
+        stop_work.await
+    }
+    .await;
+    match stopped {
+        Ok(guard) => {
+            guard.commit();
+            Ok(record.move_id)
+        }
+        Err(reason) => match put_back(home, earlier.as_ref()) {
+            Ok(()) => Err(reason),
+            Err(error) => Err(format!(
+                "{reason}. The move's record could not be taken back either: {error}. Restart Cairn, then abandon the move"
+            )),
+        },
+    }
+}

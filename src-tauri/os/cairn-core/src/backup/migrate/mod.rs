@@ -35,6 +35,66 @@ pub use session::placed_snapshot;
 pub use session::{PlaceHook, PLACE_HOOK};
 pub use verify::verify;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveSize {
+    pub database: u64,
+    pub copied: u64,
+    pub reserve: u64,
+    pub clones: bool,
+}
+
+impl MoveSize {
+    pub fn needed_here(&self) -> u64 {
+        let database = if self.clones { 0 } else { self.database };
+        self.copied
+            .saturating_add(database)
+            .saturating_add(self.reserve)
+    }
+
+    // WHY: what was sent and what is restored from it are there at the same time.
+    pub fn needed_there(&self) -> u64 {
+        self.copied
+            .saturating_add(self.database)
+            .saturating_mul(2)
+            .saturating_add(self.reserve)
+    }
+}
+
+pub async fn move_size(
+    home: &std::path::Path,
+    database: &std::path::Path,
+    audit: &PreflightReport,
+) -> Result<MoveSize, String> {
+    let (home, database) = (home.to_path_buf(), database.to_path_buf());
+    let stores: Vec<_> = audit
+        .projects
+        .iter()
+        .filter(|project| project.carried)
+        .map(|project| std::path::PathBuf::from(&project.store_path))
+        .collect();
+    let blobs = if audit.storage_backend == "local" {
+        vec![audit.archive_root.clone(), home.join(blobs::BUCKETS)]
+    } else {
+        Vec::new()
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut copied = jj_job::bytes_under(&blobs)?;
+        for store in &stores {
+            copied = copied.saturating_add(jj_job::stored_bytes(store)?);
+        }
+        Ok(MoveSize {
+            database: std::fs::metadata(&database)
+                .map_err(|error| format!("measure {}: {error}", database.display()))?
+                .len(),
+            copied,
+            reserve: cairn_config::storage::BackupSettings::default().min_free_bytes,
+            clones: cairn_common::cow::probe(&home).is_supported(),
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoredProject {

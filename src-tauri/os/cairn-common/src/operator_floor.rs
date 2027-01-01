@@ -357,6 +357,18 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Restores a snapshot into an empty directory outside live paths",
     ),
     fixed(
+        "installation_move_check",
+        OperatorCredential,
+        Evidence::Any,
+        "Reports what would stop this installation from moving to another machine; it names credentials and never reads out their values",
+    ),
+    fixed(
+        "installation_move_begin",
+        OperatorCredential,
+        Evidence::Any,
+        "Pauses this installation for a move; nothing leaves the machine, the operator can abandon it, and releasing the data key is approved separately",
+    ),
+    fixed(
         "installation_move_export",
         OperatorCredential,
         Evidence::Any,

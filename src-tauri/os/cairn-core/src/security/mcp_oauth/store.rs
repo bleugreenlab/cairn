@@ -347,6 +347,7 @@ pub fn delete(server: &str) -> Result<(), String> {
 
 fn remove_under_lease(server: &str) -> Result<(LoginLease, Removed), String> {
     let lease = LoginLease::of(server)?;
+    lease.refuse_while_moving()?;
     let removed = remove(server)?;
     lease.forget_unsaved();
     Ok((lease, removed))
@@ -808,6 +809,14 @@ pub async fn reject(server: &str, presented: Option<&str>, may_refresh: bool) ->
     })
     .await
     .unwrap_or_else(|_| Rejection::Unavailable(RENEWAL_STOPPED.to_string()))
+}
+
+// WHY: a renewal after a rejected token can be lost while the stored token still looks valid, so this
+// treats the stored token as rejected instead of waiting for it to expire.
+pub(crate) async fn renew_now(server: &str) {
+    if let Current::Auth(auth, _) = read_current(server) {
+        reject(server, Some(&auth.access_token), true).await;
+    }
 }
 
 async fn reject_under_lease(
@@ -1313,6 +1322,7 @@ mod tests {
             reservation: Reservation::NotOwed,
             build_id: None,
             export: None,
+            choices: Default::default(),
         });
     }
 
@@ -1407,6 +1417,50 @@ mod tests {
         assert_eq!(status("lost-reply").state, "needs_auth");
         go_quiet();
         drain(Duration::ZERO).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retry_settles_a_doubtful_renewal_of_any_login_even_before_its_token_expires() {
+        use crate::config::secrets::credential_key;
+        use crate::security::mcp_oauth::retry_unsaved_renewals;
+
+        open_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            cairn_core_base::storage::LocalDb::open_migrated_for_test(dir.path().join("p.db"))
+                .await
+                .unwrap(),
+        );
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES('p-1','w','One','one','/one',1,1);",
+        )
+        .await
+        .unwrap();
+        crate::security::broker::slot::install(db);
+
+        let ours = credential_key("linear", Some(std::path::Path::new("/one")));
+        let (saved, lost) = (Issuer::start(9).await, Issuer::start(9).await);
+        for (server, issuer) in [("linear", &saved), (ours.as_str(), &lost)] {
+            let mut login = issuer.login();
+            login.expires_at = Some(chrono::Utc::now().timestamp() + 3600);
+            save(server, &login).unwrap();
+            drop(LoginLease::of(server).unwrap().begin_spend().unwrap());
+        }
+        *lost.current.lock().unwrap() = "refresh-that-never-arrived".into();
+        assert_eq!(unsaved().len(), 2);
+
+        assert_eq!(retry_unsaved_renewals().await, Ok(Vec::new()));
+        assert_eq!(load("linear").unwrap().unwrap().access_token, "access-1");
+        assert_eq!(status(&ours).state, "needs_auth");
+        assert_eq!((saved.counts(), lost.counts()), ((1, 0), (0, 1)));
+
+        lost.lose_replies.store(true, Ordering::SeqCst);
+        save(&ours, &lost.login()).unwrap();
+        drop(LoginLease::of(&ours).unwrap().begin_spend().unwrap());
+        let still = retry_unsaved_renewals().await.unwrap();
+        assert_eq!(still, ["linear (project p-1)"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

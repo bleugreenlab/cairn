@@ -50,7 +50,11 @@ pub struct DbManifest {
     pub sha256_compressed: String,
     pub object_key: String,
     pub files: Vec<String>,
-    pub verify: DbVerifySummary,
+    // WHY: absent when the object is the database file itself, which is hashed and never read row by row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<DbVerifySummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_file: bool,
     pub archive: ArchiveLocation,
 }
 
@@ -168,6 +172,8 @@ pub struct MoveManifest {
     pub projects: Vec<MovedProject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_accounts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blobs: Option<IndexObject>,
 }
@@ -295,11 +301,12 @@ mod tests {
             sha256_compressed: "c".into(),
             object_key: "backups/db/instance/x/cairn-db.tar.zst".into(),
             files: vec!["cairn.db".into()],
-            verify: DbVerifySummary {
+            verify: Some(DbVerifySummary {
                 tables: 1,
                 rows: 2,
                 digest: "d".into(),
-            },
+            }),
+            plain_file: false,
             archive: ArchiveLocation {
                 backend: "local".into(),
                 bucket: None,

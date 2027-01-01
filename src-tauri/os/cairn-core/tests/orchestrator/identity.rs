@@ -270,6 +270,51 @@ fn usage_window(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_codex_sign_in_that_ends_after_the_pause_stores_nothing() {
+    use cairn_common::installation_move::{
+        write_record, MovePhase, MoveRecord, Reservation, RECORD_VERSION,
+    };
+    use cairn_models::subscription::SignInTarget;
+
+    let orch = test_orchestrator().await;
+    let sign_in = |account: &str, target: &SignInTarget| {
+        orch.record_codex_sign_in(
+            codex_auth_json(account, "one@example.com", "refresh-one"),
+            None,
+            target,
+        )
+    };
+    let held = sign_in("acct-one", &SignInTarget::New).unwrap();
+    let listed = orch.config_dir.join("provider-accounts.yaml");
+    let before = std::fs::read(&listed).unwrap();
+    let quiet = MoveRecord {
+        version: RECORD_VERSION,
+        destination: None,
+        move_id: "move-1".into(),
+        since_ms: 1,
+        state: MovePhase::Quiet {
+            reservation: Reservation::Owed,
+            build_id: None,
+            export: None,
+            choices: Default::default(),
+        },
+    };
+    write_record(&orch.config_dir, &quiet).unwrap();
+    for (account, target) in [
+        ("acct-two", SignInTarget::New),
+        ("acct-one", SignInTarget::Account(held.id)),
+    ] {
+        let refused = sign_in(account, &target).unwrap_err();
+        assert!(
+            refused.message.contains("moves to another machine"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(std::fs::read(&listed).unwrap(), before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn adding_accounts_preserves_each_persisted_profile() {
     let orch = test_orchestrator().await;
     let first = orch

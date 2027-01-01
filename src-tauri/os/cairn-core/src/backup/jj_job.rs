@@ -125,6 +125,26 @@ fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::R
     walk_filtered(root, base, out, None, &|_, _| true)
 }
 
+// WHY: only an estimate. The installation still runs while it is made, so a file that disappears in
+// between counts as nothing.
+pub(super) fn bytes_under(roots: &[PathBuf]) -> Result<u64, String> {
+    let mut files = Vec::new();
+    for root in roots {
+        walk(root, "", &mut files)
+            .map_err(|error| format!("measure {}: {error}", root.display()))?;
+    }
+    Ok(files
+        .iter()
+        .filter_map(|(_, path)| std::fs::symlink_metadata(path).ok())
+        .map(|meta| meta.len())
+        .sum())
+}
+
+pub(super) fn stored_bytes(store: &Path) -> Result<u64, String> {
+    let layout = StoreLayout::resolve(store)?;
+    bytes_under(&[layout.store.join(".jj/repo"), layout.git.join("objects")])
+}
+
 fn walk_filtered(
     root: &Path,
     base: &str,

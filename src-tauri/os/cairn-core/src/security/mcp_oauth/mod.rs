@@ -1,7 +1,7 @@
 pub(crate) mod login_lease;
 pub mod store;
 
-pub use login_lease::drain_renewals;
+pub use login_lease::{drain_renewals, retry_unsaved_renewals};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

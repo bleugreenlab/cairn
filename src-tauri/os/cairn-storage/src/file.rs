@@ -397,6 +397,10 @@ fn walk(
 
 #[async_trait]
 impl BlobBackend for FileBackend {
+    fn local_path(&self, key: &str) -> Option<PathBuf> {
+        self.path(key).ok()
+    }
+
     async fn head(&self, key: &str) -> Result<Option<BlobMeta>, StorageError> {
         let path = self.path(key)?;
         match tokio::fs::metadata(&path).await {

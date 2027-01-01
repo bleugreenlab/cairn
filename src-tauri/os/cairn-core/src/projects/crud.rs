@@ -515,6 +515,25 @@ pub async fn set_default_branch_db(
     Ok(())
 }
 
+pub(crate) async fn open_workspace_branches(
+    db: &LocalDb,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    db.query_all(
+        format!(
+            "SELECT source_branch, head_sha FROM merge_requests
+             WHERE project_id = 'workspace' AND status NOT IN ('merged', 'closed')
+             UNION SELECT DISTINCT j.branch, NULL FROM jobs j
+             WHERE j.project_id = 'workspace' AND TRIM(COALESCE(j.branch, '')) <> ''
+               AND {}",
+            cairn_db::db_records::LIVE_JOB_PREDICATE
+        ),
+        (),
+        |row| Ok((row.text(0)?, row.opt_text(1)?)),
+    )
+    .await
+    .map_err(|error| format!("read durable workspace heads: {error}"))
+}
+
 pub async fn bootstrap_local_workspace(
     orch: &crate::orchestrator::Orchestrator,
 ) -> Result<(), String> {
@@ -562,21 +581,7 @@ pub async fn bootstrap_local_workspace(
             orch.jj_binary_path.clone(),
             &orch.config_dir,
         );
-        let durable_heads = db
-            .query_all(
-                format!(
-                    "SELECT source_branch, head_sha FROM merge_requests
-                     WHERE project_id = 'workspace' AND status NOT IN ('merged', 'closed')
-                     UNION SELECT DISTINCT j.branch, NULL FROM jobs j
-                     WHERE j.project_id = 'workspace' AND TRIM(COALESCE(j.branch, '')) <> ''
-                       AND {}",
-                    cairn_db::db_records::LIVE_JOB_PREDICATE
-                ),
-                (),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .map_err(|error| format!("read durable workspace heads: {error}"))?;
+        let durable_heads = open_workspace_branches(db).await?;
         cairn_vcs::jj::bootstrap_workspace_store(&jj, &store, backing, default, &durable_heads)
             .await
     }

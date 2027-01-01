@@ -338,6 +338,7 @@ mod tests {
             },
             projects,
             settings_yaml: None,
+            provider_accounts: None,
             blobs: None,
         }
     }

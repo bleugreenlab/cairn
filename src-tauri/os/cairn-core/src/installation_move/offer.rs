@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use cairn_common::installation_move::BoxOffer;
 use cairn_secret_store::custody::KeyCustody;
-use cairn_secret_store::handoff::RecipientKey;
 #[cfg(unix)]
 use cairn_secret_store::handoff::RecipientKeyFile;
+use cairn_secret_store::handoff::{held_key_id, RecipientKey};
 
 #[cfg(not(unix))]
 pub(super) const UNSUPPORTED: &str = "an installation can move only to a Linux or macOS machine";
@@ -106,4 +106,24 @@ pub fn destroy_recipient_key_named(_fingerprint: &str) -> Result<(), String> {
 
 pub fn data_key_custody() -> Result<Arc<dyn KeyCustody>, String> {
     cairn_secret_store::custody::for_platform(cairn_common::paths::env_str())
+}
+
+// WHY: `install` refuses such a key too, but by then the other machine has released its own. The key
+// belongs to the account, not to one home, so it stays when a home is moved aside.
+pub fn refuse_data_key_other_than(
+    custody: &dyn KeyCustody,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let found = match held_key_id(custody) {
+        Ok(None) => return Ok(()),
+        Ok(held) if expected.is_some() && held.as_deref() == expected => return Ok(()),
+        Ok(Some(_)) => {
+            "This machine already holds the data key of another Cairn installation".to_string()
+        }
+        Err(reason) => format!("This machine's data key cannot be read: {reason}"),
+    };
+    Err(format!(
+        "{found}. It is {}. Move it aside, then try again. Don't delete it: the secrets it protects cannot be opened without it",
+        custody.describe()
+    ))
 }

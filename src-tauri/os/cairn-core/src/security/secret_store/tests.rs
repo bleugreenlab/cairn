@@ -630,3 +630,33 @@ fn a_locked_key_offers_another_try_and_ages_out_once_released() {
     assert_eq!(hold_for(&released, 300).unwrap().override_label, None);
     assert!(hold_for(&released, 201 + RECENT_WINDOW_SECS).is_none());
 }
+
+#[test]
+fn a_credential_stops_a_move_only_while_it_may_still_be_waiting() {
+    use cairn_secret_store::{Outstanding, OutstandingState};
+
+    let entry = |label: Option<&str>, state| Outstanding {
+        source: "an old place",
+        label: label.map(str::to_string),
+        state,
+    };
+    let left = super::sort_credentials(vec![
+        entry(None, OutstandingState::Unlisted(None)),
+        entry(None, OutstandingState::Unlisted(Some("locked".into()))),
+        entry(Some("waits"), OutstandingState::Waiting),
+        entry(Some("denied"), OutstandingState::Failed("denied".into())),
+        entry(Some("again"), OutstandingState::NeedsReentry("not text")),
+        entry(Some("copied"), OutstandingState::OriginalRemains(None)),
+    ]);
+    assert_eq!(
+        left.waiting,
+        [
+            "everything in an old place",
+            "everything in an old place (locked)",
+            "waits",
+            "denied (denied)",
+        ]
+    );
+    assert_eq!(left.enter_again, ["again"]);
+    assert_eq!(left.originals, ["copied"]);
+}

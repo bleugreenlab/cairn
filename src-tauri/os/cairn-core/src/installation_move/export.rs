@@ -106,11 +106,21 @@ pub use cairn_common::installation_move::copy_folder as folder;
 pub(super) const NOT_QUIET: &str =
     "This installation is not quiet for a move, so there is nothing to export or approve";
 
-fn moving(orch: &Orchestrator) -> Result<String, String> {
+fn moving(orch: &Orchestrator) -> Result<(String, PreflightRequest), String> {
     if !orch.quiesce.is_moving() {
         return Err(NOT_QUIET.into());
     }
-    exportable(&orch.config_dir).map(|record| record.move_id)
+    let record = exportable(&orch.config_dir)?;
+    match record.state {
+        MovePhase::Quiet { choices, .. } => Ok((
+            record.move_id,
+            PreflightRequest {
+                leave_behind: choices.leave_behind,
+                archive_path_chosen: choices.archive_path_chosen,
+            },
+        )),
+        _ => Err(NOT_QUIET.into()),
+    }
 }
 
 fn exportable(home: &Path) -> Result<MoveRecord, String> {
@@ -247,6 +257,10 @@ async fn run(
     request: PreflightRequest,
     cancel: watch::Receiver<bool>,
 ) -> Result<Exported, String> {
+    // WHY: asked again here, because a stop right after the record was written starts quiet without
+    // having waited for any login.
+    super::begin::settle_logins(&orch).await?;
+    super::begin::refuse_left_in_cli_homes(&orch).await?;
     let home = orch.config_dir.clone();
     let _held_until_copied =
         blocking(move || cairn_common::started_programs::wait_until_ended(&home, LEFTOVER_WAIT))
@@ -277,8 +291,8 @@ async fn run(
     exported
 }
 
-pub fn start(orch: &Orchestrator, request: PreflightRequest) -> Result<ExportStatus, String> {
-    let move_id = moving(orch)?;
+pub fn start(orch: &Orchestrator) -> Result<ExportStatus, String> {
+    let (move_id, request) = moving(orch)?;
     let exports = &orch.backups.move_exports;
     let started = {
         let mut newest = exports.newest.lock().unwrap();

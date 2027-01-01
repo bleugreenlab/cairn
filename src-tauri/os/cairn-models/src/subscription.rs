@@ -90,6 +90,9 @@ pub trait Subscriptions: Send + Sync {
         .map_err(|error| error.to_string())?;
         publish()
     }
+    fn settle_cli_logins(&self, _host: &dyn ModelHost, _take_over: bool) -> Result<(), String> {
+        Err("this build cannot show that no sign-in is left in a CLI home".into())
+    }
     // WHY: callers release before removing the account row, because revoking the
     // refresh token needs the credential the row removal deletes.
     fn release_claude_home(&self, host: &dyn ModelHost, account_id: &str) -> Result<(), String>;
@@ -180,6 +183,18 @@ fn unsupported_usage(provider: RoutedProvider) -> ProviderUsageSnapshot {
 }
 
 impl Subscriptions for Unsubscribed {
+    fn settle_cli_logins(&self, _host: &dyn ModelHost, _take_over: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn drain_renewals(
+        &self,
+        _host: &dyn ModelHost,
+        _wait: std::time::Duration,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn claude_home(&self, _host: &dyn ModelHost, _account_id: &str) -> Option<PathBuf> {
         None
     }

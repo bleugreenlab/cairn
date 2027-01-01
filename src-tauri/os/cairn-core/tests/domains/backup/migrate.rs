@@ -21,7 +21,9 @@ use cairn_storage::testing::MockS3;
 use cairn_vcs::jj::testing::{git, git_stdout, init_project};
 use tokio::sync::watch;
 
-use super::tests::{context, cow_supported, destination, orchestrator, settings};
+use super::tests::{
+    context, cow_supported, destination, holds_a_value, orchestrator, orchestrator_on, settings,
+};
 
 struct Source {
     orch: Orchestrator,
@@ -248,6 +250,8 @@ async fn a_local_home_moves_to_new_paths_and_a_failed_restore_leaves_nothing() {
     )
     .unwrap();
     std::fs::write(source.home.join("credentials.yaml"), "secret").unwrap();
+    let accounts = "version: 3\naccounts:\n- id: acc_1\n";
+    std::fs::write(source.home.join("provider-accounts.yaml"), accounts).unwrap();
     let archived = b"archived history".to_vec();
     FileContentStore::open(source.home.join("archive"))
         .put(&content_hash(&archived), &archived)
@@ -285,6 +289,11 @@ async fn a_local_home_moves_to_new_paths_and_a_failed_restore_leaves_nothing() {
         .await
         .unwrap();
     assert_eq!(audit.blockers().count(), 0, "{:?}", audit.findings);
+    let size = move_size(&source.home, ctx.db.path(), &audit)
+        .await
+        .unwrap();
+    assert!(size.copied > (small.len() + large.len() + archived.len()) as u64);
+    assert!(size.database > 0 && size.clones);
     for code in [
         FindingCode::UncommittedFiles,
         FindingCode::LocalRemote,
@@ -300,9 +309,42 @@ async fn a_local_home_moves_to_new_paths_and_a_failed_restore_leaves_nothing() {
         );
     }
 
+    let unfinished = source.home.join("provider-migration.yaml");
+    std::fs::write(&unfinished, "").unwrap();
+    let refused = export(&ctx, None, &request, &secret_store())
+        .await
+        .unwrap_err();
+    assert!(refused.contains("provider sign-ins"), "{refused}");
+    std::fs::remove_file(&unfinished).unwrap();
+
     let manifest = export(&ctx, None, &request, &secret_store()).await.unwrap();
     let from = ctx.source();
     let move_id = manifest.snapshot_id.clone();
+    let sent = bundle.join(format!(
+        "backups/db/{}/{}/cairn.db",
+        manifest.instance_id, manifest.db_snapshot.snapshot_id
+    ));
+    assert!(sent.is_file(), "the database travels as its own file");
+    let refused = cairn_core::backup::BackupJob::verify(
+        &cairn_core::backup::db_job::DbJob,
+        &ctx,
+        "cairn.db",
+        manifest.db_snapshot.snapshot_id.as_str(),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("made for a move"), "{refused}");
+
+    let whole = std::fs::read(&sent).unwrap();
+    let mut cut = whole.clone();
+    cut[whole.len() / 2] ^= 0xff;
+    std::fs::write(&sent, cut).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let nothing = target(elsewhere.path(), &source.jj);
+    let refused = restore(&from, &move_id, &nothing).await.unwrap_err();
+    assert!(refused.contains("not the one that was sent"), "{refused}");
+    assert_untouched(&nothing);
+    std::fs::write(&sent, whole).unwrap();
 
     let interrupted = tempfile::tempdir().unwrap();
     let place = target(interrupted.path(), &source.jj);
@@ -353,6 +395,18 @@ async fn a_local_home_moves_to_new_paths_and_a_failed_restore_leaves_nothing() {
         .unwrap()
         .contains("0.0.0.0:8090"));
     assert!(!place.home.join("credentials.yaml").exists());
+    let listed = place.home.join("provider-accounts.yaml");
+    assert_eq!(std::fs::read_to_string(&listed).unwrap(), accounts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&listed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    std::fs::write(&listed, "version: 3\n").unwrap();
+    let changed = verify(&from, &move_id, &place).await.unwrap_err();
+    assert!(changed.contains("provider accounts"), "{changed}");
+    std::fs::write(&listed, accounts).unwrap();
     verify(&from, &move_id, &place).await.unwrap();
 
     let live = restore(&from, &move_id, &place).await.unwrap_err();
@@ -740,12 +794,13 @@ async fn a_quiet_installation_exports_itself_once_its_access_is_reserved() {
                     reservation,
                     build_id: None,
                     export: None,
+                    choices: Default::default(),
                 },
             },
         )
         .unwrap();
     };
-    let start = || moving::start(&source.orch, PreflightRequest::default());
+    let start = || moving::start(&source.orch);
     let settled = || async {
         for _ in 0..1800 {
             let status = source.orch.backups.move_exports.status().unwrap();
@@ -778,6 +833,7 @@ async fn a_quiet_installation_exports_itself_once_its_access_is_reserved() {
     assert!(start().unwrap_err().contains("Reserve this Mac's access"));
     assert_eq!(source.orch.backups.move_exports.status(), None);
     quiet(Reservation::Reserved);
+    quiet_store(&source.home);
 
     std::fs::write(source.home.join("secrets.sealed"), "sealed").unwrap();
     let before = entries(&source.home);
@@ -978,13 +1034,339 @@ fn send(from: &Path, to: &Path) {
     assert!(sent.success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn leaving_cairns_own_repository_behind_warns_of_open_work_that_cannot_go_on() {
+    use cairn_core::projects::crud::bootstrap_local_workspace;
+
+    let Some(source) = source().await else {
+        return;
+    };
+    let db = &source.orch.db.local;
+    db.execute_script("DELETE FROM projects WHERE id IN ('home', 'workspace')")
+        .await
+        .unwrap();
+    add_project(db, "workspace", &source.home, false, true).await;
+    db.execute_script("UPDATE projects SET default_branch = 'main' WHERE id = 'workspace'")
+        .await
+        .unwrap();
+    let request = PreflightRequest {
+        leave_behind: ["workspace".to_string()].into(),
+        ..Default::default()
+    };
+    let warned = || async {
+        let audit = preflight(db, &source.home, None, &request).await.unwrap();
+        assert_eq!(audit.blockers().count(), 0, "{:?}", audit.findings);
+        audit.findings.iter().any(|finding| {
+            finding.code == FindingCode::LeftBehind
+                && finding
+                    .detail
+                    .contains("no agent can start in this project")
+        })
+    };
+    assert!(!warned().await, "nothing is open");
+    db.execute_script(
+        "INSERT INTO jobs (id, project_id, status, branch, created_at, updated_at)
+         VALUES ('open', 'workspace', 'running', 'agent/ws-1', 1, 1)",
+    )
+    .await
+    .unwrap();
+    assert!(warned().await);
+
+    let transfer = tempfile::tempdir().unwrap();
+    let bundle = transfer.path().canonicalize().unwrap();
+    let mut folder = destination();
+    folder.target = DestinationTarget::Directory {
+        path: bundle.to_string_lossy().into_owned(),
+    };
+    let (_cancel, cancelled) = watch::channel(false);
+    let backend = Arc::new(FileBackend::confined(bundle));
+    let ctx = JobContext::with_backend(&source.orch, backend, &folder, cancelled)
+        .await
+        .unwrap();
+    let manifest = export(&ctx, None, &request, &secret_store()).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let place = target(root.path(), &source.jj);
+    restore(&ctx.source(), &manifest.snapshot_id, &place)
+        .await
+        .unwrap();
+    assert!(!place.home.join(".git").exists());
+
+    let arrived = LocalDb::open_unsynced_for_test(place.home.join("cairn.db"))
+        .await
+        .unwrap();
+    let moved = orchestrator_on(arrived, &place.home, Some(&source.jj));
+    let refusal = bootstrap_local_workspace(&moved).await.unwrap_err();
+    assert!(
+        refusal.contains("backing repository is missing"),
+        "{refusal}"
+    );
+    moved
+        .db
+        .local
+        .execute_script("UPDATE jobs SET status = 'complete' WHERE id = 'open'")
+        .await
+        .unwrap();
+    bootstrap_local_workspace(&moved).await.unwrap();
+}
+
 #[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_pause_that_fails_puts_the_record_back_and_stops_no_work() {
+    use cairn_common::identity::VerificationMethod;
+    use cairn_common::installation_move::{
+        read_record, write_record, ExportChoices, MovePhase, MoveRecord, Reservation,
+        SshDestination, RECORD_VERSION,
+    };
+    use cairn_core::installation_move::begin::{begin, BeginRequest};
+    use cairn_core::installation_move::BuildIdentity;
+    use cairn_core::security::secret_store;
+    use cairn_core::security::security_key_acts::{
+        test_mac_key::{desktop_operator, TestMacKey},
+        DESKTOP_OPERATOR_CREDENTIAL_REF,
+    };
+    use cairn_db::storage::security_keys::SecurityKeyScope;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = secret_store::open_for_test();
+    secret_store::backend()
+        .unwrap()
+        .ensure_group("paused")
+        .unwrap();
+    let Some(source) = source().await else {
+        return;
+    };
+    let orch = &source.orch;
+    let build = |commit| BuildIdentity::of("1.0.0", commit);
+    let destination = SshDestination {
+        target: "cairn@halo".into(),
+        port: None,
+    };
+    let choices = ExportChoices {
+        leave_behind: ["app".to_string()].into(),
+        archive_path_chosen: false,
+    };
+    let request = || BeginRequest {
+        destination: destination.clone(),
+        choices: choices.clone(),
+    };
+    let asked = AtomicBool::new(false);
+    let refuses_to_stop = || async {
+        asked.store(true, Ordering::SeqCst);
+        Err("an agent did not stop".to_string())
+    };
+    let state = || {
+        read_record(&source.home)
+            .unwrap()
+            .map(|record| record.state)
+    };
+
+    let refusal = begin(orch, request(), build(None), "build", refuses_to_stop())
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("no approval key"), "{refusal}");
+    assert!(refusal.contains("which commit"), "{refusal}");
+    assert_eq!(state(), None);
+
+    let installation = orch.anon_device_manager.device_id();
+    let scope = SecurityKeyScope::new(&installation, DESKTOP_OPERATOR_CREDENTIAL_REF).unwrap();
+    let owner = desktop_operator(&installation, VerificationMethod::DeviceOwnerAuthentication);
+    TestMacKey::new(32)
+        .enroll(&orch.db.local, &scope, &owner)
+        .await;
+    let begin = |stop| begin(orch, request(), build(Some("commit")), "build", stop);
+    let refusal = begin(refuses_to_stop()).await.unwrap_err();
+    assert!(refusal.contains("renewals are not stopped"), "{refusal}");
+    assert_eq!(state(), None, "an unsettled login takes the record back");
+    assert!(!asked.load(Ordering::SeqCst), "no work was stopped");
+
+    let record = |state| MoveRecord {
+        version: RECORD_VERSION,
+        destination: None,
+        move_id: "earlier".into(),
+        since_ms: 1,
+        state,
+    };
+    let quiet = MovePhase::Quiet {
+        reservation: Reservation::Owed,
+        build_id: None,
+        export: None,
+        choices: Default::default(),
+    };
+    write_record(store.path().parent().unwrap(), &record(quiet)).unwrap();
+    write_record(&source.home, &record(MovePhase::Abandoned)).unwrap();
+    let refusal = begin(refuses_to_stop()).await.unwrap_err();
+    assert_eq!(refusal, "an agent did not stop");
+    assert_eq!(state(), Some(MovePhase::Abandoned));
+    assert!(!orch.quiesce.is_closed());
+
+    let stops = async { Ok(orch.quiesce.close().unwrap()) };
+    let move_id = cairn_core::installation_move::begin::begin(
+        orch,
+        request(),
+        build(Some("commit")),
+        "build",
+        stops,
+    )
+    .await
+    .unwrap();
+    let paused = read_record(&source.home).unwrap().unwrap();
+    assert_eq!(paused.move_id, move_id);
+    assert_eq!(paused.destination, Some(destination));
+    assert_eq!(
+        paused.state,
+        MovePhase::Quiet {
+            reservation: Reservation::Owed,
+            build_id: Some("build".into()),
+            export: None,
+            choices,
+        }
+    );
+    assert!(
+        orch.quiesce.is_sealed(),
+        "nothing starts before the restart"
+    );
+}
+
+const ANTIGRAVITY: &str = "acc_agy";
+
+fn add_every_kind_of_account(orch: &Orchestrator) {
+    use cairn_core::credentials::{AccountOverrides, ApiProvider, ProviderAuth};
+
+    let claude = serde_json::json!({
+        "accessToken": "at-1", "refreshToken": "rt-1", "expiresAt": 4_102_444_800_000_i64,
+    });
+    let codex = serde_json::json!({ "auth_mode": "chatgpt", "tokens": {
+        "id_token": "id", "access_token": "at", "refresh_token": "rt", "account_id": "one",
+    } });
+    for (provider, label, auth) in [
+        (
+            ApiProvider::Anthropic,
+            "claude",
+            ProviderAuth::ClaudeProfile {
+                oauth: Some(claude.to_string()),
+            },
+        ),
+        (
+            ApiProvider::OpenAI,
+            "codex",
+            ProviderAuth::OAuthToken {
+                value: codex.to_string(),
+            },
+        ),
+        (
+            ApiProvider::OpenRouter,
+            "key",
+            ProviderAuth::ApiKey {
+                value: "sk-moved".into(),
+            },
+        ),
+    ] {
+        orch.add_account(provider, label.into(), auth, None)
+            .unwrap();
+    }
+    orch.add_git_identity("lab".into(), "Lab".into(), "lab@example.com".into())
+        .unwrap();
+    orch.edit_provider_metadata(|metadata| {
+        let mut away = metadata.store.accounts[0].clone();
+        away.id = ANTIGRAVITY.into();
+        away.api_provider = ApiProvider::Agy;
+        away.auth = ProviderAuth::AgyProfile {
+            host_id: "the machine it was signed in on".into(),
+        };
+        let chosen = metadata.store.accounts[0].id.clone();
+        metadata.store.accounts.push(away);
+        metadata.store.project_overrides.insert(
+            "app".into(),
+            AccountOverrides {
+                anthropic_account_id: Some(chosen),
+                ..Default::default()
+            },
+        );
+        Ok(((), true))
+    })
+    .unwrap();
+}
+
+fn assert_accounts_arrived(
+    from: &Orchestrator,
+    home: &Path,
+    opened: &cairn_secret_store::SealedFileStore,
+) {
+    use cairn_core::credentials::store::{
+        read_provider_metadata, restore_provider_marker, update_provider_metadata,
+    };
+    use cairn_core::credentials::RoutedProvider;
+
+    assert!(
+        !home.join("credentials.yaml").exists(),
+        "a waiting home gets no marker"
+    );
+    let kept = from.provider_metadata().unwrap().unwrap();
+    let moved = read_provider_metadata(home).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&moved).unwrap(),
+        serde_json::to_value(&kept).unwrap()
+    );
+    assert_eq!(moved.accounts.len(), 4);
+    assert!(moved.git_identities.iter().any(|git| git.name == "Lab"));
+    assert!(moved.project_overrides.contains_key("app"));
+    let mut readable = 0;
+    for account in &moved.accounts {
+        let _ = account.auth.clone().try_map_secrets(|_, slot| {
+            assert!(
+                holds_a_value(opened, &slot),
+                "{} is unreadable there",
+                account.label
+            );
+            readable += 1;
+            Ok::<_, std::convert::Infallible>(())
+        });
+    }
+    assert_eq!(readable, 3, "Claude, Codex and the API key");
+
+    let started = tempfile::tempdir().unwrap();
+    let listed = "provider-accounts.yaml";
+    std::fs::copy(home.join(listed), started.path().join(listed)).unwrap();
+    assert!(restore_provider_marker(started.path()).unwrap());
+    let marker = std::fs::read_to_string(started.path().join("credentials.yaml")).unwrap();
+    assert_eq!(marker.trim(), "version: 3");
+    let away = moved.accounts.iter().find(|a| a.id == ANTIGRAVITY).unwrap();
+    assert!(away.signed_in_elsewhere());
+    assert!(!moved.routed_account_is_available(RoutedProvider::Agy, None, ANTIGRAVITY, None, 1));
+    update_provider_metadata(
+        started.path(),
+        || Err("the list is already there".into()),
+        |metadata| {
+            metadata.store.git_identities.clear();
+            Ok(((), true))
+        },
+    )
+    .unwrap();
+    let saved = read_provider_metadata(started.path()).unwrap().unwrap();
+    assert!(saved.accounts.iter().any(|a| a.id == ANTIGRAVITY));
+    assert_eq!(saved.accounts.len(), 4);
+}
+
+// WHY: a test process keeps its secret store in a home of its own, and the logins there are drained
+// against that home's record.
+fn quiet_store(home: &Path) {
+    use cairn_common::installation_move::{read_record, write_record};
+
+    let store = cairn_core::security::secret_store::open_for_test().path();
+    let record = read_record(home).unwrap().expect("a quiet home");
+    write_record(store.parent().unwrap(), &record).unwrap();
+}
+
 async fn exported(source: &Source) -> cairn_core::installation_move::export::Exported {
     use cairn_core::installation_move::export::{start, ExportState};
 
+    quiet_store(&source.home);
+
     source.orch.quiesce.seal_as_moving();
     drop(cairn_common::started_programs::mark(&source.home).unwrap());
-    start(&source.orch, PreflightRequest::default()).unwrap();
+    start(&source.orch).unwrap();
     loop {
         let status = source.orch.backups.move_exports.status().unwrap();
         if status.state != ExportState::Running {
@@ -1017,6 +1399,7 @@ async fn clearing_a_waiting_home_takes_only_what_the_move_placed_and_can_be_fini
         return;
     };
     hold_a_commit(&source).await;
+    std::fs::write(source.home.join("provider-accounts.yaml"), "version: 3\n").unwrap();
     let archived = b"archived history".to_vec();
     FileContentStore::open(source.home.join("archive"))
         .put(&content_hash(&archived), &archived)
@@ -1033,6 +1416,7 @@ async fn clearing_a_waiting_home_takes_only_what_the_move_placed_and_can_be_fini
         reservation: Reservation::Reserved,
         build_id: None,
         export: None,
+        choices: Default::default(),
     };
     write_record(&source.home, &record(quiet)).unwrap();
     let first = exported(&source).await;
@@ -1272,6 +1656,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
     let mac = TestMacKey::new(31);
     let owner = desktop_operator(&installation, VerificationMethod::DeviceOwnerAuthentication);
     mac.enroll(live, &scope, &owner).await;
+    add_every_kind_of_account(&source.orch);
 
     let record = |state| MoveRecord {
         version: RECORD_VERSION,
@@ -1284,6 +1669,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
         reservation: Reservation::Reserved,
         build_id: None,
         export: None,
+        choices: Default::default(),
     };
     write_record(&source.home, &record(quiet)).unwrap();
     let exported = exported(&source).await;
@@ -1380,7 +1766,9 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
     let soon = now_ms() + 3_000;
     let expiring = approve_until(soon).await;
     let build = BuildIdentity::of("1.0.0", Some("commit"));
-    let refusal = target::confirm(&home, &expiring, &build).await.unwrap_err();
+    let held_there = MemoryCustody::new();
+    let confirm = |approval| target::confirm(&home, approval, &build, &held_there);
+    let refusal = confirm(&expiring).await.unwrap_err();
     assert!(refusal.contains("No copy"), "{refusal}");
 
     let restored = restore_here(order.clone()).await.unwrap();
@@ -1407,14 +1795,41 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
     while now_ms() <= soon {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let refusal = target::confirm(&home, &expiring, &build).await.unwrap_err();
+    let refusal = confirm(&expiring).await.unwrap_err();
     assert!(refusal.contains("has passed"), "{refusal}");
     let approval = approve_until(terms.release_by_ms).await;
     assert_eq!(
         approval.terms.snapshot, expiring.terms.snapshot,
         "the same copy is approved again without another export"
     );
-    let confirmation = target::confirm(&home, &approval, &build).await.unwrap();
+    let another = tempfile::tempdir().unwrap();
+    let other_key = Arc::new(MemoryCustody::new());
+    SealedFileStore::open(
+        another.path(),
+        other_key.clone(),
+        std::time::Duration::from_secs(10),
+    )
+    .ensure_group("another installation")
+    .unwrap();
+    let refusal = target::confirm(&home, &approval, &build, other_key.as_ref())
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.contains("another Cairn installation") && refusal.contains("Don't delete it"),
+        "{refusal}"
+    );
+    held_there.set_unavailable(Some("it is damaged"));
+    let refusal = confirm(&approval).await.unwrap_err();
+    assert!(
+        refusal.contains("cannot be read: it is damaged"),
+        "{refusal}"
+    );
+    held_there.set_unavailable(None);
+    assert_eq!(
+        installation_moves::unresolved_release(live).await.unwrap(),
+        None
+    );
+    let confirmation = confirm(&approval).await.unwrap();
     let by = Releasing {
         scope: &scope,
         principal: desktop.principal(),
@@ -1455,11 +1870,12 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
                 reservation: Reservation::Reserved,
                 build_id: None,
                 export: Some(exported.snapshot.clone()),
+                choices: Default::default(),
             }),
         )
         .unwrap();
     };
-    moving::start(&source.orch, PreflightRequest::default()).unwrap();
+    moving::start(&source.orch).unwrap();
     let refusal = release(&source.orch, &by, &build, &request)
         .await
         .err()
@@ -1501,7 +1917,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
     let approval = approve_until(terms.release_by_ms).await;
     let request = ReleaseRequest {
         offer: offer.clone(),
-        confirmation: target::confirm(&home, &approval, &build).await.unwrap(),
+        confirmation: confirm(&approval).await.unwrap(),
     };
     let is_released = || matches!(state(), MovePhase::Released { .. });
     let (released, late) = tokio::join!(release(&source.orch, &by, &build, &request), async {
@@ -1542,7 +1958,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
     let again = release(&source.orch, &by, &build, &request).await;
     assert!(again.is_ok_and(|again| again == install));
     assert_eq!(released_rows().await, 1);
-    assert!(moving::start(&source.orch, PreflightRequest::default()).is_err());
+    assert!(moving::start(&source.orch).is_err());
 
     live.execute("DROP TRIGGER installation_move_events_no_delete", ())
         .await
@@ -1603,9 +2019,16 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
         assert!(!target::is_installed(&home, "move-1").unwrap());
     }
 
+    let before_install = read_record(&home).unwrap().unwrap();
     target::install(&home, install.clone(), custody.as_ref(), &key)
         .await
         .unwrap();
+    let after_install = read_record(&home).unwrap().unwrap();
+    write_record(&home, &before_install).unwrap();
+    target::confirm(&home, &approval, &build, custody.as_ref())
+        .await
+        .expect("a stop after the key was placed keeps the move going");
+    write_record(&home, &after_install).unwrap();
     assert!(target::is_installed(&home, "move-1").unwrap());
     assert!(!target::is_installed(&home, "move-2").unwrap());
     assert_eq!(
@@ -1621,6 +2044,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
     );
     let opened = SealedFileStore::open(&home, custody.clone(), std::time::Duration::from_secs(10));
     assert_eq!(opened.state(), StoreState::Ready);
+    assert_accounts_arrived(&source.orch, &home, &opened);
 
     let db = LocalDb::open_unsynced_for_test(home.join("cairn.db"))
         .await

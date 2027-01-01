@@ -29,12 +29,33 @@ pub(super) async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
     let local = LocalDb::open_migrated_for_test(root.join("cairn.db"))
         .await
         .unwrap();
+    (orchestrator_on(local, &root, jj), root)
+}
+
+#[cfg(test)]
+pub(super) fn holds_a_value(
+    store: &cairn_secret_store::SealedFileStore,
+    slot: &cairn_secret_store::SecretRef,
+) -> bool {
+    use cairn_secret_store::{BrokerKey, SecretBackend as _};
+
+    store
+        .unseal_slot(&BrokerKey::new(), slot)
+        .unwrap()
+        .is_some()
+}
+
+pub(super) fn orchestrator_on(
+    local: LocalDb,
+    root: &std::path::Path,
+    jj: Option<&str>,
+) -> Orchestrator {
     let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db = Arc::new(DbState::new(Arc::new(local), search));
     let mut builder = Orchestrator::builder(
         db,
         Arc::new(TestServicesBuilder::new().build()),
-        root.clone(),
+        root.to_path_buf(),
         cairn_core::surface_testing::surface_ports(),
     );
     if let Some(jj) = jj {
@@ -42,7 +63,7 @@ pub(super) async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
     }
     let orch = builder.build();
     crate::common::unit_test_defaults(&orch);
-    (orch, root)
+    orch
 }
 
 #[tokio::test]

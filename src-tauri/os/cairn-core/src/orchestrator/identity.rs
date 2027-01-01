@@ -852,10 +852,17 @@ impl Orchestrator {
             let _edit = self.account_edit_guard()?;
             let _sign_in_lease = crate::credentials::lease::acquire_credential_lease(
                 &self.config_dir,
-                "openai-sign-in",
+                crate::credentials::CODEX_SIGN_IN_LEASE,
                 crate::credentials::lease::DEFAULT_LEASE_WAIT,
             )
             .map_err(|error| error.to_string())?;
+            // WHY: the browser part can end long after the pause looked for open sign-ins. A pause writes its
+            // record before it takes this lease, so a save is either finished by then or refused here.
+            if let Some(refusal) =
+                cairn_common::installation_move::ordinary_start_refusal(&self.config_dir)
+            {
+                return Err(refusal.into());
+            }
             let (project, held) = destination(self.provider_metadata()?.as_ref())?;
             let fresh = Self::new_account(
                 ApiProvider::OpenAI,

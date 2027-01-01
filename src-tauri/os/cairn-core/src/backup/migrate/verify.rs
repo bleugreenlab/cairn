@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use cairn_common::home_entries::PROVIDER_ACCOUNTS_FILE;
 use cairn_core_base::jj::JjEnv;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_storage::backup::manifest::{GitSummary, MoveManifest};
@@ -153,6 +154,20 @@ async fn check_blobs(plan: &Plan, index: &Index) -> Result<u64, String> {
     Ok(files)
 }
 
+fn check_provider_accounts(plan: &Plan, manifest: &MoveManifest) -> Result<(), String> {
+    let path = plan.home.join(PROVIDER_ACCOUNTS_FILE);
+    let held = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("read {}: {error}", path.display())),
+    };
+    if held == manifest.provider_accounts {
+        Ok(())
+    } else {
+        Err("the list of provider accounts is not the source's".into())
+    }
+}
+
 pub(super) async fn check_all(
     manifest: &MoveManifest,
     parts: &Parts,
@@ -161,6 +176,7 @@ pub(super) async fn check_all(
     database: &Path,
     jj_binary: &str,
 ) -> Result<MoveReport, String> {
+    check_provider_accounts(plan, manifest)?;
     let db = open_store(database).await?;
     check_identity(&db, manifest).await?;
     check_rewritten(&db, plan).await?;

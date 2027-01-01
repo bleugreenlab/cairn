@@ -1983,6 +1983,13 @@ pub mod slot {
         )
     }
 
+    pub(crate) fn checkout_of(project_id: &str) -> Result<Option<String>, String> {
+        let db = authority().ok_or("The project list has not been opened yet")?;
+        cairn_core_base::storage::run_db_blocking(move || async move {
+            cairn_core_base::run_context::project_path(&db, project_id).await
+        })
+    }
+
     #[cfg(not(any(test, feature = "test-utils")))]
     pub(crate) fn endpoint_is_live(endpoint_id: &str) -> Result<bool, String> {
         let db = authority().ok_or("The endpoint list has not been opened yet")?;

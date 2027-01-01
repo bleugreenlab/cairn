@@ -4,7 +4,9 @@ use crate::paths::AGY_HOME_DIR;
 
 const DATABASE: &str = "cairn.db";
 
-pub const LIVE_ENTRIES: [&str; 9] = [
+pub use crate::auth::{PROVIDER_METADATA_FILE as PROVIDER_ACCOUNTS_FILE, PROVIDER_MIGRATION_FILE};
+
+pub const LIVE_ENTRIES: [&str; 10] = [
     DATABASE,
     "cairn.db-wal",
     "cairn.db-log",
@@ -12,6 +14,7 @@ pub const LIVE_ENTRIES: [&str; 9] = [
     "archive",
     "bucket-blobs",
     "settings.yaml",
+    PROVIDER_ACCOUNTS_FILE,
     SECRET_STORE_FILE,
     ".git",
 ];
@@ -41,7 +44,7 @@ pub fn holds_logins(name: &str) -> bool {
     let name = name.as_str();
     CREDENTIAL_FILES.contains(&name)
         || PROVIDER_HOMES.contains(&name)
-        || matches!(name, ENROLLED_CLIENT_DIR | "credentials.yaml")
+        || name == ENROLLED_CLIENT_DIR
         // WHY: a store that a reset or restore set aside, and the database's side files, only add
         // to these names.
         || name.starts_with(SECRET_STORE_FILE)
@@ -66,6 +69,8 @@ mod tests {
             "clients",
             "Codex",
             "credentials.yaml",
+            "Provider-Accounts.yaml",
+            "provider-migration.yaml",
         ] {
             assert!(holds_logins(name) && never_in_a_checkout(name), "{name}");
         }

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -277,6 +278,17 @@ pub enum Reservation {
     Reserved,
 }
 
+// WHY: kept with the move, so an export after a restart leaves behind what the operator chose and
+// nothing else can change it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportChoices {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub leave_behind: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_path_chosen: bool,
+}
+
 // WHY: what the other machine last answered after the key was released. Anything but `Started` still owes
 // it the same packet or a start, which finishing again settles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +329,8 @@ pub enum MovePhase {
         // an approval of an earlier one stops counting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         export: Option<MovedSnapshot>,
+        #[serde(default)]
+        choices: ExportChoices,
     },
     Abandoned,
     Released {
@@ -547,6 +561,7 @@ mod tests {
                     reservation: Reservation::Owed,
                     build_id: None,
                     export: None,
+                    choices: Default::default(),
                 },
                 Some(StartMode::Quiet as fn(MoveRecord) -> StartMode),
             ),
@@ -746,6 +761,7 @@ mod tests {
                     reservation: Reservation::Owed,
                     build_id: None,
                     export: None,
+                    choices: Default::default(),
                 },
                 false,
             ),
