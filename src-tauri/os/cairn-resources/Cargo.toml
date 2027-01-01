@@ -117,5 +117,9 @@ cairn-db = { path = "../cairn-db", features = ["test-utils"] }
 # SCM_RIGHTS, so a run test can hold a command's stdout from outside its tree.
 nix = { version = "0.29", features = ["signal", "socket", "uio"] }
 
+[[example]]
+name = "relevant_replay"
+required-features = ["test-utils"]
+
 [features]
 test-utils = ["cairn-core/test-utils"]

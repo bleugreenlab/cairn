@@ -745,7 +745,8 @@ impl CairnResource {
             | Self::JobTodos { .. }
             | Self::JobSearch { .. }
             | Self::NodeSearches { .. }
-            | Self::HomeFeed { .. } => self.read(),
+            | Self::HomeFeed { .. }
+            | Self::NodeRelevant { .. } => self.read(),
         }
     }
 

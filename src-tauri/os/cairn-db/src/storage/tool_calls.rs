@@ -542,6 +542,22 @@ pub async fn settle_batch(
     Ok(())
 }
 
+const MAX_TOUCHING: usize = 2000;
+
+pub async fn touching(db: &LocalDb, job_id: &str, since_ms: i64) -> DbResult<Vec<ToolCall>> {
+    db.query_all(
+        format!(
+            "SELECT {COLUMNS} FROM tool_calls \
+             WHERE job_id = ?1 AND +received_ms >= ?2 AND +verb IN ('read', 'write') \
+               AND +status NOT IN ('refused', 'failed') \
+             ORDER BY number DESC LIMIT {MAX_TOUCHING}"
+        ),
+        (job_id.to_string(), since_ms),
+        decode,
+    )
+    .await
+}
+
 pub async fn running(db: &LocalDb, job_id: &str) -> DbResult<Vec<ToolCall>> {
     db.query_all(
         format!(

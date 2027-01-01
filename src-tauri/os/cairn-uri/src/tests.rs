@@ -441,6 +441,60 @@ fn parses_and_builds_the_home_feed() {
 }
 
 #[test]
+fn every_home_addresses_what_is_relevant() {
+    let node = CairnResource::NodeRelevant {
+        project: "cairn".to_string(),
+        number: 42,
+        exec_seq: 2,
+        node_id: "builder".to_string(),
+        task_name: None,
+    };
+    assert_eq!(
+        parse_uri("cairn://p/cairn/42/2/builder/relevant"),
+        Some(node.clone())
+    );
+    assert_eq!(node.to_uri(), "cairn://p/cairn/42/2/builder/relevant");
+    assert_eq!(node.kind(), ResourceKind::NodeRelevant);
+
+    let task = CairnResource::NodeRelevant {
+        project: "cairn".to_string(),
+        number: 42,
+        exec_seq: 2,
+        node_id: "builder".to_string(),
+        task_name: Some("probe".to_string()),
+    };
+    assert_eq!(
+        parse_uri("cairn://p/cairn/42/2/builder/task/probe/relevant"),
+        Some(task.clone())
+    );
+    assert_eq!(
+        task.to_uri(),
+        "cairn://p/cairn/42/2/builder/task/probe/relevant"
+    );
+
+    assert!(is_reserved_node_segment("relevant"));
+    assert_eq!(
+        parse_uri("cairn://p/cairn/t/design-review/relevant"),
+        Some(CairnResource::Thread {
+            project: "cairn".into(),
+            home: ThreadHome::top("design-review"),
+            path: vec!["relevant".to_string()],
+        })
+    );
+    assert_eq!(
+        CairnResource::NodeRelevant {
+            project: "cairn".to_string(),
+            number: 0,
+            exec_seq: 0,
+            node_id: "design-review".to_string(),
+            task_name: None,
+        }
+        .to_uri(),
+        "cairn://p/cairn/t/design-review/relevant"
+    );
+}
+
+#[test]
 fn parses_canonical_project_resources() {
     assert_eq!(
         parse_uri("cairn://p/cairn/123/changed"),

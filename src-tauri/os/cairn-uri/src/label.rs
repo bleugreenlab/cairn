@@ -1140,6 +1140,17 @@ impl CairnResource {
                 Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
                 Some("feed".to_string()),
             ),
+            Self::NodeRelevant {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => self.job(
+                ctx,
+                Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
+                Some("relevant".to_string()),
+            ),
         }
     }
 

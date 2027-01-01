@@ -25,6 +25,7 @@ pub mod push_keys;
 pub mod relations;
 pub mod remote_lifecycle;
 pub mod scoped_tools;
+pub mod situation;
 pub mod sql;
 pub mod stored_status;
 pub mod watchdog_handover;

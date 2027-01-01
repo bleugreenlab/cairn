@@ -132,6 +132,7 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ProjectRoadmaps
         | K::ProjectImpact
         | K::NodeImpact
+        | K::NodeRelevant
         | K::NodeSymbols
         | K::ProjectSymbols
         | K::ProjectPublicationLegLog => Paging::Limit,

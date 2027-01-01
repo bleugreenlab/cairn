@@ -2221,6 +2221,7 @@ pub async fn produce_cairn_resource(
                 | CairnResource::ProjectRoadmaps { .. }
                 | CairnResource::ProjectImpact { .. }
                 | CairnResource::NodeImpact { .. }
+                | CairnResource::NodeRelevant { .. }
         );
 
     let is_browser_resource = matches!(
@@ -4320,7 +4321,31 @@ async fn render_resource_body(
                 exec_seq,
                 node_id: &node_id,
             };
-            super::impact::read_node_impact(orch, request, db, node, &params).await
+            super::impact::read_node_impact(orch, db, node, &params).await
+        })
+        .await?,
+        CairnResource::NodeRelevant {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+        } => off_frame(|| async move {
+            let home = super::common::NodeCoordinate {
+                project: &project,
+                number,
+                exec_seq,
+                node_id: &node_id,
+            };
+            super::relevant::read_relevant(
+                orch,
+                request,
+                db,
+                home,
+                task_name.as_deref(),
+                &params,
+            )
+            .await
         })
         .await?,
         CairnResource::NodePreview { .. } | CairnResource::IssuePreview { .. } => {

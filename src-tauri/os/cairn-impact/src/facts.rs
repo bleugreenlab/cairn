@@ -10,6 +10,7 @@ use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore};
 use serde::{Deserialize, Serialize};
 
 use crate::identifiers::{source_names, SourceNames};
+use crate::lexical::file_words;
 use crate::manifests::{file_name, is_go, join_name, parent, Layout, Manifests};
 
 pub(crate) const MAX_WORKERS: usize = 4;
@@ -25,6 +26,7 @@ pub(crate) struct FileFacts {
     pub exported: Vec<String>,
     pub references: Vec<String>,
     pub links: Vec<Link>,
+    pub words: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,11 +203,13 @@ pub(crate) fn mentions_of<'a>(
 pub(crate) enum Extract {
     Everything,
     LinksIf(Mentions),
+    Words,
 }
 
 pub(crate) struct Extracted {
     pub path: String,
     pub names: Option<SourceNames>,
+    pub words: Option<String>,
     pub links: Vec<Link>,
 }
 
@@ -230,25 +234,37 @@ pub(crate) fn extract(
             let mut loaded = Vec::new();
             for (path, wanted) in *chunk {
                 let bytes = read_source(&store, &files[path].oid)?.unwrap_or_default();
-                let symbols = match wanted {
-                    Extract::Everything => Some(source_names(path, &bytes)),
-                    Extract::LinksIf(mentions) if mentions.matches(&bytes) => None,
+                let found = match wanted {
+                    Extract::Everything => {
+                        (Some(source_names(path, &bytes)), Some(file_words(&bytes)))
+                    }
+                    Extract::Words => {
+                        out.push(Extracted {
+                            path: path.clone(),
+                            names: None,
+                            words: Some(file_words(&bytes)),
+                            links: Vec::new(),
+                        });
+                        continue;
+                    }
+                    Extract::LinksIf(mentions) if mentions.matches(&bytes) => (None, None),
                     Extract::LinksIf(_) => continue,
                 };
                 snapshot.insert(path.clone(), bytes);
-                loaded.push((path, symbols));
+                loaded.push((path, found));
             }
             let mut found = links(
                 loaded.iter().map(|(path, _)| path.as_str()),
                 &snapshot,
                 layout,
             );
-            for (path, symbols) in loaded {
+            for (path, (names, words)) in loaded {
                 snapshot.insert(path.clone(), Vec::new());
                 out.push(Extracted {
                     links: found.remove(path).unwrap_or_default(),
                     path: path.clone(),
-                    names: symbols,
+                    names,
+                    words,
                 });
             }
         }

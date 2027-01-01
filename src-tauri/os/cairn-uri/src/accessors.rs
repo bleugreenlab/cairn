@@ -69,6 +69,7 @@ impl CairnResource {
             | JobSearch { project, .. }
             | NodeSearches { project, .. }
             | HomeFeed { project, .. }
+            | NodeRelevant { project, .. }
             | NodeTasks { project, .. }
             | NodeAgentCalls { project, .. }
             | NodeWakes { project, .. }
@@ -252,6 +253,7 @@ impl CairnResource {
             | Self::JobSearch { project, .. }
             | Self::NodeSearches { project, .. }
             | Self::HomeFeed { project, .. }
+            | Self::NodeRelevant { project, .. }
             | Self::NodeTasks { project, .. }
             | Self::NodeAgentCalls { project, .. }
             | Self::NodeWakes { project, .. }
@@ -493,6 +495,7 @@ impl CairnResource {
             | Self::JobSearch { number, .. }
             | Self::NodeSearches { number, .. }
             | Self::HomeFeed { number, .. }
+            | Self::NodeRelevant { number, .. }
             | Self::NodeTasks { number, .. }
             | Self::NodeAgentCalls { number, .. }
             | Self::NodeWakes { number, .. }
@@ -773,6 +776,7 @@ impl CairnResource {
             | Self::JobSearch { node_id, .. }
             | Self::NodeSearches { node_id, .. }
             | Self::HomeFeed { node_id, .. }
+            | Self::NodeRelevant { node_id, .. }
             | Self::NodeTasks { node_id, .. }
             | Self::NodeAgentCalls { node_id, .. }
             | Self::NodeScratch { node_id, .. }

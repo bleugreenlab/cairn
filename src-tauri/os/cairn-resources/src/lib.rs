@@ -135,6 +135,8 @@ mod read;
 mod rebase;
 mod rebuilds;
 pub mod references;
+#[doc(hidden)]
+pub mod relevant;
 mod reporters;
 pub(crate) mod request_lifecycle;
 mod requests;

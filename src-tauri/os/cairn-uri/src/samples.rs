@@ -576,6 +576,13 @@ resource_samples! {
         node_id: node(),
         task_name: None,
     } => Parser,
+    NodeRelevant {
+        project: project(),
+        number: 42,
+        exec_seq: 2,
+        node_id: node(),
+        task_name: None,
+    } => Parser,
     JobSearch {
         project: project(),
         number: 42,

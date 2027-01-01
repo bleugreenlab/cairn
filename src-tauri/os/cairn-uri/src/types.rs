@@ -11,6 +11,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "changed",
     "diff",
     "impact",
+    "relevant",
     "todos",
     "eras",
     "feed",
@@ -1058,6 +1059,13 @@ pub enum CairnResource {
     /// and task resolves to its own job. `cairn:~/feed` is how an agent reaches
     /// its own.
     HomeFeed {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        task_name: Option<String>,
+    },
+    NodeRelevant {
         project: String,
         number: i32,
         exec_seq: i32,
@@ -2135,6 +2143,7 @@ impl CairnResource {
             Self::JobSearch { .. } => ResourceKind::JobSearch,
             Self::NodeSearches { .. } => ResourceKind::NodeSearches,
             Self::HomeFeed { .. } => ResourceKind::HomeFeed,
+            Self::NodeRelevant { .. } => ResourceKind::NodeRelevant,
             Self::NodeTasks { .. } => ResourceKind::NodeTasks,
             Self::NodeAgentCalls { .. } => ResourceKind::NodeAgentCalls,
             Self::NodeWakes { .. } => ResourceKind::NodeWakes,

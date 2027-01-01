@@ -270,7 +270,9 @@ impl ProjectReads {
     pub fn new(config_dir: &Path, deny: Vec<PathBuf>, repo: &Path) -> Self {
         Self {
             guard: read_guard(config_dir),
-            deny,
+            // WHY: a ranking checks hundreds of paths, and resolving every denied folder for
+            // each one cost more than the rest of the check.
+            deny: cairn_common::paths::resolved_dirs(&deny),
             repo: repo.to_path_buf(),
         }
     }
@@ -278,7 +280,7 @@ impl ProjectReads {
     pub fn refuses(&self, path: &str) -> bool {
         let full = self.repo.join(path);
         self.guard.refusal(&full).is_some()
-            || cairn_common::paths::path_within_any(&full, &self.deny)
+            || cairn_common::paths::path_within_resolved(&full, &self.deny)
     }
 }
 

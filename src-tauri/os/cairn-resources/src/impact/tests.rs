@@ -52,50 +52,33 @@ fn unusable_keys_name_what_to_use_instead() {
     assert!(parse("files=,", true).is_err());
     assert!(parse("symbols=Foo::Bar", true).is_err());
     assert!(parse(
-        &format!("symbols={}tail", "many,".repeat(MAX_SEED_SYMBOLS)),
+        &format!(
+            "symbols={}tail",
+            "many,".repeat(cairn_impact::MAX_SEED_SYMBOLS)
+        ),
         false
     )
     .is_err());
     assert!(parse("format=xml", true).is_err());
-}
-
-#[test]
-fn sibling_reads_keep_a_quarter_of_the_limit() {
-    let cut = |siblings: &[usize], limit| {
-        let path = |i: &usize| format!("{i}.rs");
-        let mut files: Vec<_> = (0..12)
-            .map(|i| ImpactedFile {
-                path: path(&i),
-                score: 12.0 - i as f64,
-                reasons: Vec::new(),
-            })
-            .collect();
-        cut_to_limit(&mut files, limit, &siblings.iter().map(path).collect());
-        files
-            .iter()
-            .map(|file| file.path.trim_end_matches(".rs").parse().unwrap())
-            .collect::<Vec<usize>>()
-    };
-    assert_eq!(cut(&[], 8), [0, 1, 2, 3, 4, 5, 6, 7]);
-    assert_eq!(cut(&[9, 10, 11], 8), [0, 1, 2, 3, 4, 5, 9, 10]);
-    assert_eq!(cut(&[0, 1, 2, 11], 8), [0, 1, 2, 3, 4, 5, 6, 7]);
-    assert_eq!(cut(&[11], 8), [0, 1, 2, 3, 4, 5, 6, 11]);
-    assert_eq!(cut(&[11], 1), [0]);
-    assert_eq!(cut(&[], 40).len(), 12);
+    for profile in ["check", "explore"] {
+        assert!(parse(&format!("profile={profile}"), false)
+            .unwrap_err()
+            .contains("cairn:~/relevant"));
+    }
 }
 
 const CHILD: &str = "cairn://p/prj/2/1/builder/impact";
 const PARENT: &str = "cairn://p/prj/1/1/builder/impact";
 
-struct World {
-    orch: Orchestrator,
-    jj: jj::JjEnv,
-    store: std::path::PathBuf,
-    home: tempfile::TempDir,
-    repo: tempfile::TempDir,
+pub(crate) struct World {
+    pub(crate) orch: Orchestrator,
+    pub(crate) jj: jj::JjEnv,
+    pub(crate) store: std::path::PathBuf,
+    pub(crate) home: tempfile::TempDir,
+    pub(crate) repo: tempfile::TempDir,
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> String {
     let out = cairn_core::internal::env::git()
         .args(args)
         .current_dir(repo)
@@ -105,13 +88,13 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn write(repo: &Path, path: &str, text: &str) {
+pub(crate) fn write(repo: &Path, path: &str, text: &str) {
     let file = repo.join(path);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, text).unwrap();
 }
 
-fn commit(repo: &Path, message: &str) -> String {
+pub(crate) fn commit(repo: &Path, message: &str) -> String {
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-q", "-m", message]);
     git(repo, &["rev-parse", "HEAD"])
@@ -131,7 +114,7 @@ fn orchestrator(home: &Path, db: Arc<LocalDb>, bin: &str) -> Orchestrator {
     .build()
 }
 
-async fn world(bin: &str) -> World {
+pub(crate) async fn world(bin: &str) -> World {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
@@ -216,7 +199,7 @@ async fn world(bin: &str) -> World {
 }
 
 impl World {
-    async fn text_as(&self, run: Option<&str>, uri: &str) -> String {
+    pub(crate) async fn text_as(&self, run: Option<&str>, uri: &str) -> String {
         let request = McpCallbackRequest {
             run_id: run.map(str::to_string),
             tool: "read".to_string(),
@@ -225,11 +208,11 @@ impl World {
         crate::read_cairn_resource(&self.orch, &request, uri).await
     }
 
-    async fn text(&self, uri: &str) -> String {
+    pub(crate) async fn text(&self, uri: &str) -> String {
         self.text_as(None, uri).await
     }
 
-    async fn json(&self, uri: &str) -> Value {
+    pub(crate) async fn json(&self, uri: &str) -> Value {
         let join = if uri.contains('?') { '&' } else { '?' };
         let text = self.text(&format!("{uri}{join}format=json")).await;
         let mut values = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
@@ -333,8 +316,6 @@ async fn named_files_rank_with_reasons_and_unusable_ones_are_named() {
     let files = listed(&answer["files"]);
     assert!(files.contains(&"web/app.ts"), "{files:?}");
     assert!(!files.contains(&"docs/math.md"), "{files:?}");
-    assert_eq!(answer["profile"], "check");
-    assert!(answer.get("institutional").is_none());
     let reason = |path: &str| {
         let file = answer["files"]
             .as_array()
@@ -359,197 +340,6 @@ async fn named_files_rank_with_reasons_and_unusable_ones_are_named() {
     assert!(listed(&prose["files"]).is_empty());
     let none = world.text("cairn://p/prj/impact?files=no/such.ts").await;
     assert!(none.contains("Nothing was ranked"), "{none}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn explore_ranks_institutional_context_and_learns_only_new_follow_up_paths() {
-    let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
-        return;
-    };
-    let world = world(&bin).await;
-    let db = &world.orch.db.local;
-    let now = chrono::Utc::now().timestamp();
-    db.execute_script(format!(
-        "INSERT INTO threads(id, project_id, name, created_at, updated_at)
-           VALUES ('t', 'p', 'math', 1, 1);
-         INSERT INTO tenets(id, project_id, number, proposing_thread_id, statement, rationale,
-                            status, verdict, origin, proposer_principal_json, created_at, updated_at)
-           VALUES ('t3', 'p', 3, 't', 'Keep web/math.ts simple', 'math decisions',
-                   'approved', 'yes', 'standing', '{{}}', 1, 1),
-                  ('t4', 'p', 4, 't', 'Use web/math.ts', NULL,
-                   'proposed', NULL, 'standing', '{{}}', 1, 1);
-         INSERT INTO artifacts(id, job_id, artifact_type, data, output_name, created_at, updated_at)
-           VALUES ('a1', 'j1', 'plan', '{{}}', 'plan', 1, 1);
-         INSERT INTO file_changes(id, job_id, file_path, status, created_at)
-           VALUES ('recent', 'j1', 'web/math.ts', 'modified', {now}),
-                  ('stale', 'j2', 'web/math.ts', 'modified', 1);
-         INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch,
-                                    opened_at, updated_at, github_pr_number, github_pr_url)
-           VALUES ('mr', 'j1', 'p', 'i1', 'Math', 'topic', 'main', 1, 1, 42, 'https://example.com/pull/42');"
-    )).await.unwrap();
-
-    let uri = "cairn://p/prj/impact?files=web/math.ts&symbols=add";
-    let node = "cairn://p/prj/1/1/builder/impact";
-    for address in [uri, node] {
-        let join = if address.contains('?') { '&' } else { '?' };
-        let check = world.json(&format!("{address}{join}profile=check")).await;
-        assert!(check.get("institutional").is_none(), "{check}");
-        assert!(!check.to_string().contains("docs/math.md"), "{check}");
-
-        let explore = world.json(&format!("{address}{join}profile=explore")).await;
-        assert_eq!(explore["profile"], "explore", "{explore}");
-        assert!(
-            listed(&explore["files"]).contains(&"web/app.ts"),
-            "{explore}"
-        );
-        let hits = explore["institutional"].as_array().unwrap();
-        for (uri, kind) in [
-            ("cairn://p/prj/1", "issue"),
-            ("cairn://p/prj/tenets/3", "tenet"),
-            ("file:docs/math.md", "doc"),
-            ("cairn://p/prj/skills/math", "doc"),
-        ] {
-            assert!(
-                hits.iter()
-                    .any(|hit| hit["uri"] == uri && hit["reason"]["kind"] == kind),
-                "{hits:?}"
-            );
-        }
-        assert!(
-            hits.iter().any(|hit| hit["pullRequest"]["number"] == 42
-                && hit["plan"] == "cairn://p/prj/1/1/builder/plan"),
-            "{hits:?}"
-        );
-        assert!(
-            hits.iter().all(
-                |hit| hit["uri"] != "cairn://p/prj/tenets/4" && hit["uri"] != "cairn://p/prj/2"
-            ),
-            "{hits:?}"
-        );
-    }
-    let explore = world.json(&format!("{uri}&profile=explore")).await;
-    assert_eq!(explore["symbols"][0]["uri"], "cairn://p/prj/symbols/add");
-
-    let mut request = McpCallbackRequest {
-        cwd: world.repo.path().to_string_lossy().into_owned(),
-        run_id: Some("run-2".into()),
-        callback_id: Some("impact-read".into()),
-        tool: "read".into(),
-        ..Default::default()
-    };
-    let explore_uri = format!("{uri}&profile=explore");
-    let node_text =
-        crate::read_cairn_resource(&world.orch, &request, "cairn:~/impact?profile=explore").await;
-    assert!(node_text.contains("Institutional context"), "{node_text}");
-    let text = crate::read_cairn_resource(
-        &world.orch,
-        &request,
-        "cairn:@/impact?files=web/math.ts&symbols=add&profile=explore",
-    )
-    .await;
-    assert!(
-        text.contains("Institutional context") && !text.contains("web/gap.ts"),
-        "{text}"
-    );
-    request.callback_id = Some("follow-up".into());
-    for path in ["web/app.ts", "web/gap.ts", "web/gap.ts"] {
-        impact::observe_gap_read(&world.orch, &request, "p", path).await;
-    }
-
-    let boosted = world.json(&explore_uri).await;
-    assert!(
-        boosted["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|file| file["path"] == "web/gap.ts" && file["reasons"][0]["kind"] == "gap-fill"),
-        "{boosted}"
-    );
-    let check = world.json(uri).await;
-    assert!(!check.to_string().contains("web/gap.ts"), "{check}");
-    assert!(parse("profile=wide", true).is_err());
-    assert!(parse("profile=wide", false).is_err());
-
-    db.execute_script("UPDATE tenets SET status = 'superseded' WHERE id = 't3'")
-        .await
-        .unwrap();
-    let refreshed = world.json(&explore_uri).await;
-    assert!(
-        !refreshed.to_string().contains("cairn://p/prj/tenets/3"),
-        "{refreshed}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn a_node_explores_what_other_jobs_on_its_issue_read() {
-    let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
-        return;
-    };
-    let world = world(&bin).await;
-    git(world.repo.path(), &["branch", "agent/idle", "main"]);
-    jj::import_git(&world.jj, &world.store).unwrap();
-    let now = chrono::Utc::now().timestamp();
-    world
-        .orch
-        .db
-        .local
-        .execute_script(format!(
-            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-               VALUES ('i3', 'p', 3, 'T', 'active', 1, 1);
-             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-               VALUES ('e3', 'r', 'i3', 'p', 'running', 1, 1);
-             INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, branch, base_branch, uri_segment, parent_job_id, agent_config_id, created_at, updated_at)
-               VALUES ('j3', 'e3', 'i3', 'p', 'Builder', 'running', 'agent/idle', 'main', 'builder', NULL, 'build', 1, 1),
-                      ('j4', 'e3', 'i3', 'p', NULL, 'complete', NULL, NULL, 'map', 'j3', 'explore', 1, 1),
-                      ('j5', 'e1', 'i1', 'p', NULL, 'complete', NULL, NULL, 'map', 'j1', 'explore', 1, 1);
-             INSERT INTO job_file_activity (id, job_id, file_path, action, created_at)
-               VALUES ('1', 'j4', 'web/gap.ts', 'read', {now}),
-                      ('2', 'j5', 'web/gap.ts', 'read', {now}),
-                      ('3', 'j5', 'web/math.ts', 'read', {now}),
-                      ('4', 'j5', 'docs/math.md', 'read', {now}),
-                      ('5', 'j5', 'web/missing.ts', 'read', {now}),
-                      ('6', 'j3', 'web/app.ts', 'read', {now});"
-        ))
-        .await
-        .unwrap();
-
-    let idle = "cairn://p/prj/3/1/builder/impact";
-    let explore = world.json(&format!("{idle}?profile=explore")).await;
-    assert_eq!(listed(&explore["seeds"]), [""; 0], "{explore}");
-    assert_eq!(
-        listed(&explore["files"]),
-        ["web/gap.ts"],
-        "a node that has changed nothing sees its explorer's reads, not its own: {explore}"
-    );
-    assert_eq!(
-        explore["files"][0]["reasons"],
-        serde_json::json!([{"kind": "gap-fill", "via": "cairn://p/prj/3/1/builder/task/map"}])
-    );
-    let text = world.text(&format!("{idle}?profile=explore")).await;
-    assert!(
-        text.contains("read by `cairn://p/prj/3/1/builder/task/map`"),
-        "{text}"
-    );
-    assert_eq!(listed(&world.json(idle).await["files"]), [""; 0]);
-
-    let changed = world.json(&format!("{PARENT}?profile=explore")).await;
-    let files = listed(&changed["files"]);
-    assert!(
-        files.contains(&"web/app.ts") && files.contains(&"web/gap.ts"),
-        "{changed}"
-    );
-    assert!(
-        ["web/math.ts", "docs/math.md", "web/missing.ts"]
-            .iter()
-            .all(|path| !files.contains(path)),
-        "{changed}"
-    );
-    let check = world.json(PARENT).await;
-    assert!(!check.to_string().contains("web/gap.ts"), "{check}");
-    let other = world.json(&format!("{CHILD}?profile=explore")).await;
-    assert!(!other.to_string().contains("web/gap.ts"), "{other}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

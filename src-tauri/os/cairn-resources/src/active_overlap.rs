@@ -3,7 +3,11 @@ use std::fmt::Write;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use futures_util::{stream, StreamExt};
 use serde::Serialize;
+
+// WHY: resolving 34 live branches took 3.5 s one at a time, 0.7 s at 8 and 0.6 s at 16.
+const CONCURRENT_BRANCHES: usize = 8;
 
 macro_rules! latest_plan_data {
     () => {
@@ -160,14 +164,21 @@ pub(super) async fn lookup(
     let Ok(candidates) = candidates(db, project_id, number).await else {
         return Vec::new();
     };
+    let resolved = stream::iter(branch_work(candidates))
+        .map(|(candidate, resolve_branch)| async move {
+            let changed = if resolve_branch {
+                branch_paths(orch, db, &candidate.job_id).await
+            } else {
+                Vec::new()
+            };
+            (candidate, changed)
+        })
+        .buffered(CONCURRENT_BRANCHES)
+        .collect::<Vec<_>>()
+        .await;
     let mut overlaps = BTreeMap::new();
-    for (candidate, resolve_branch) in branch_work(candidates) {
-        let branch_paths = if resolve_branch {
-            branch_paths(orch, db, &candidate.job_id).await
-        } else {
-            Vec::new()
-        };
-        add_overlap(&mut overlaps, project, &paths, candidate, branch_paths);
+    for (candidate, changed) in resolved {
+        add_overlap(&mut overlaps, project, &paths, candidate, changed);
     }
     overlaps.into_values().collect()
 }

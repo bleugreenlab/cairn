@@ -304,6 +304,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::ProjectCodemap
         | ResourceKind::ProjectImpact
         | ResourceKind::NodeImpact
+        | ResourceKind::NodeRelevant
         | ResourceKind::ProjectVcsDiff
         | ResourceKind::ProjectVcsAncestry
         | ResourceKind::ProjectVcsLog

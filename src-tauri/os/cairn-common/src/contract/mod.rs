@@ -17,6 +17,7 @@ mod project_channels;
 mod projects;
 mod publish;
 mod registry;
+mod relevant;
 mod requests;
 mod responses;
 mod roadmaps;
@@ -224,6 +225,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     nodes::NODE_ARTIFACT_CONTRACT,
     nodes::NODE_DIFF_CONTRACT,
     impact::NODE_IMPACT_CONTRACT,
+    relevant::NODE_RELEVANT_CONTRACT,
     nodes::NODE_REBASE_CONTRACT,
     nodes::NODE_UPSTREAM_SYNC_CONTRACT,
     nodes::NODE_TERMINAL_CONTRACT,

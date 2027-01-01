@@ -14,10 +14,11 @@ use crate::facts::{
 };
 use crate::history;
 use crate::identifiers::IdentifierIndex;
+use crate::lexical::{is_indexed, FileCorpus};
 use crate::manifests::{is_cargo, is_go, is_manifest, Layout, Manifests};
 use crate::HISTORY_DAYS;
 
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 const COMPRESSION: i32 = 3;
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +60,7 @@ pub struct ImpactGraph {
     pub(crate) history: History,
     pub(crate) identifiers: IdentifierIndex,
     pub(crate) documents: DocumentIndex,
+    pub(crate) corpus: FileCorpus,
     pub(crate) layout: Layout,
     pub(crate) importers: HashMap<String, Vec<String>>,
 }
@@ -67,6 +69,14 @@ fn manifest_text(store: &ObjectStore, oid: &str) -> Result<String, String> {
     Ok(read_source(store, oid)?
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .unwrap_or_default())
+}
+
+fn wanted(path: &str) -> Option<Extract> {
+    if Family::of(path).is_some() {
+        Some(Extract::Everything)
+    } else {
+        is_indexed(path).then_some(Extract::Words)
+    }
 }
 
 pub(crate) fn has_children(files: &BTreeMap<String, FileFacts>, dir: &str) -> bool {
@@ -127,8 +137,7 @@ impl ImpactGraph {
         let documents = context::refresh_documents(&store, &files, None)?;
         let targets: Vec<_> = files
             .keys()
-            .filter(|path| Family::of(path).is_some())
-            .map(|path| (path.clone(), Extract::Everything))
+            .filter_map(|path| Some((path.clone(), wanted(path)?)))
             .collect();
         Self::settle(
             repo,
@@ -174,8 +183,8 @@ impl ImpactGraph {
                     if files.insert(path.clone(), facts).is_none() {
                         moved.push(path.clone());
                     }
-                    if Family::of(&path).is_some() {
-                        targets.insert(path, Extract::Everything);
+                    if let Some(wanted) = wanted(&path) {
+                        targets.insert(path, wanted);
                     }
                 }
                 None => {
@@ -239,6 +248,9 @@ impl ImpactGraph {
                 .get_mut(&extracted.path)
                 .ok_or_else(|| format!("extracted unknown file {}", extracted.path))?;
             facts.links = extracted.links;
+            if let Some(words) = extracted.words {
+                facts.words = words;
+            }
             if let Some(names) = extracted.names {
                 facts.symbols = names.symbols;
                 facts.exported = names.exported;
@@ -303,11 +315,13 @@ impl ImpactGraph {
             }
         }
         let documents = context::index(&stored.documents);
+        let corpus = FileCorpus::new(&stored.files);
         let layout = Layout::new(&stored.manifests);
         Self {
             layout,
             stored,
             documents,
+            corpus,
             base,
             history,
             importers,

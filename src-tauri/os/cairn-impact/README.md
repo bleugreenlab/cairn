@@ -12,6 +12,10 @@ choose the repository and revisions to analyze.
   saves or loads it.
 - [`ImpactRequest`, `BranchChange`, and `Impact`](src/query.rs) describe
   the query, branch overlay, and ranked result of `ImpactGraph::query`.
+- [`RelevantRequest` and `Relevant`](src/relevant.rs) rank files and documents
+  from text, active files and the graph together, through
+  `ImpactGraph::relevant`. [`Corpus`](src/lexical.rs) is its word index, which
+  callers can fill with other passages.
 - [`preflight`](src/preflight.rs) checks a commit range for findings
   involving changed declarations. [`lib.rs`](src/lib.rs) lists the public
   entry points.
@@ -26,7 +30,7 @@ owns the user-facing impact response.
 
 Read [`history.rs`](src/history.rs) for the history input and
 [`graph.rs`](src/graph.rs) for how it becomes a graph. See `docs/impact.md`
-in the private repository for the design.
+and `docs/relevant.md` in the private repository for the design.
 
 ## Testing
 

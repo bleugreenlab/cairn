@@ -101,6 +101,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::Changed
         | K::NodeDiff
         | K::NodeImpact
+        | K::NodeRelevant
         | K::NodeRebase
         | K::NodeUpstreamSync
         | K::ThreadDbSchema

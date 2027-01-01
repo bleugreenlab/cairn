@@ -110,7 +110,6 @@ fn rank(graph: &ImpactGraph, seeds: &[&str], branch: Option<BranchChange<'_>>) -
     let seeds: Vec<String> = seeds.iter().map(ToString::to_string).collect();
     graph
         .query(&ImpactRequest {
-            profile: crate::ImpactProfile::Check,
             changed_symbols: &[],
             symbols: &[],
             seeds: &seeds,
@@ -123,6 +122,92 @@ fn rank(graph: &ImpactGraph, seeds: &[&str], branch: Option<BranchChange<'_>>) -
 
 fn paths(impact: &Impact) -> Vec<&str> {
     impact.files.iter().map(|file| file.path.as_str()).collect()
+}
+
+fn relevant(graph: &ImpactGraph, text: &str, anchors: &[&str], seen: &[&str]) -> Relevant {
+    graph
+        .relevant(&RelevantRequest {
+            weights: Weights::default(),
+            sibling_reads: &[],
+            texts: &[QueryText {
+                text: text.into(),
+                emphasis: Emphasis::FirstLine,
+            }],
+            anchors: &anchors.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            symbols: &[],
+            changed_symbols: &[],
+            seen: &seen.iter().map(ToString::to_string).collect(),
+            limit: 20,
+            visible: &|path| path != "web/page.ts",
+        })
+        .unwrap()
+}
+
+#[test]
+fn relevance_joins_words_and_graph_and_leaves_out_what_was_read() {
+    let repo = polyglot();
+    repo.write("docs/engine.md", "How the engine runs.\n")
+        .commit("docs");
+    let graph = ImpactGraph::build(repo.path(), &head(&repo)).unwrap();
+    let kinds = |file: &ImpactedFile| file.reasons.iter().map(|r| r.kind).collect::<Vec<_>>();
+    let find =
+        |found: &Relevant, path: &str| found.files.iter().find(|file| file.path == path).cloned();
+
+    let found = relevant(&graph, "engine start is slow", &[], &[]);
+    assert_eq!(found.files[0].path, "a/src/engine.rs");
+    assert_eq!(kinds(&found.files[0])[0], ReasonKind::Words);
+    assert_eq!(found.documents[0].path, "docs/engine.md");
+    let neighbour = find(&found, "b/src/main.rs").unwrap();
+    assert!(neighbour.score < found.files[0].score);
+
+    let read = relevant(&graph, "", &["web/math.ts"], &["web/math.ts"]);
+    assert!(find(&read, "web/math.ts").is_none());
+    assert!(kinds(&find(&read, "web/app.ts").unwrap()).contains(&ReasonKind::Import));
+    assert_eq!(read.context[0], "web/math.ts");
+
+    let hidden = relevant(&graph, "page button in web/page.ts", &[], &[]);
+    assert!(find(&hidden, "web/page.ts").is_none());
+    let none = relevant(&graph, "", &[], &[]);
+    assert!(none.files.is_empty() && none.documents.is_empty());
+}
+
+#[test]
+fn relevance_asks_who_may_see_a_path_only_near_the_top() {
+    let repo = Repo::new();
+    for index in 0..400 {
+        repo.write(
+            &format!("src/part{index}.rs"),
+            &format!("pub fn part{index}() {{ /* slow engine */ }}\n"),
+        )
+        .write(&format!("docs/part{index}.md"), "A slow engine.\n");
+    }
+    repo.commit("many matches");
+    let graph = ImpactGraph::build(repo.path(), &head(&repo)).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let found = graph
+        .relevant(&RelevantRequest {
+            weights: Weights::default(),
+            sibling_reads: &[],
+            texts: &[QueryText {
+                text: "slow engine".into(),
+                emphasis: Emphasis::FirstLine,
+            }],
+            anchors: &[],
+            symbols: &[],
+            changed_symbols: &[],
+            seen: &Default::default(),
+            limit: 20,
+            visible: &|path| {
+                asked.set(asked.get() + 1);
+                path != "src/part0.rs" && path != "docs/part0.md"
+            },
+        })
+        .unwrap();
+    assert_eq!((found.files.len(), found.documents.len()), (20, 20));
+    for file in found.files.iter().chain(&found.documents) {
+        assert!(!file.path.ends_with("/part0.rs") && !file.path.ends_with("/part0.md"));
+    }
+    assert!(asked.get() <= 60, "asked {} times", asked.get());
 }
 
 #[test]
@@ -464,7 +549,6 @@ fn unknown_seeds_are_named_and_hidden_paths_never_appear() {
     let seeds = ["no/such.rs".to_string(), "a/src/util.rs".to_string()];
     let visible = |path: &str| path != "a/src/engine.rs";
     let request = |limit| ImpactRequest {
-        profile: crate::ImpactProfile::Check,
         changed_symbols: &[],
         symbols: &[],
         seeds: &seeds,
@@ -564,7 +648,6 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
             let ask = |visible: &dyn Fn(&str) -> bool| {
                 graph
                     .query(&ImpactRequest {
-                        profile: crate::ImpactProfile::Check,
                         changed_symbols: &[],
                         symbols: &[],
                         seeds: &seeds,
@@ -584,7 +667,6 @@ fn a_hidden_file_is_absent_from_every_answer_that_passed_through_it() {
             let ask = |visible: &dyn Fn(&str) -> bool| {
                 graph
                     .query(&ImpactRequest {
-                        profile: crate::ImpactProfile::Check,
                         changed_symbols: &[],
                         symbols: &[],
                         seeds: &seeds,
@@ -758,7 +840,6 @@ fn changed_symbol_rank(
 ) -> Impact {
     graph
         .query(&ImpactRequest {
-            profile: crate::ImpactProfile::Check,
             seeds,
             symbols: &[],
             changed_symbols: symbols,
@@ -778,7 +859,6 @@ fn symbol_rank(
 ) -> Impact {
     graph
         .query(&ImpactRequest {
-            profile: crate::ImpactProfile::Check,
             changed_symbols: &[],
             seeds: paths,
             symbols,
@@ -1054,7 +1134,6 @@ fn inferred_locals_cannot_displace_file_neighbors() {
     assert_eq!(symbols[0].name, "pickWidget");
     let impact = graph
         .query(&ImpactRequest {
-            profile: crate::ImpactProfile::Check,
             seeds: &["hub.ts".into()],
             symbols: &[],
             changed_symbols: &symbols,

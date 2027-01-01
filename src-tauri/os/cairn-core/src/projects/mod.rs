@@ -6,6 +6,7 @@ pub mod default_branch;
 pub mod human_base_merge_policy;
 pub mod impact;
 pub mod inspection;
+pub mod institutions;
 pub mod library_trust;
 pub mod remote;
 pub(crate) mod segment_warmer;

@@ -1,14 +1,13 @@
 use cairn_common::adjustment::Adjustment;
 use cairn_common::query::QueryParam;
 
-use crate::{ImpactProfile, MAX_SEED_SYMBOLS};
+use crate::MAX_SEED_SYMBOLS;
 
 pub const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImpactQuery {
-    pub profile: ImpactProfile,
     pub files: Option<Vec<String>>,
     pub symbols: Vec<String>,
     pub to: Option<String>,
@@ -17,9 +16,44 @@ pub struct ImpactQuery {
     pub adjustments: Vec<Adjustment>,
 }
 
+pub fn named_files(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|path| {
+            let path = path.trim();
+            let path = path.strip_prefix("file:").unwrap_or(path);
+            path.strip_prefix("./").unwrap_or(path).to_string()
+        })
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+pub fn named_symbols(value: &str) -> Result<Vec<String>, String> {
+    let names: Vec<_> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .take(MAX_SEED_SYMBOLS + 1)
+        .collect();
+    if names.len() > MAX_SEED_SYMBOLS {
+        return Err(format!(
+            "symbols= accepts at most {MAX_SEED_SYMBOLS} identifiers"
+        ));
+    }
+    if names.is_empty()
+        || names.iter().any(|name| {
+            name.len() > 96
+                || !name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+                || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        })
+    {
+        return Err("symbols= needs comma-separated identifiers".into());
+    }
+    Ok(names.into_iter().map(str::to_owned).collect())
+}
+
 pub fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuery, String> {
     let mut query = ImpactQuery {
-        profile: ImpactProfile::Check,
         files: None,
         symbols: Vec::new(),
         to: None,
@@ -31,40 +65,13 @@ pub fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuer
         let value = param.value.trim();
         match param.key.as_str() {
             "files" => {
-                let files: Vec<String> = value
-                    .split(',')
-                    .map(|path| {
-                        let path = path.trim();
-                        let path = path.strip_prefix("file:").unwrap_or(path);
-                        path.strip_prefix("./").unwrap_or(path).to_string()
-                    })
-                    .filter(|path| !path.is_empty())
-                    .collect();
+                let files = named_files(value);
                 if files.is_empty() {
                     return Err("files= needs at least one repository path".to_string());
                 }
                 query.files = Some(files);
             }
-            "symbols" => {
-                let names: Vec<_> = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .take(MAX_SEED_SYMBOLS + 1)
-                    .collect();
-                if names.len() > MAX_SEED_SYMBOLS {
-                    return Err(format!(
-                        "symbols= accepts at most {MAX_SEED_SYMBOLS} identifiers"
-                    ));
-                }
-                if names.is_empty() || names.iter().any(|name| {
-                    name.len() > 96 || !name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
-                        || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
-                }) {
-                    return Err("symbols= needs comma-separated identifiers".into());
-                }
-                query.symbols = names.into_iter().map(str::to_owned).collect();
-            }
+            "symbols" => query.symbols = named_symbols(value)?,
             "to" | "branch" if accepts_to => {
                 if value.is_empty() {
                     return Err(format!("{}= needs a revision", param.key));
@@ -100,11 +107,11 @@ pub fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuer
                 )
             }
             "profile" => {
-                query.profile = match value {
-                    "check" => ImpactProfile::Check,
-                    "explore" => ImpactProfile::Explore,
-                    _ => return Err(format!("Invalid profile '{value}'. Expected check or explore.")),
-                };
+                return Err(
+                    "impact ranks one way, from a change, so profile= does not apply. For what bears \
+                     on your work now, before or after a change, read cairn:~/relevant."
+                        .to_string(),
+                )
             }
             "limit" => {
                 query.limit = value
@@ -117,9 +124,9 @@ pub fn parse_query(params: &[QueryParam], accepts_to: bool) -> Result<ImpactQuer
             "format" => return Err(format!("Invalid format '{value}'. Expected json.")),
             other => {
                 let accepted = if accepts_to {
-                    "files, symbols, to, profile, limit, format"
+                    "files, symbols, to, limit, format"
                 } else {
-                    "files, symbols, profile, limit, format"
+                    "files, symbols, limit, format"
                 };
                 return Err(format!(
                     "Unsupported query parameter '{other}' for impact; accepted: {accepted}"

@@ -1007,6 +1007,7 @@ impl OrchestratorBuilder {
             codemap_refresh_in_flight: Arc::new(Mutex::new(HashSet::new())),
             announced_settings: Arc::default(),
             impact_graphs: Arc::default(),
+            institutions: Arc::default(),
             session_reseed_fallback_attempted: Arc::new(Mutex::new(HashSet::new())),
             suspension_resolvers: Arc::default(),
             wait_triggers: Arc::new(Mutex::new(HashSet::new())),
@@ -1826,6 +1827,8 @@ pub struct Orchestrator {
         Arc<Mutex<HashMap<String, crate::projects::crud::RecordedSettingsVersion>>>,
 
     pub(crate) impact_graphs: Arc<crate::projects::impact::ImpactGraphs>,
+
+    pub institutions: Arc<crate::projects::institutions::Institutions>,
 
     // WHY: one reseed attempt per session: the fallback's fresh session passes no
     // `--resume`, so a second attempt is a duplicate or an unfixable failure.

@@ -92,7 +92,6 @@ pub fn shadow_context(
         .filter(|edit| edited.contains(&edit.path) && !commit_edited.contains(&edit.path));
     let symbols = changed_symbols(store, recent.chain(earlier), &limits);
     let impact = graph.query(&ImpactRequest {
-        profile: crate::ImpactProfile::Check,
         changed_symbols: &symbols,
         symbols: &[],
         seeds: &seeds,

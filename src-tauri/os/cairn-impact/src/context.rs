@@ -120,6 +120,28 @@ pub struct ContextMatch {
     pub weight: f64,
 }
 
+#[derive(Clone, Default)]
+pub struct TermIndex(HashMap<Box<str>, Vec<Arc<str>>>);
+
+impl TermIndex {
+    pub fn add(&mut self, key: &str, text: &str) {
+        let key: Arc<str> = key.into();
+        for term in terms(text).collect::<BTreeSet<_>>() {
+            self.0.entry(term.into()).or_default().push(key.clone());
+        }
+    }
+
+    pub fn matches<'a>(
+        &'a self,
+        context: &'a ContextTerms,
+    ) -> impl Iterator<Item = (&'a ContextMatch, &'a [Arc<str>])> {
+        context
+            .matched
+            .iter()
+            .filter_map(|(term, hit)| Some((hit, self.0.get(term.as_str())?.as_slice())))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ContextTerms {
     matched: BTreeMap<String, ContextMatch>,

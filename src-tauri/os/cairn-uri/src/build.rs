@@ -727,6 +727,21 @@ pub fn build_home_feed_uri(
     }
 }
 
+pub fn build_node_relevant_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    task_name: Option<&str>,
+) -> String {
+    match task_name {
+        Some(task_name) => {
+            build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "relevant")
+        }
+        None => build_node_subresource_uri(project, number, exec_seq, node_id, "relevant"),
+    }
+}
+
 pub fn build_job_tasks_uri(
     project: &str,
     number: i32,
@@ -1823,6 +1838,15 @@ impl CairnResource {
                 node_id,
                 task_name,
             } => build_home_feed_uri(project, *number, *exec_seq, node_id, task_name.as_deref()),
+            Self::NodeRelevant {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => {
+                build_node_relevant_uri(project, *number, *exec_seq, node_id, task_name.as_deref())
+            }
             Self::NodeTasks {
                 project,
                 number,

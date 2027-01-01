@@ -1,6 +1,16 @@
 use std::path::{Path, PathBuf};
 
 pub fn path_within_any(full_path: &Path, dirs: &[PathBuf]) -> bool {
+    path_within_resolved(full_path, &resolved_dirs(dirs))
+}
+
+pub fn resolved_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+        .collect()
+}
+
+pub fn path_within_resolved(full_path: &Path, dirs: &[PathBuf]) -> bool {
     if dirs.is_empty() {
         return false;
     }
@@ -15,10 +25,7 @@ pub fn path_within_any(full_path: &Path, dirs: &[PathBuf]) -> bool {
     let Some(resolved) = resolved else {
         return false;
     };
-    dirs.iter().any(|dir| {
-        let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        resolved.starts_with(&dir_canon)
-    })
+    dirs.iter().any(|dir| resolved.starts_with(dir))
 }
 
 // WHY: axum's default 2 MiB extractor limit rejects large file payloads with 413 before any handler

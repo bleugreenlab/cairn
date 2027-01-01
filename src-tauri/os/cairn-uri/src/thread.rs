@@ -350,6 +350,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["search"] => at_thread!(JobSearch, task_name: None),
         ["searches"] => at_thread!(NodeSearches, task_name: None),
         ["feed"] => at_thread!(HomeFeed, task_name: None),
+        ["relevant"] => at_thread!(NodeRelevant, task_name: None),
         ["tasks"] => at_thread!(NodeTasks, task_name: None),
         ["checks"] => at_thread!(NodeChecks),
         ["checks", "requests"] => at_thread!(NodeCheckRequests),
@@ -421,6 +422,10 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ),
         ["task", task, "feed"] => at_thread!(
             HomeFeed,
+            task_name: Some((*task).to_string()),
+        ),
+        ["task", task, "relevant"] => at_thread!(
+            NodeRelevant,
             task_name: Some((*task).to_string()),
         ),
         ["task", task, "tasks"] => at_thread!(

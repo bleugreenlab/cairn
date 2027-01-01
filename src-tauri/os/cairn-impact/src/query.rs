@@ -44,16 +44,7 @@ pub struct BranchChange<'a> {
     pub tip: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ImpactProfile {
-    #[default]
-    Check,
-    Explore,
-}
-
 pub struct ImpactRequest<'a> {
-    pub profile: ImpactProfile,
     pub seeds: &'a [String],
     pub symbols: &'a [String],
     pub changed_symbols: &'a [ChangedSymbol],
@@ -65,7 +56,6 @@ pub struct ImpactRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Impact {
-    pub profile: ImpactProfile,
     pub files: Vec<ImpactedFile>,
     pub missing: Vec<String>,
     pub truncated: bool,
@@ -97,6 +87,9 @@ pub enum ReasonKind {
     Tenet,
     Doc,
     GapFill,
+    Named,
+    Words,
+    SiblingRead,
 }
 
 impl ReasonKind {
@@ -109,6 +102,9 @@ impl ReasonKind {
             Self::Tenet => "approved tenet",
             Self::Doc => "document reference",
             Self::GapFill => "follow-up read",
+            Self::Named => "named in your current text",
+            Self::Words => "word match",
+            Self::SiblingRead => "read by",
         }
     }
 }
@@ -208,7 +204,6 @@ impl ImpactGraph {
         }
         symbol_files.append(&mut files);
         Ok(Impact {
-            profile: request.profile,
             files: symbol_files,
             missing: missing.into_iter().map(str::to_string).collect(),
             truncated: overlay.truncated,
@@ -563,6 +558,7 @@ impl ImpactGraph {
                     exported: names.exported,
                     references: names.references,
                     links,
+                    words: String::new(),
                 };
                 out.push((*path, facts));
             }
