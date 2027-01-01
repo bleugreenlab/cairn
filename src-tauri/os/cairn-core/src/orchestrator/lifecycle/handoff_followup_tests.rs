@@ -43,6 +43,11 @@ pub fn snapshot_json() -> String {
     .to_string()
 }
 pub async fn fixture(db_name: &str) -> Orchestrator {
+    fixture_for(db_name, BUILDER).await
+}
+// WHY: landing marks and resting heads are process-wide and keyed by job, so a test that writes one
+// needs a builder no other test shares.
+pub async fn fixture_for(db_name: &str, builder: &str) -> Orchestrator {
     let db = cairn_core_base::storage::migrated_test_db(db_name).await;
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -86,7 +91,8 @@ pub async fn fixture(db_name: &str) -> Orchestrator {
          INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
            VALUES('turn-1','session-b','run-b','j-builder',1,'running','initial',10,10,10);
          UPDATE jobs SET started_at=10, current_turn_id='turn-1', current_session_id='session-b'
-          WHERE id='j-builder';",
+          WHERE id='j-builder';"
+            .replace(BUILDER, builder),
     )
     .await
     .unwrap();
@@ -102,7 +108,7 @@ pub async fn fixture(db_name: &str) -> Orchestrator {
             cairn_models::session::claude::ClaudeControl::boxed(Box::new(Vec::<u8>::new())),
         ))),
         Some("session-b".into()),
-        Some(BUILDER.to_string()),
+        Some(builder.to_string()),
     );
     handle.model = Some("opus".to_string());
     handle.backend = Some("claude".to_string());
@@ -290,12 +296,22 @@ pub async fn steered_turn_ends(orch: &Orchestrator, n: i64, cut: bool) -> String
 }
 
 pub async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head: &'static str) {
+    submit_head_for(orch, BUILDER, artifact, version, head).await;
+}
+
+pub async fn submit_head_for(
+    orch: &Orchestrator,
+    builder: &'static str,
+    artifact: &str,
+    version: i64,
+    head: &'static str,
+) {
     orch.db
         .local
         .execute_script(format!(
             "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name,
                                     created_at, updated_at, written_at_commit)
-               VALUES ('{artifact}','j-builder','create-pr',1,'{{\"title\":\"T\",\"body\":\"B\"}}',
+               VALUES ('{artifact}','{builder}','create-pr',1,'{{\"title\":\"T\",\"body\":\"B\"}}',
                        {version},'create-pr',11,11,'{head}');"
         ))
         .await
@@ -307,7 +323,7 @@ pub async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head
             Box::pin(async move {
                 cairn_core_base::merge_requests::submission::submit_published_head_conn(
                     conn,
-                    BUILDER,
+                    builder,
                     head,
                     &Default::default(),
                     12,

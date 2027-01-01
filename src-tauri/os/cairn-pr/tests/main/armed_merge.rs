@@ -21,7 +21,7 @@ use cairn_core_base::services::testing::{MockGitClient, MockHttpClient};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_pr::actions::github_fake::{
-    age_merge_attempts, git_that_releases_pins, protect_main, Answer, Forge,
+    age_merge_attempts, git_that_releases_pins, protect_main, Answer, Forge, Moment,
 };
 use cairn_pr::actions::{MrContext, PrResolutionAttribution};
 use cairn_pr::armed_merge::{
@@ -883,6 +883,69 @@ async fn a_lost_answer_disarms_once_and_a_new_arm_lands() {
         "the reviewed head is still the submitted one"
     );
     assert_eq!(forge.merges().len(), 2);
+}
+
+#[tokio::test]
+async fn a_direct_merge_marks_its_job_as_landing_only_while_it_runs() {
+    use cairn_core_base::merge_requests::landing_journal::job_is_landing;
+    use std::sync::{Arc, Mutex};
+    let Some(scenario) = Scenario::new(false, false).await else {
+        return;
+    };
+    let (_host, origin) = add_fetchable_github_origin(scenario.repo.path());
+    insert_github_app(scenario.db()).await;
+    scenario
+        .db()
+        .execute(
+            "UPDATE merge_requests SET is_local = 0, github_pr_number = 5,
+                    github_pr_url = 'https://github.com/octo/widget/pull/5' WHERE id = ?1",
+            params![scenario.context.mr_id.as_str()],
+        )
+        .await
+        .unwrap();
+    let forge = Forge::new(&origin, 5);
+    let scenario = scenario.on_forge(forge.clone()).await;
+    let config = scenario.config.path().join("config");
+    jj::tests::push_bookmark_to_origin(
+        &jj::environment(&scenario.bin, &config),
+        &jj::project_store_dir(&config, scenario.repo.path()),
+        "feature",
+    );
+    forge.open("feature");
+    protect_main(&origin);
+    scenario.finish_review("approved").await;
+
+    let job = scenario.context.job_id.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observe = || {
+        let (job, seen) = (job.clone(), seen.clone());
+        move || seen.lock().unwrap().push(job_is_landing(&job))
+    };
+    let merge = || {
+        cairn_pr::actions::merge_pr_for_operator(
+            &scenario.orch,
+            &job,
+            None,
+            Some(PrResolutionAttribution::operator_ui()),
+        )
+    };
+
+    let refused = observe();
+    forge.at(Moment::BeforeRead(1), move |_| refused());
+    forge.answer(Answer::Refuse(405, "not allowed"));
+    assert!(!job_is_landing(&job));
+    merge().await.map(|_| ()).expect_err("the forge refuses");
+    assert_eq!(*seen.lock().unwrap(), [true]);
+    assert!(!job_is_landing(&job), "a refused landing leaves no mark");
+
+    forge.after_merge(observe());
+    merge().await.map(|_| ()).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [true, true]);
+    assert!(!job_is_landing(&job), "a finished landing leaves no mark");
+    assert_eq!(
+        mr_status(scenario.db(), &scenario.context.mr_id).await,
+        "merged"
+    );
 }
 
 #[tokio::test]

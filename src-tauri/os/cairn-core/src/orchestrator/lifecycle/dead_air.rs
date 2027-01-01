@@ -11,10 +11,15 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 // WHY: A gated head can move inside a work turn, so the resting turn bounds cache reuse.
-static HEADS: LazyLock<Mutex<HashMap<String, HeadAtTurn>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HEADS: LazyLock<Mutex<Heads>> = LazyLock::new(Mutex::default);
 
 type HeadAtTurn = (String, Option<String>);
+
+#[derive(Default)]
+struct Heads {
+    resting: HashMap<String, HeadAtTurn>,
+    forgotten: u64,
+}
 
 #[derive(Debug)]
 enum Decision {
@@ -255,24 +260,51 @@ async fn decide(
     Ok((decisions, standing))
 }
 
-async fn logical_head(orch: &Orchestrator, candidate: &Candidate) -> Option<String> {
-    if let Some((turn, head)) = HEADS
-        .lock()
-        .ok()
-        .and_then(|heads| heads.get(&candidate.job_id).cloned())
-    {
-        if turn == candidate.latest_turn_id {
-            return head;
-        }
-    }
-    let head = crate::execution::cache::resolve_job_logical_head(orch, &candidate.job_id)
-        .await
-        .ok();
+// WHY: A landing or a released hold moves a head with no turn of its job.
+pub(crate) fn forget_head(job_id: &str) {
     if let Ok(mut heads) = HEADS.lock() {
-        heads.insert(
-            candidate.job_id.clone(),
-            (candidate.latest_turn_id.clone(), head.clone()),
-        );
+        heads.resting.remove(job_id);
+        heads.forgotten += 1;
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn rest_at_head_for_test(job_id: &str, turn_id: &str, head: &str) {
+    HEADS.lock().unwrap().resting.insert(
+        job_id.to_string(),
+        (turn_id.to_string(), Some(head.to_string())),
+    );
+}
+
+async fn logical_head(orch: &Orchestrator, candidate: &Candidate) -> Option<String> {
+    resting_head(&candidate.job_id, &candidate.latest_turn_id, async {
+        crate::execution::cache::resolve_job_logical_head(orch, &candidate.job_id)
+            .await
+            .ok()
+    })
+    .await
+}
+
+async fn resting_head(
+    job_id: &str,
+    turn_id: &str,
+    resolve: impl std::future::Future<Output = Option<String>>,
+) -> Option<String> {
+    let (cached, forgotten) = match HEADS.lock() {
+        Ok(heads) => (heads.resting.get(job_id).cloned(), Some(heads.forgotten)),
+        Err(_) => (None, None),
+    };
+    if let Some((_, head)) = cached.filter(|(turn, _)| turn == turn_id) {
+        return head;
+    }
+    let head = resolve.await;
+    if let Ok(mut heads) = HEADS.lock() {
+        // WHY: a head forgotten while this read was under way may be the one it returned.
+        if Some(heads.forgotten) == forgotten {
+            heads
+                .resting
+                .insert(job_id.to_string(), (turn_id.to_string(), head.clone()));
+        }
     }
     head
 }
@@ -567,5 +599,25 @@ fn record(
     });
     if let Err(error) = recorded {
         log::warn!("dead air: could not record a rung: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resting_head;
+    use crate::orchestrator::lifecycle::handoff_followup_tests::fixture_for;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_head_read_across_a_hold_release_is_not_kept() {
+        const BUILDER: &str = "j-hold-release";
+        let orch = fixture_for("dead-air-hold-release.db", BUILDER).await;
+        let read = resting_head(BUILDER, "turn-1", async {
+            crate::orchestrator::base_advance::on_branch_hold_released(&orch, BUILDER);
+            Some("submitted".to_string())
+        })
+        .await;
+        assert_eq!(read.as_deref(), Some("submitted"));
+        let next = resting_head(BUILDER, "turn-1", async { Some("carried".to_string()) }).await;
+        assert_eq!(next.as_deref(), Some("carried"));
     }
 }

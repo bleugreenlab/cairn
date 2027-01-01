@@ -4,7 +4,7 @@ use crate::landing::{
 };
 use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -426,6 +426,42 @@ pub fn is_in_flight(db: &LocalDb, attempt_id: &str) -> bool {
         .lock()
         .map(|set| set.contains(&in_flight_key(db, attempt_id)))
         .unwrap_or(true)
+}
+
+fn landing_jobs() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+    static LANDING: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    LANDING
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// WHY: An attempt's opening journal row outlives a process that stops mid-landing, so a landing that
+// has published nothing is known only to the process driving it. Marks are counted because a second
+// merge call on the same pull request can end while the first still lands.
+pub struct LandingMark(String);
+
+impl LandingMark {
+    pub fn enter(job_id: &str) -> Self {
+        *landing_jobs().entry(job_id.to_string()).or_default() += 1;
+        Self(job_id.to_string())
+    }
+}
+
+impl Drop for LandingMark {
+    fn drop(&mut self) {
+        let mut landing = landing_jobs();
+        if let Some(marks) = landing.get_mut(&self.0) {
+            *marks -= 1;
+            if *marks == 0 {
+                landing.remove(&self.0);
+            }
+        }
+    }
+}
+
+pub fn job_is_landing(job_id: &str) -> bool {
+    landing_jobs().contains_key(job_id)
 }
 
 #[derive(Debug, Clone)]

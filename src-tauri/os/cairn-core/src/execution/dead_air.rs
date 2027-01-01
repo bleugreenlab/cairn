@@ -1,5 +1,5 @@
 use crate::execution::handoff_followup::{
-    publication_in_flight, quoted, will_wake_by_itself_at, WAVE_IN_FLIGHT_SQL,
+    quoted, submission_settling, will_wake_by_itself_at, WAVE_IN_FLIGHT_SQL,
 };
 use cairn_core_base::storage::{DbResult, RowExt, TrackedConnection};
 use cairn_db::storage::QueryConn as _;
@@ -194,7 +194,7 @@ pub(crate) async fn paused(
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if resting || publication_in_flight(conn, job_id).await? {
+        if resting || submission_settling(conn, job_id).await? {
             return Ok(Some(PauseReason::Submitted));
         }
     }
