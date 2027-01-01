@@ -415,6 +415,7 @@ checks:
     - scripts/lib/extra-inputs.ts
     - scripts/lib/findings.ts
     - scripts/lib/lane-phases.ts
+    - scripts/lib/lockfile-check.ts
     - scripts/lib/plan-audit.ts
     - scripts/lib/rust-cfg-test.ts
     - scripts/lib/rust-process-outcome.ts
