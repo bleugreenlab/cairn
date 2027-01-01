@@ -14,6 +14,55 @@ pub fn resume_parent_after_task_completion(
 }
 
 #[cfg(feature = "test-utils")]
+pub mod execution_testing {
+    use crate::execution::checkpoints::ConfirmError;
+    use crate::execution::gates::sweep::{ConnRelease, ReleaseCause};
+    use crate::execution::jobs::GoalIntent;
+    use crate::orchestrator::Orchestrator;
+    use cairn_core_base::storage::{DbResult, LocalDb, TrackedConnection};
+
+    pub fn record_goal_intent(
+        orch: &Orchestrator,
+        job_id: &str,
+        intent: GoalIntent,
+    ) -> Result<(), String> {
+        crate::execution::jobs::record_goal_intent_attributed(orch, job_id, intent, None)
+    }
+
+    pub fn apply_goal_intent_at_launch(
+        orch: &Orchestrator,
+        run_id: &str,
+        native_goal: &cairn_models::interface::session::NativeGoal,
+        control: &mut dyn crate::agent_process::process::SessionControl,
+    ) -> Result<(), String> {
+        crate::backends::codex::apply_goal_intent_at_launch(orch, run_id, native_goal, control)
+    }
+
+    pub async fn confirm_artifact(
+        orch: &Orchestrator,
+        db: &LocalDb,
+        job_id: &str,
+    ) -> Result<crate::models::Artifact, ConfirmError> {
+        crate::execution::checkpoints::confirm_artifact(orch, db, job_id, None, None).await
+    }
+
+    pub async fn release_conn(
+        conn: &TrackedConnection,
+        defaults: &dyn cairn_workflow::advancement::ProjectDefaultBranches,
+        execution_id: &str,
+        now: i64,
+        cause: &ReleaseCause,
+    ) -> DbResult<bool> {
+        crate::execution::gates::sweep::release_conn(conn, defaults, execution_id, now, cause)
+            .await
+            .map(|release| matches!(release, ConnRelease::Released(_)))
+    }
+}
+
+#[cfg(feature = "test-utils")]
+pub use crate::judgment_host::testing as judgment_host_testing;
+
+#[cfg(feature = "test-utils")]
 pub mod stack_headroom {
     pub use crate::stack_headroom::*;
 }
@@ -56,6 +105,13 @@ pub mod agent_process {
 
 pub mod backends {
     pub use crate::backends::*;
+
+    #[cfg(feature = "test-utils")]
+    pub fn cairn_servers(
+        server: &cairn_models::session::mcp::McpServer,
+    ) -> cairn_models::session::mcp::McpServers {
+        crate::backends::cairn_servers(server)
+    }
 }
 
 pub mod security {

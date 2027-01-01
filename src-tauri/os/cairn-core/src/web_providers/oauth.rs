@@ -81,14 +81,16 @@ pub fn abandon(pack: &str, credential: &str) {
     let _ = store::take_pending(&pending_account(pack, credential));
 }
 
-fn granted_scopes(response_scope: Option<&str>, requested: &[String]) -> Vec<String> {
+#[doc(hidden)]
+pub fn granted_scopes(response_scope: Option<&str>, requested: &[String]) -> Vec<String> {
     match response_scope.map(str::trim).filter(|s| !s.is_empty()) {
         Some(scope) => scope.split_whitespace().map(str::to_string).collect(),
         None => requested.to_vec(),
     }
 }
 
-fn issuer_of(authorize: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn issuer_of(authorize: &str) -> Option<String> {
     let url = url::Url::parse(authorize).ok()?;
     Some(format!("{}://{}", url.scheme(), url.host_str()?))
 }
@@ -222,25 +224,4 @@ pub(super) fn adopt_legacy_record(
     relocation.source_removed();
     let _ = store::take_pending(&format!("{legacy}/pending"));
     Ok(outcome)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_absent_token_scope_means_everything_requested() {
-        let requested = vec!["a.read".to_string(), "b.write".to_string()];
-        assert_eq!(granted_scopes(None, &requested), requested);
-        assert_eq!(granted_scopes(Some("  "), &requested), requested);
-        assert_eq!(granted_scopes(Some("a.read"), &requested), vec!["a.read"]);
-    }
-
-    #[test]
-    fn the_issuer_is_the_authorize_origin() {
-        assert_eq!(
-            issuer_of("https://dash.example.test/oauth2/auth").as_deref(),
-            Some("https://dash.example.test")
-        );
-    }
 }

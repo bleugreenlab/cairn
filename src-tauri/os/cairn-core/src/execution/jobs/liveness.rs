@@ -14,7 +14,8 @@ pub enum Liveness {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum ProcessReading {
+#[doc(hidden)]
+pub enum ProcessReading {
     #[default]
     Absent,
     Warm {
@@ -30,7 +31,8 @@ impl ProcessReading {
     }
 }
 
-pub(crate) fn liveness(process: &ProcessReading, live_run_since: Option<i64>) -> Liveness {
+#[doc(hidden)]
+pub fn liveness(process: &ProcessReading, live_run_since: Option<i64>) -> Liveness {
     match process {
         ProcessReading::Warm { run_id } => Liveness::Alive {
             run_id: run_id.clone(),
@@ -263,7 +265,8 @@ impl WorkObserver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn placed_for_launch(
+    #[doc(hidden)]
+    pub fn placed_for_launch(
         &self,
         status: &str,
         claimed_at: Option<i64>,
@@ -291,7 +294,27 @@ impl WorkObserver {
         }
     }
 
-    pub(crate) fn launch_in_flight(&self, job_id: &str, runs: &[Option<&str>]) -> bool {
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_admitted_runs<'a>(mut self, runs: impl IntoIterator<Item = &'a str>) -> Self {
+        self.admitted_runs = Arc::new(runs.into_iter().map(str::to_string).collect());
+        self
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_advancing_since_boot<'a>(
+        mut self,
+        executions: impl IntoIterator<Item = &'a str>,
+        boot_at: i64,
+    ) -> Self {
+        self.advancing_executions = Arc::new(executions.into_iter().map(str::to_string).collect());
+        self.boot_at = boot_at;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn launch_in_flight(&self, job_id: &str, runs: &[Option<&str>]) -> bool {
         self.claimed_jobs.contains(job_id)
             || runs
                 .iter()
@@ -321,83 +344,5 @@ impl WorkObserver {
             }
         }
         ProcessReading::Absent
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_process_outranks_a_run_row_and_a_live_row_alone_is_unknown() {
-        let warm = ProcessReading::Warm { run_id: "r".into() };
-        assert_eq!(
-            liveness(&warm, Some(5)),
-            Liveness::Alive { run_id: "r".into() }
-        );
-    }
-
-    #[test]
-    fn a_launch_is_in_flight_while_claimed_or_admitted() {
-        let observer = WorkObserver {
-            admitted_runs: Arc::new(["queued-run".to_string()].into()),
-            ..WorkObserver::launching(["claimed"])
-        };
-        assert!(observer.launch_in_flight("claimed", &[]));
-        assert!(observer.launch_in_flight("other", &[None, Some("queued-run")]));
-        assert!(!observer.launch_in_flight("other", &[Some("old-run")]));
-    }
-
-    #[test]
-    fn a_turnless_job_is_placed_only_while_something_owns_its_way_to_a_launch() {
-        let observer = WorkObserver {
-            advancing_executions: Arc::new(["advancing".to_string()].into()),
-            boot_at: 100,
-            ..WorkObserver::nothing()
-        };
-        let placed = |status, claimed_at, launch_ended, execution, unstarted, began_at| {
-            observer.placed_for_launch(
-                status,
-                claimed_at,
-                launch_ended,
-                execution,
-                unstarted,
-                began_at,
-            )
-        };
-        assert!(placed("pending", None, false, "advancing", false, Some(1)));
-        assert!(
-            placed("pending", None, false, "idle", true, Some(150)),
-            "started this boot, its first advance carried by this process"
-        );
-        assert!(
-            !placed("pending", None, false, "idle", true, Some(50)),
-            "started before this boot and never advanced"
-        );
-        assert!(
-            !placed("pending", None, false, "idle", false, Some(150)),
-            "a pending node behind predecessors that ran"
-        );
-        assert!(placed("running", Some(150), false, "idle", false, None));
-        assert!(
-            !placed("running", None, false, "advancing", true, Some(150)),
-            "a claim with no recorded time is no evidence of a launch"
-        );
-        assert!(
-            !placed("running", Some(50), false, "advancing", true, Some(150)),
-            "a claim a predecessor host made never launches"
-        );
-        assert!(
-            !placed("running", Some(150), true, "idle", true, Some(150)),
-            "a launch that ended without a turn"
-        );
-        assert!(!placed(
-            "blocked",
-            None,
-            false,
-            "advancing",
-            true,
-            Some(150)
-        ));
     }
 }

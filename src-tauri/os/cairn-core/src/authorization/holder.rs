@@ -100,35 +100,3 @@ pub async fn holder_facts_for_run(
     .map_err(|error| error.to_string())?
     .ok_or_else(|| "this run belongs to no project, so it holds no grant".to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn every_status() -> Vec<IssueStatus> {
-        use IssueStatus::*;
-        let all = vec![
-            Backlog, Queued, Parked, Active, Waiting, Complete, Failed, Merged, Closed, Done,
-        ];
-        for status in &all {
-            match status {
-                Backlog | Queued | Parked | Active | Waiting | Complete | Failed | Merged
-                | Closed | Done => {}
-            }
-        }
-        all
-    }
-
-    #[test]
-    fn resolution_is_one_predicate_in_rust_and_sql() {
-        let sql = cairn_db::resolved_issue_statuses_sql!();
-        for status in every_status() {
-            let quoted = format!("'{status}'");
-            assert_eq!(
-                status.is_finished(),
-                sql.split(',').any(|listed| listed == quoted),
-                "{status}"
-            );
-        }
-    }
-}

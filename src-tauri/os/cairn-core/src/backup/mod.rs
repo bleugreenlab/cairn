@@ -37,6 +37,9 @@ use cairn_core_base::storage::LocalDb;
 pub use cairn_db::storage::backups::BackupStream as BackupStreamName;
 pub use restore::{RestoreKind, RestoreOptions, RestoreRequest, RestoreState, RestoreStatus};
 pub use scheduler::{trigger_manual, ManualRequest};
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use secrets_payload::testing as secrets_payload_testing;
 pub use summary::{
     readable_target, summary, BackupSummary, DestinationSummary, RunSummary, SubjectSummary,
 };
@@ -893,6 +896,12 @@ pub async fn apply_retention_for_test(
     pinned: Option<&SnapshotId>,
 ) -> Result<Pruned, BackupError> {
     apply_retention(backend, snapshots, policy, now, pinned).await
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn restore_refusal_for_test(into: &Path, live: &[PathBuf]) -> Option<String> {
+    restore::refusal(into, live)
 }
 
 pub(crate) fn remove_tree(path: &Path) {

@@ -260,39 +260,11 @@ impl TriggerIndex {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(feature = "test-utils")]
+pub mod testing {
+    pub const INDEX_TTL_SECS: i64 = super::INDEX_TTL_SECS;
 
-    #[test]
-    fn a_cached_route_set_expires_on_the_given_clock_not_the_wall_clock() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("routes")).unwrap();
-        let index = TriggerIndex::default();
-        let reads = || crate::config::routes::ROUTE_DIR_READS.with(std::cell::Cell::get);
-        let before = reads();
-        let read_at = |now: i64| {
-            index.routes(temp.path(), None, now).unwrap();
-            reads() - before
-        };
-
-        assert_eq!(read_at(1_000), 1, "the first lookup reads the directory");
-        assert_eq!(
-            read_at(1_000 + INDEX_TTL_SECS - 1),
-            1,
-            "inside the TTL the cached set is reused"
-        );
-        assert_eq!(
-            read_at(1_000 + INDEX_TTL_SECS),
-            2,
-            "at the TTL the set is read again"
-        );
-        assert_eq!(
-            read_at(1_000),
-            3,
-            "a clock that stepped backwards reloads rather than trusting the entry"
-        );
+    pub fn invalidate(index: &super::TriggerIndex) {
         index.invalidate();
-        assert_eq!(read_at(1_000), 4, "an invalidation reloads at once");
     }
 }

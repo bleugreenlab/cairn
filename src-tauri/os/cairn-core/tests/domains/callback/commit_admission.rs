@@ -1,0 +1,313 @@
+mod tests {
+    use cairn_common::protocol::CallbackRequest;
+    use cairn_core::internal::callback::commit_admission::commit_posture_refusal;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::run_context::*;
+    use cairn_core_base::storage::LocalDb;
+    use cairn_core_base::storage::SearchIndex;
+    use std::sync::Arc;
+
+    async fn local_dbs() -> std::sync::Arc<DbState> {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let db = LocalDb::open_migrated_for_test(dir.join("p.turso.db"))
+            .await
+            .unwrap();
+        let search = SearchIndex::open_or_create(dir.join("p.search")).unwrap();
+        std::sync::Arc::new(DbState::new(
+            std::sync::Arc::new(db),
+            std::sync::Arc::new(search),
+        ))
+    }
+
+    #[tokio::test]
+    async fn thread_run_gets_the_canonical_thread_home() {
+        let dbs = local_dbs().await;
+        for sql in [
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
+            "INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at) VALUES ('t','p','design','active','none',1,1)",
+            "INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment) VALUES ('j','t','p','thread','thread','running',1,1,'thread')",
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('r-thread','p','j','live',1,1)",
+        ] {
+            dbs.local.execute(sql, ()).await.unwrap();
+        }
+
+        assert_eq!(
+            lookup_home_uri_by_run_id(&dbs.local, "r-thread")
+                .await
+                .unwrap(),
+            "cairn://p/prj/t/design"
+        );
+        assert_eq!(
+            lookup_run_by_id(&dbs.local, "r-thread")
+                .await
+                .unwrap()
+                .thread_id
+                .as_deref(),
+            Some("t")
+        );
+
+        dbs.local
+            .execute("UPDATE threads SET name='channels' WHERE id='t'", ())
+            .await
+            .unwrap();
+        let request = CallbackRequest {
+            answer_bound_ms: None,
+            cwd: String::new(),
+            run_id: Some("r-thread".to_string()),
+            tool: "write".to_string(),
+            payload: serde_json::json!({}),
+            tool_use_id: None,
+            thread_id: None,
+            origin: None,
+            callback_id: None,
+        };
+        let target = cairn_core_base::resource_support::home::resolve_home_relative_resource_uri(
+            &dbs,
+            &request,
+            "cairn:~/tasks",
+        )
+        .await
+        .unwrap();
+        assert_eq!(target, "cairn://p/prj/t/channels/tasks");
+        assert!(
+            cairn_core_base::resource_support::blocking::blocking_append_kind(
+                &cairn_common::contract::ChangeItem {
+                    target,
+                    mode: cairn_core::internal::callback::types::ChangeMode::Append,
+                    payload: Some(serde_json::json!({})),
+                }
+            )
+            .is_some(),
+            "the live-resolved tasks URI must enter blocking task routing"
+        );
+    }
+
+    async fn seed_run(db: &LocalDb) {
+        for sql in [
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
+            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',7,'T','active',1,1)",
+            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e','recipe','i','p','running',1,1)",
+            "INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch) VALUES ('j','e','i','p','Builder','running',1,1,'builder','agent/test')",
+            "INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at) VALUES ('r','i','p','j','live',1,1)",
+        ] {
+            db.execute(sql, ()).await.unwrap();
+        }
+    }
+
+    fn request_for_run(run_id: &str) -> CallbackRequest {
+        CallbackRequest {
+            thread_id: None,
+            run_id: Some(run_id.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_run_routed_resolves_a_private_run_to_the_private_db() {
+        let dbs = local_dbs().await;
+        seed_run(&dbs.local).await;
+        let (ctx, db) = lookup_run_routed(&dbs, &request_for_run("r"))
+            .await
+            .expect("a seeded private run resolves");
+        assert_eq!(ctx.project_key, "prj");
+        assert_eq!(ctx.run_id, "r");
+        assert!(
+            Arc::ptr_eq(&db, &dbs.local),
+            "a private run resolves to the private database (strict no-op for local installs)"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_child_run_gets_a_node_shaped_home() {
+        let dbs = local_dbs().await;
+        for sql in [
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
+            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',9,'T','active',1,1)",
+            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e','recipe','i','p','running',1,1)",
+            "INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment) VALUES ('j-b','e','i','p','Builder','running',1,1,'builder')",
+            "INSERT INTO jobs (id, execution_id, parent_job_id, issue_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment) VALUES ('j-wf','e','j-b','i','p','WF','workflow','running',1,1,'wf')",
+            "INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at) VALUES ('r-wf','i','p','j-wf','live',1,1)",
+        ] {
+            dbs.local.execute(sql, ()).await.unwrap();
+        }
+        let home = lookup_home_uri_by_run_id(&dbs.local, "r-wf").await.unwrap();
+        assert!(
+            !home.contains("/task/") && home.ends_with("/wf"),
+            "workflow home must be node-shaped, got: {home}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_run_refuses_missing_or_empty_run_identity() {
+        let dbs = local_dbs().await;
+        seed_run(&dbs.local).await;
+
+        for run_id in [None, Some(String::new())] {
+            let request = CallbackRequest {
+                cwd: "/tmp/wt".to_string(),
+                run_id,
+                ..Default::default()
+            };
+            lookup_run_routed(&dbs, &request)
+                .await
+                .err()
+                .expect("missing identity must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deictic_target_outside_a_run_names_the_canonical_form() {
+        let dbs = local_dbs().await;
+        for run_id in [None, Some(String::new())] {
+            let request = CallbackRequest {
+                run_id,
+                ..Default::default()
+            };
+            deictic_home_uri(&dbs, &request)
+                .await
+                .expect_err("no run, no home");
+        }
+
+        seed_run(&dbs.local).await;
+        let home = deictic_home_uri(&dbs, &request_for_run("r"))
+            .await
+            .expect("a live run resolves its home");
+        assert_eq!(home, "cairn://p/prj/7/1/builder");
+    }
+
+    #[tokio::test]
+    async fn a_thread_owned_run_is_refused_a_commit_and_an_issue_run_is_not() {
+        let dbs = local_dbs().await;
+        seed_run(&dbs.local).await;
+        for sql in [
+            "INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at) VALUES ('t','p','design','active','none',1,1)",
+            "INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment) VALUES ('j-t','t','p','thread','thread','running',1,1,'thread')",
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('r-thread','p','j-t','live',1,1)",
+        ] {
+            dbs.local.execute(sql, ()).await.unwrap();
+        }
+
+        commit_posture_refusal(&dbs, &request_for_run("r-thread"))
+            .await
+            .expect("a thread-owned job may not commit");
+
+        assert!(
+            commit_posture_refusal(&dbs, &request_for_run("r"))
+                .await
+                .is_none(),
+            "an ordinary issue job still commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_job_has_no_branch_is_refused_unless_its_execution_declared_base() {
+        let dbs = local_dbs().await;
+        seed_run(&dbs.local).await;
+        dbs.local
+            .execute(
+                "UPDATE jobs SET branch = NULL, base_branch = 'main', recipe_node_id = 'builder' WHERE id = 'j'",
+                (),
+            )
+            .await
+            .unwrap();
+
+        commit_posture_refusal(&dbs, &request_for_run("r"))
+            .await
+            .expect("a job with no branch may not commit");
+
+        dbs.local
+            .execute(
+                "UPDATE executions SET snapshot = '{\"branchTarget\":\"base\"}' WHERE id = 'e'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(
+            commit_posture_refusal(&dbs, &request_for_run("r"))
+                .await
+                .is_none(),
+            "an execution filed with `branch: base` works on its base by declaration"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_on_a_resolved_issue_is_told_its_branch_retired_before_resolution() {
+        let dbs = local_dbs().await;
+        seed_run(&dbs.local).await;
+        dbs.local
+            .execute("UPDATE issues SET status = 'merged' WHERE id = 'i'", ())
+            .await
+            .unwrap();
+        commit_posture_refusal(&dbs, &request_for_run("r"))
+            .await
+            .expect("a merged issue's branch takes no commits");
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_run_identity_is_not_gated() {
+        let dbs = local_dbs().await;
+        seed_run(&dbs.local).await;
+
+        for run_id in [None, Some(String::new())] {
+            let request = CallbackRequest {
+                cwd: "/tmp/wt".to_string(),
+                run_id,
+                ..Default::default()
+            };
+            assert!(
+                commit_posture_refusal(&dbs, &request).await.is_none(),
+                "an unauthenticated write is the user's own and commits as it always has"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_request_whose_run_cannot_be_resolved_is_refused() {
+        let dbs = local_dbs().await;
+        seed_run(&dbs.local).await;
+
+        commit_posture_refusal(&dbs, &request_for_run("ghost"))
+            .await
+            .expect("an unresolvable identity may not commit");
+    }
+
+    #[tokio::test]
+    async fn simultaneous_runs_with_the_same_residence_do_not_cross_resolve() {
+        let dbs = local_dbs().await;
+        for sql in [
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p1','w','One','ONE','/repos/one',1,1)",
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p2','w','Two','TWO','/repos/two',1,1)",
+            "INSERT INTO jobs (id, project_id, node_name, status, created_at, updated_at, uri_segment) VALUES ('j1','p1','Builder','running',1,1,'builder-one')",
+            "INSERT INTO jobs (id, project_id, node_name, status, created_at, updated_at, uri_segment) VALUES ('j2','p2','Builder','running',1,1,'builder-two')",
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('r1','p1','j1','live',1,1)",
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('r2','p2','j2','live',1,1)",
+        ] {
+            dbs.local.execute(sql, ()).await.unwrap();
+        }
+
+        let shared_residence = "/home/tester/.cairn/scratch/prj.1.1.parent";
+        let first = CallbackRequest {
+            cwd: shared_residence.to_string(),
+            ..request_for_run("r1")
+        };
+        let second = CallbackRequest {
+            cwd: shared_residence.to_string(),
+            ..request_for_run("r2")
+        };
+
+        let (first, _) = lookup_run_routed(&dbs, &first).await.unwrap();
+        let (second, _) = lookup_run_routed(&dbs, &second).await.unwrap();
+        assert_eq!(
+            (first.run_id.as_str(), first.project_key.as_str()),
+            ("r1", "ONE")
+        );
+        assert_eq!(
+            (second.run_id.as_str(), second.project_key.as_str()),
+            ("r2", "TWO")
+        );
+    }
+}

@@ -505,7 +505,8 @@ async fn question_message(
     }))
 }
 
-fn first_question(questions_json: &str) -> String {
+#[doc(hidden)]
+pub fn first_question(questions_json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(questions_json)
         .ok()
         .and_then(|questions| {
@@ -525,7 +526,8 @@ fn first_question(questions_json: &str) -> String {
         .unwrap_or_else(|| "(no question text)".to_string())
 }
 
-fn failure_content(child: &str, detail_json: &str) -> String {
+#[doc(hidden)]
+pub fn failure_content(child: &str, detail_json: &str) -> String {
     let detail = serde_json::from_str::<serde_json::Value>(detail_json).unwrap_or_default();
     let field = |key: &str| detail.get(key).and_then(serde_json::Value::as_str);
     let what = match (field("ending"), field("reason")) {
@@ -656,25 +658,4 @@ async fn send(
     )
     .await
     .map(|_| ())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failure_message_names_the_child_and_what_happened() {
-        let message = failure_content(
-            "cairn://p/cairn/t/execution/latency",
-            r#"{"ending":"launch_refused","reason":"no model"}"#,
-        );
-        assert!(message.starts_with(
-            "Child thread cairn://p/cairn/t/execution/latency: could not launch: no model."
-        ));
-        assert!(message.contains("the operator was not notified"));
-        assert_eq!(
-            first_question(r#"[{"question":"Ship  it?\n now"}]"#),
-            "Ship it? now"
-        );
-    }
 }

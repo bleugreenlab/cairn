@@ -6,8 +6,10 @@ use super::{FactRegistry, Presence, RouteFact, SourceSpec};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{FactRow, NewFact};
 
-const MAX_STORED_CHARS: usize = cairn_core_base::storage::SNAPSHOT_CHARS;
-const MAX_STORED_LIST: usize = 64;
+#[doc(hidden)]
+pub const MAX_STORED_CHARS: usize = cairn_core_base::storage::SNAPSHOT_CHARS;
+#[doc(hidden)]
+pub const MAX_STORED_LIST: usize = 64;
 const MAX_SUMMARY_CHARS: usize = 280;
 
 pub struct Mint<'a> {
@@ -28,7 +30,8 @@ pub struct MintOwned {
     pub actor_job_id: Option<String>,
 }
 
-pub(crate) fn presence_str(presence: Presence) -> &'static str {
+#[doc(hidden)]
+pub fn presence_str(presence: Presence) -> &'static str {
     match presence {
         Presence::Active => "active",
         Presence::Away => "away",
@@ -77,7 +80,11 @@ fn bound_value(value: Value, max_chars: usize, max_list: usize) -> Value {
     }
 }
 
-fn stored_fields(spec: &SourceSpec, fields: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+#[doc(hidden)]
+pub fn stored_fields(
+    spec: &SourceSpec,
+    fields: BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
     let max_chars = spec.max_stored_chars.unwrap_or(MAX_STORED_CHARS);
     let max_list = if spec.whole_lists {
         usize::MAX
@@ -279,75 +286,4 @@ pub fn clauses_need_hydration<'c>(
             spec.is_hydrated(field)
         })
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    #[serial_test::serial(operator_presence)]
-    async fn routes_see_the_blended_presence() {
-        use crate::channels::{report_external_presence, ExternalPresence};
-        for (state, presence) in [
-            (ExternalPresence::Present, Presence::Active),
-            (ExternalPresence::Away, Presence::Away),
-            (ExternalPresence::Present, Presence::Active),
-            (ExternalPresence::Unknown, Presence::Away),
-        ] {
-            report_external_presence("home-assistant", state, None).unwrap();
-            assert_eq!(
-                presence_str(operator_presence().await),
-                presence_str(presence)
-            );
-        }
-    }
-
-    #[test]
-    fn stored_fields_drop_hydrated_and_unregistered_fields_and_bound_the_rest() {
-        let registry = FactRegistry::default();
-        let spec = registry.source("channel_message").unwrap();
-        let fields = BTreeMap::from([
-            (
-                "text".to_string(),
-                Value::String("the whole message".into()),
-            ),
-            ("mystery".to_string(), Value::Bool(true)),
-            (
-                "conversationLabel".to_string(),
-                Value::String("x".repeat(MAX_STORED_CHARS + 5)),
-            ),
-        ]);
-        let stored = stored_fields(spec, fields);
-        assert_eq!(stored.keys().collect::<Vec<_>>(), vec!["conversationLabel"]);
-        assert_eq!(
-            stored["conversationLabel"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count(),
-            MAX_STORED_CHARS + 1
-        );
-
-        let attention = registry.source("attention").unwrap();
-        let labels = Value::Array((0..100).map(|n| Value::String(n.to_string())).collect());
-        let stored = stored_fields(
-            attention,
-            BTreeMap::from([("label".to_string(), labels.clone())]),
-        );
-        assert_eq!(stored["label"].as_array().unwrap().len(), MAX_STORED_LIST);
-
-        for source in ["post_created", "post_commented"] {
-            let spec = registry.source(source).unwrap();
-            let stored = stored_fields(
-                spec,
-                BTreeMap::from([("mentions".to_string(), labels.clone())]),
-            );
-            assert_eq!(
-                stored["mentions"].as_array().unwrap().len(),
-                100,
-                "{source}"
-            );
-        }
-    }
 }

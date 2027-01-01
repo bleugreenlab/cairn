@@ -7,7 +7,8 @@ use tokio::sync::Semaphore;
 // WHY: a note for each unseen image can outgrow the result it is meant to survive in, so past this
 // many one summary names them all.
 const SEPARATE_NOTES: usize = 4;
-const SUMMARY_ADDRESS_BYTES: usize = 2_000;
+#[doc(hidden)]
+pub const SUMMARY_ADDRESS_BYTES: usize = 2_000;
 
 // WHY: one image can decode to 160 MB and hold a core for about a second, and agents choose the
 // images.
@@ -174,7 +175,8 @@ pub async fn fit(limits: Limits, wanted: Vec<Wanted>) -> FittedImages {
     fitted
 }
 
-fn unseen_summary(unseen: &[Option<&str>], total: usize, at_once: usize) -> String {
+#[doc(hidden)]
+pub fn unseen_summary(unseen: &[Option<&str>], total: usize, at_once: usize) -> String {
     let mut numbered: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
     let mut others = BTreeSet::new();
     for address in unseen.iter().flatten() {
@@ -259,35 +261,4 @@ fn unseen_summary(unseen: &[Option<&str>], total: usize, at_once: usize) -> Stri
     }
     summary.push(']');
     summary
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_summary_stays_bounded_and_counts_what_it_could_not_list() {
-        let addresses: Vec<String> = (0..4_000)
-            .map(|number| format!("cairn://p/x/1/images/{}", number * 2))
-            .collect();
-        let mut unseen: Vec<Option<&str>> =
-            addresses.iter().map(|one| Some(one.as_str())).collect();
-        unseen.push(None);
-        let summary = unseen_summary(&unseen, 4_009, 8);
-        assert!(
-            summary.len() < SUMMARY_ADDRESS_BYTES + 600,
-            "{}",
-            summary.len()
-        );
-        let listed = summary
-            .split_once("N = ")
-            .and_then(|(_, rest)| rest.split_once('.'))
-            .map(|(numbers, _)| numbers.split(", ").count())
-            .unwrap();
-        assert!(
-            summary.contains(&format!("{} more addresses do not fit", 4_000 - listed)),
-            "{summary}"
-        );
-        assert!(summary.contains("1 of them were not stored"), "{summary}");
-    }
 }

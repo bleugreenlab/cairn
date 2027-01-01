@@ -20,5 +20,8 @@ pub use export::{
     NoExportProgress,
 };
 pub use fleet::*;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use inspection::testing as inspection_testing;
 pub use inspection::{inspect_remote_stores_and_escrow, TeardownInspectionError};
 pub use quiesce::{InFlight, QuiesceGate, QuiesceGuard, MOVE_REFUSAL, QUIESCE_REFUSAL};

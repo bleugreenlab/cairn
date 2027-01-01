@@ -8,6 +8,8 @@ use cairn_core::execution::jobs::CallBranchPolicy;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
+mod retention_tests;
+
 mod redispatch_tests {
     use super::*;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;

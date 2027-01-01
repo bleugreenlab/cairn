@@ -22,24 +22,3 @@ pub fn retired_depends_on(payload: Option<&serde_json::Value>) -> Option<&'stati
         .any(|key| map.contains_key(*key))
         .then_some(DEPENDS_ON_RETIRED)
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_payload_naming_the_retired_key_is_refused_in_either_spelling() {
-        for payload in [
-            serde_json::json!({"depends_on": []}),
-            serde_json::json!({"dependsOn": ["cairn://p/cairn/1"]}),
-        ] {
-            assert_eq!(
-                super::retired_depends_on(Some(&payload)),
-                Some(super::DEPENDS_ON_RETIRED)
-            );
-        }
-        assert_eq!(
-            super::retired_depends_on(Some(&serde_json::json!({"title": "t"}))),
-            None
-        );
-        assert_eq!(super::retired_depends_on(None), None);
-    }
-}

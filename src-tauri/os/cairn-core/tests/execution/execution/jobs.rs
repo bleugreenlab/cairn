@@ -1,12 +1,16 @@
 mod branch_posture;
 mod calls;
+mod goal_intent;
 mod launch_context;
 mod lifecycle;
+mod liveness;
 mod node_selection;
 mod ordinary_admission;
 mod persistence;
+mod private_lane;
 mod refusal_failover;
 mod snapshots;
+mod speech;
 mod stale_plan;
 mod turns;
 mod workflow;

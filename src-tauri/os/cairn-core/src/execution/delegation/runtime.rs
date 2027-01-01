@@ -4,7 +4,8 @@ pub mod operator_park;
 #[doc(hidden)]
 pub mod results;
 pub mod resume;
-mod return_followup;
+#[doc(hidden)]
+pub mod return_followup;
 pub mod spawn;
 pub mod spawner_stop;
 

@@ -18,9 +18,13 @@ pub use definition::{
 };
 pub use graph::{GraphEdge, RouteGraph};
 pub use held::{rearm_held_wakes, HELD_HORIZON_MS};
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use index::testing as index_testing;
 pub use index::{invalidate_trigger_index, FactLogHandle, RouteSet, ThreadConsumer};
 pub use log::{mint, spawn_mint, spawn_mint_deferred, Mint, MintOwned};
-pub(crate) use mentions::structural_mentions;
+#[doc(hidden)]
+pub use mentions::structural_mentions;
 pub(crate) use predicate::value_matches;
 pub use predicate::{
     clause_value_problem, explain_clause, matches, AddressKind, EngagementSignal, Fact,

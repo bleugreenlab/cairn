@@ -26,10 +26,10 @@ async fn insert_project(db: &LocalDb, id: &str, repo_path: &str, source: Option<
 
 #[tokio::test]
 async fn recorded_origin_policy_is_strict_and_never_reads_the_checkout() {
-    use crate::config::dev_commands::{live_terminal_commands, resolve_carveouts};
-    use crate::node_scratch::owner::ceiling_bytes;
     use cairn_common::executor_protocol::ProjectCapability::GithubCredential;
     use cairn_config::library::{trust, ProjectTrust};
+    use cairn_core::config::dev_commands::testing::{live_terminal_commands, resolve_carveouts};
+    use cairn_core::internal::node_scratch::owner::ceiling_bytes;
     use cairn_fleet::handle::RequirementsFleetInternal;
 
     let Some(jj_bin) = jj::testing::jj_bin() else {
@@ -51,7 +51,8 @@ async fn recorded_origin_policy_is_strict_and_never_reads_the_checkout() {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
     let temp = tempfile::tempdir().unwrap();
-    let orch = crate::authorization::permission::testing::test_orchestrator().await;
+    let orch = cairn_core::internal::authorization::permission::testing::test_orchestrator().await;
+    crate::common::unit_test_defaults(&orch);
     let home = orch.config_dir.clone();
     let repo = temp.path().join("checkout");
     let origin = temp.path().join("origin");
@@ -193,8 +194,8 @@ async fn recorded_origin_policy_is_strict_and_never_reads_the_checkout() {
     trust::remove(&repo);
     let terminals = terminals.unwrap();
     let accepted = ["origin-dev".into(), "checkout-dev".into()];
-    assert!(resolve_carveouts("origin-dev", &terminals, &accepted).unconfined);
-    assert!(!resolve_carveouts("checkout-dev", &terminals, &accepted).unconfined);
+    assert!(!resolve_carveouts("origin-dev", &terminals, &accepted).is_empty());
+    assert!(resolve_carveouts("checkout-dev", &terminals, &accepted).is_empty());
 
     std::fs::write(&origin_config, b"requires: [unknown-capability]\n").unwrap();
     observe();

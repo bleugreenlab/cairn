@@ -7,3 +7,7 @@ mod query;
 pub mod resume_gate;
 pub mod sweep;
 pub mod vocabulary;
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use query::testing as query_testing;

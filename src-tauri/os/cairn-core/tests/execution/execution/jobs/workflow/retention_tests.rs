@@ -4,7 +4,7 @@ use std::time::Duration;
 use cairn_core_base::library_roots::sweep_with_age;
 use cairn_core_base::storage::LocalDb;
 
-use super::{
+use cairn_core::execution::jobs::workflow::{
     delete_workflow_run_row, persist_workflow_run_row, redispatch_package, WorkflowRunRow,
 };
 

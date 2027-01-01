@@ -1,1 +1,2 @@
+mod automation;
 mod tests;

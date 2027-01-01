@@ -317,6 +317,3 @@ pub async fn announce(orch: &Orchestrator, project_id: &str, branch: &str) {
         serde_json::json!({"table": "preview_captures", "projectId": project_id}),
     );
 }
-
-#[cfg(test)]
-mod tests;

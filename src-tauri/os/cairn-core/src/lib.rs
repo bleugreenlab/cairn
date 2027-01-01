@@ -47,8 +47,6 @@ pub use cairn_symbols::symbols;
 #[doc(hidden)]
 #[doc(hidden)]
 pub mod checks_host;
-#[cfg(test)]
-mod execution_output_tests;
 pub mod teardown;
 pub mod tenet_host;
 pub mod threads;

@@ -20,6 +20,8 @@ ctor::declarative::ctor! {
     }
 }
 
+mod action_configs;
+mod address_read;
 mod agent_process;
 mod approvals_client;
 mod artifacts;
@@ -40,14 +42,18 @@ mod ended_jobs;
 mod gateway;
 mod ingress;
 mod issues;
+mod judgment_host;
 mod messages;
 mod node_scratch;
 mod notifications;
 mod notify;
+mod object_storage;
+mod previews;
 mod project_services;
 mod projects;
 #[cfg(target_os = "macos")]
 mod rebuilds;
+mod references;
 mod resource_notices;
 mod responses;
 mod routes;
@@ -58,8 +64,16 @@ mod sessions;
 mod skills;
 mod startup;
 mod storage_settings;
+mod surface_testing;
+mod system_prompt;
 mod teardown;
 mod tenets;
 mod threads;
+mod todos;
+mod tools;
+mod transcripts;
+mod updates;
+mod upstream;
 mod vcs_maintenance;
+mod web_providers;
 mod workspace;

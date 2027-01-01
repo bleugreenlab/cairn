@@ -2,6 +2,8 @@ mod ask_conditions;
 mod authoring;
 mod cancellation;
 mod census;
+mod pulse;
+mod query;
 mod resume_gate;
 mod standing_tests;
 mod sweep;

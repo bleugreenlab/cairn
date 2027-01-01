@@ -4,6 +4,8 @@ mod named;
 mod port;
 mod settlement;
 
+#[doc(hidden)]
+pub use admission::remembered_in;
 pub use admission::{admit_plain_launch, remembered_for_issue};
 pub(crate) use admission::{plain_launch_refusal, remembered_conn};
 pub use launch::{

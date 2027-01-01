@@ -57,5 +57,3 @@ fn git_cannot_discover_a_repository_above_the_seal() {
         String::from_utf8_lossy(&out.stdout).trim()
     );
 }
-
-pub(crate) use cairn_core_base::threads::testing::seed_thread_session;

@@ -10,6 +10,8 @@ use cairn_db::turso::params;
 use cairn_models::types::catalog::VerbKind;
 use std::sync::Arc;
 
+mod launch_selection_tests;
+
 pub(super) mod tests {
     use super::*;
     use cairn_config::allotment::{model_ref, parse_model_ref, ModelsConfig, Pool, PoolKind, Rung};

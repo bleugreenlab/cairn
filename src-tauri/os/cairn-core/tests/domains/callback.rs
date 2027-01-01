@@ -1,2 +1,11 @@
+mod api_client;
+mod calls;
+mod commit_admission;
+mod delivery;
+mod image_fit;
+mod read_policy;
+mod reminders;
+mod repl_lang;
 mod run_bearer;
+mod types;
 mod write_replay;

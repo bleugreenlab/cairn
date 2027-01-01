@@ -13,7 +13,8 @@ use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 // measured), so delivery waits for the burst to end.
 pub(crate) const DEFAULT_QUIET_PERIOD: Duration = Duration::from_secs(15);
 
-const MAX_COALESCE: Duration = Duration::from_secs(120);
+#[doc(hidden)]
+pub const MAX_COALESCE: Duration = Duration::from_secs(120);
 
 pub(crate) async fn record_launch_inputs(
     db: &LocalDb,
@@ -67,7 +68,8 @@ pub(crate) async fn record_launch_inputs(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ArtifactKey {
+#[doc(hidden)]
+pub struct ArtifactKey {
     pub producer_job_id: String,
     pub output_name: String,
 }
@@ -86,7 +88,8 @@ pub struct RevisionDeliveries {
 }
 
 impl RevisionDeliveries {
-    pub(crate) fn new(quiet: Duration) -> Self {
+    #[doc(hidden)]
+    pub fn new(quiet: Duration) -> Self {
         Self {
             quiet,
             pending: Mutex::new(HashMap::new()),
@@ -693,7 +696,8 @@ pub(crate) fn render_revision_message(revision: &Revision<'_>) -> String {
     message
 }
 
-fn fenced(lang: &str, body: &str) -> String {
+#[doc(hidden)]
+pub fn fenced(lang: &str, body: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
     for c in body.chars() {
@@ -708,59 +712,25 @@ fn fenced(lang: &str, body: &str) -> String {
     format!("{fence}{lang}\n{body}\n{fence}")
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod testing {
     use super::*;
 
-    fn key() -> ArtifactKey {
-        ArtifactKey {
-            producer_job_id: "j-planner".to_string(),
-            output_name: "plan".to_string(),
-        }
+    pub fn note_write(
+        deliveries: &RevisionDeliveries,
+        key: &ArtifactKey,
+        writer: &str,
+        now: Instant,
+    ) -> bool {
+        deliveries.note_write(key, writer, now)
     }
 
-    #[test]
-    fn a_burst_of_writes_settles_once_after_the_last_goes_quiet() {
-        let deliveries = RevisionDeliveries::new(Duration::from_secs(15));
-        let t0 = Instant::now();
-        assert!(deliveries.note_write(&key(), "thread", t0));
-        for offset in [3, 6, 9, 12] {
-            assert!(
-                !deliveries.note_write(&key(), "thread", t0 + Duration::from_secs(offset)),
-                "a write inside an open burst starts no second waiter"
-            );
-        }
-        assert_eq!(
-            deliveries.take_if_settled(&key(), t0 + Duration::from_secs(15)),
-            Err(Duration::from_secs(12))
-        );
-        assert_eq!(
-            deliveries.take_if_settled(&key(), t0 + Duration::from_secs(27)),
-            Ok(vec!["thread".to_string()])
-        );
-        assert!(deliveries.note_write(&key(), "thread", t0 + Duration::from_secs(40)));
-    }
-
-    #[test]
-    fn a_burst_that_never_goes_quiet_still_settles_at_the_cap() {
-        let deliveries = RevisionDeliveries::new(Duration::from_secs(15));
-        let t0 = Instant::now();
-        deliveries.note_write(&key(), "a", t0);
-        let mut t = t0;
-        while t < t0 + MAX_COALESCE {
-            t += Duration::from_secs(10);
-            deliveries.note_write(&key(), "b", t);
-        }
-        assert_eq!(
-            deliveries.take_if_settled(&key(), t0 + MAX_COALESCE),
-            Ok(vec!["a".to_string(), "b".to_string()])
-        );
-    }
-
-    #[test]
-    fn a_fence_outlasts_any_fence_inside_the_body() {
-        let body = "before\n````rust\ncode\n````\nafter";
-        let fenced = fenced("diff", body);
-        assert!(fenced.starts_with("`````diff\n"), "{fenced}");
+    pub fn take_if_settled(
+        deliveries: &RevisionDeliveries,
+        key: &ArtifactKey,
+        now: Instant,
+    ) -> Result<Vec<String>, Duration> {
+        deliveries.take_if_settled(key, now)
     }
 }

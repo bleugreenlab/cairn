@@ -5,6 +5,8 @@ use cairn_core::execution::gates::cancellation::{
 };
 use cairn_core_base::storage::DbError;
 
+mod transition_order_tests;
+
 mod tests {
     use super::*;
     use crate::execution::gates::env;

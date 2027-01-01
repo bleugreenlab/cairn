@@ -12,39 +12,9 @@ use cairn_db::turso::params;
 
 use cairn_core_base::handoff::{HandoffClosed, WithdrawalCause};
 
-fn withdrawn_response_json(cause: WithdrawalCause) -> String {
+#[doc(hidden)]
+pub fn withdrawn_response_json(cause: WithdrawalCause) -> String {
     serde_json::json!({ "withdrawn": { "cause": cause } }).to_string()
-}
-
-#[cfg(test)]
-mod withdrawal_cause_tests {
-    use super::*;
-
-    #[test]
-    fn withdrawal_causes_round_trip_including_stored_handoff_values() {
-        for (stored, cause) in [
-            ("batch_cancelled", WithdrawalCause::BatchCancelled),
-            (
-                "executor_link_dropped",
-                WithdrawalCause::ExecutorLinkDropped,
-            ),
-            ("batch_settled", WithdrawalCause::BatchSettled),
-            ("context_dropped", WithdrawalCause::ContextDropped),
-            ("operator_compact", WithdrawalCause::OperatorCompact),
-            ("operator_stop", WithdrawalCause::OperatorStop),
-            ("provider_change", WithdrawalCause::ProviderChange),
-            ("superseded", WithdrawalCause::Superseded),
-            ("retracted", WithdrawalCause::Retracted),
-            ("inline_deadline", WithdrawalCause::InlineDeadline),
-        ] {
-            let row = format!(r#"{{"withdrawn":{{"cause":"{stored}"}}}}"#);
-            assert_eq!(withdrawn_cause(Some(&row)), Some(cause));
-            assert_eq!(
-                withdrawn_cause(Some(&withdrawn_response_json(cause))),
-                Some(cause)
-            );
-        }
-    }
 }
 
 pub fn withdrawn_cause(response: Option<&str>) -> Option<WithdrawalCause> {

@@ -1,3 +1,11 @@
 mod authority_tests;
+mod check_exemption;
+mod dev_commands;
 mod mcp_servers;
+mod mcp_setup;
+mod origin_policy_tests;
+mod pack_mcp;
+mod responses;
+mod routes;
+mod secrets;
 mod skills;

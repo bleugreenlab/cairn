@@ -1,5 +1,5 @@
-use super::*;
-use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
+use cairn_core::previews::screenshots::list;
+use cairn_core_base::storage::{LocalDb, MigrationRunner, TURSO_MIGRATIONS};
 
 #[tokio::test]
 async fn route_captures_carry_over_as_labelled_screenshots() {

@@ -8,6 +8,10 @@ mod schema;
 pub mod scrub;
 mod sqlite;
 
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use sqlite::testing as sqlite_testing;
+
 use std::path::{Path, PathBuf};
 
 use cairn_common::workspace_teardown::{ExportError, ExportReport, ExportSpec};

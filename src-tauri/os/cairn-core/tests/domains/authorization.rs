@@ -1,3 +1,11 @@
 mod ask_resolution;
+mod authority_prompt;
 mod buckets;
 mod fence;
+mod grants;
+mod handoff;
+mod holder;
+mod normalize;
+mod policy;
+mod protected;
+mod revoke;

@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 pub const MAIN_DB: &str = "sqlite/cairn.db";
 
 #[derive(Default)]
-pub(super) struct ThreadLayout {
+#[doc(hidden)]
+pub struct ThreadLayout {
     paths: BTreeSet<String>,
     projects: BTreeMap<String, String>,
     next_opaque: usize,
 }
 
 impl ThreadLayout {
-    pub(super) fn allocate(&mut self, project: Option<&str>, thread: Option<&str>) -> PathBuf {
+    pub fn allocate(&mut self, project: Option<&str>, thread: Option<&str>) -> PathBuf {
         if let Some(thread) = thread.filter(|name| portable_component(name)) {
             let relative = match project {
                 Some(project) if portable_component(project) => {
@@ -74,34 +75,4 @@ fn portable_component(value: &str) -> bool {
                 | "LPT8"
                 | "LPT9"
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thread_paths_preserve_portable_ids_without_aliasing_or_traversal() {
-        let mut layout = ThreadLayout::default();
-        assert_eq!(
-            layout.allocate(Some("Cairn"), Some("thread-123")),
-            Path::new("sqlite/threads/Cairn/thread-123.db")
-        );
-        assert_eq!(
-            layout.allocate(Some("cairn"), Some("another-thread")),
-            Path::new("sqlite/unmatched-threads/by-order/1.db")
-        );
-        assert_eq!(
-            layout.allocate(Some("../outside"), Some("thread-123")),
-            Path::new("sqlite/unmatched-threads/by-order/2.db")
-        );
-        assert_eq!(
-            layout.allocate(None, Some("thread-123")),
-            Path::new("sqlite/unmatched-threads/by-id/thread-123.db")
-        );
-        assert_eq!(
-            layout.allocate(None, Some("CON")),
-            Path::new("sqlite/unmatched-threads/by-order/3.db")
-        );
-    }
 }

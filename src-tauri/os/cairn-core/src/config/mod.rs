@@ -7,8 +7,6 @@ pub mod machine_services;
 pub mod mcp_servers;
 pub mod mcp_setup;
 mod operator_save_host;
-#[cfg(test)]
-mod origin_policy_tests;
 pub mod pack;
 pub mod project_settings;
 pub mod responses;

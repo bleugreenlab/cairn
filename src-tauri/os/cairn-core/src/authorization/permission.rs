@@ -1665,11 +1665,6 @@ pub fn operator_only_approval_notice(
     .then_some("Only the operator can allow this request. An authorized parent can deny it and include a reason or workaround.")
 }
 
-#[cfg(test)]
-pub(crate) fn parses_as_crossing(tool_input: &str) -> Option<String> {
-    parse_crossing_detail(tool_input).map(|detail| detail.descriptor)
-}
-
 impl CrossingDetail {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn replay_request_for_test(&self, run_id: &str) -> McpCallbackRequest {

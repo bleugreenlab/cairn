@@ -157,6 +157,12 @@ pub struct LanePass<'a> {
 }
 
 impl LanePass<'_> {
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn again_for_test(&mut self) -> bool {
+        self.again()
+    }
+
     pub(crate) fn again(&mut self) -> bool {
         let mut flights = self.flight.lock();
         if let Some(rerun) = flights.running.get_mut(&self.key) {
@@ -894,70 +900,4 @@ pub(super) fn run_settled(orch: &Orchestrator, run_id: &str) -> Option<bool> {
     })
     .ok()?;
     Some(!status.is_some_and(|status| matches!(status.as_str(), "starting" | "live")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn concurrent_triggers_on_a_lane_run_one_pass_and_exactly_one_more() {
-        let flight = LaneSingleFlight::default();
-        let mut pass = flight.enter("w", "lane").expect("the first trigger runs");
-        for _ in 0..10 {
-            assert!(flight.enter("w", "lane").is_none());
-        }
-        let other = flight.enter("w", "other").expect("lanes are independent");
-        let call = flight
-            .enter("calls", "lane")
-            .expect("workspaces are independent");
-        drop((other, call));
-        assert!(pass.again(), "triggers during the pass earn one more run");
-        assert!(!pass.again(), "and only one");
-        assert!(
-            flight.enter("w", "lane").is_some(),
-            "the ended pass freed the lane"
-        );
-    }
-
-    #[test]
-    fn a_dropped_pass_frees_its_lane() {
-        let flight = LaneSingleFlight::default();
-        let pass = flight.enter("w", "lane").unwrap();
-        assert!(flight.enter("w", "lane").is_none());
-        drop(pass);
-        assert!(flight.enter("w", "lane").is_some());
-    }
-
-    #[test]
-    fn a_trigger_racing_the_end_of_a_pass_is_never_lost() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier};
-        for _ in 0..2_000 {
-            let flight = Arc::new(LaneSingleFlight::default());
-            let served = Arc::new(AtomicUsize::new(0));
-            let barrier = Arc::new(Barrier::new(2));
-            let mut pass = flight.enter("w", "lane").unwrap();
-            let trigger = {
-                let (flight, served, barrier) = (flight.clone(), served.clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    if let Some(mut own) = flight.enter("w", "lane") {
-                        served.fetch_add(1, Ordering::SeqCst);
-                        while own.again() {}
-                    }
-                })
-            };
-            barrier.wait();
-            while pass.again() {
-                served.fetch_add(1, Ordering::SeqCst);
-            }
-            trigger.join().unwrap();
-            assert_eq!(
-                served.load(Ordering::SeqCst),
-                1,
-                "the trigger was served once"
-            );
-        }
-    }
 }

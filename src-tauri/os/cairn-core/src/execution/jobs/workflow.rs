@@ -1093,7 +1093,3 @@ pub async fn launch_standalone_workflow(
         run_id: prepared.run_id,
     })
 }
-
-#[cfg(test)]
-#[path = "workflow_retention_tests.rs"]
-mod retention_tests;

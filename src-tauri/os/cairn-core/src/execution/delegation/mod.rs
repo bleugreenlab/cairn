@@ -122,26 +122,28 @@ pub struct SpawnTaskPacketsInput<'a> {
     pub background: bool,
 }
 
-pub(crate) struct CreateDelegatedPacketInput<'a> {
-    parent_job_id: &'a str,
-    parent_turn_id: Option<&'a str>,
-    parent_tool_use_id: Option<&'a str>,
-    title: &'a str,
-    problem_statement: &'a str,
-    agent_config_id: &'a str,
-    cwd: &'a str,
-    fence: Option<crate::models::Fence>,
-    read_only: bool,
-    acceptance: Vec<String>,
-    output_contract: DelegatedOutputContract,
-    session: DelegatedSessionStrategy,
-    requested_skills: Option<&'a [String]>,
-    task_index: Option<i32>,
-    models: Option<&'a [AllotmentEntry]>,
-    background: bool,
+#[doc(hidden)]
+pub struct CreateDelegatedPacketInput<'a> {
+    pub parent_job_id: &'a str,
+    pub parent_turn_id: Option<&'a str>,
+    pub parent_tool_use_id: Option<&'a str>,
+    pub title: &'a str,
+    pub problem_statement: &'a str,
+    pub agent_config_id: &'a str,
+    pub cwd: &'a str,
+    pub fence: Option<crate::models::Fence>,
+    pub read_only: bool,
+    pub acceptance: Vec<String>,
+    pub output_contract: DelegatedOutputContract,
+    pub session: DelegatedSessionStrategy,
+    pub requested_skills: Option<&'a [String]>,
+    pub task_index: Option<i32>,
+    pub models: Option<&'a [AllotmentEntry]>,
+    pub background: bool,
 }
 
-pub(crate) fn create_or_reuse_task_packet(
+#[doc(hidden)]
+pub fn create_or_reuse_task_packet(
     existing: &[DelegatedWorkPacket],
     input: CreateDelegatedPacketInput<'_>,
     select_skills: impl FnOnce() -> Result<cairn_domain::TaskSkillSelection, String>,
@@ -265,109 +267,5 @@ pub fn create_call_packet(input: CreateCallPacketInput<'_>) -> DelegatedWorkPack
         owed_by_notice: false,
         task_skills: Default::default(),
         created_at: chrono::Utc::now().timestamp(),
-    }
-}
-
-#[cfg(test)]
-mod call_packet_tests {
-    use super::*;
-
-    fn task_input<'a>(prompt: &'a str) -> CreateDelegatedPacketInput<'a> {
-        CreateDelegatedPacketInput {
-            parent_job_id: "parent",
-            parent_turn_id: Some("T1"),
-            parent_tool_use_id: Some("tool-1"),
-            title: "task",
-            problem_statement: prompt,
-            agent_config_id: "Explore",
-            cwd: "/tmp",
-            fence: None,
-            read_only: false,
-            acceptance: vec![],
-            output_contract: resolve_delegated_output_contract(None).unwrap(),
-            session: DelegatedSessionStrategy::default(),
-            requested_skills: None,
-            task_index: Some(0),
-            models: None,
-            background: false,
-        }
-    }
-
-    #[test]
-    fn a_retried_task_cannot_change_its_frozen_selection() {
-        use cairn_domain::TaskSkillSelection;
-        let mut first = task_input("do it");
-        first.requested_skills = Some(&[]);
-        first.read_only = true;
-        let (packet, _) =
-            create_or_reuse_task_packet(&[], first, || Ok(TaskSkillSelection::ExplicitEmpty))
-                .unwrap();
-        let names = ["different".to_string()];
-        let mut retry = task_input("do it");
-        retry.requested_skills = Some(&names);
-        let existing = [packet];
-        assert!(
-            create_or_reuse_task_packet(&existing, retry, || panic!("retry recaptured"))
-                .unwrap_err()
-                .contains("Cannot change")
-        );
-        assert_eq!(existing[0].task_skills, TaskSkillSelection::ExplicitEmpty);
-        let (reused, created) = create_or_reuse_task_packet(&existing, task_input("do it"), || {
-            panic!("retry recaptured")
-        })
-        .unwrap();
-        assert!(!created);
-        assert_eq!(reused.read_only, Some(true));
-    }
-
-    #[test]
-    fn a_retried_task_matches_its_packet_by_prompt_or_digest() {
-        let (pending, created) =
-            create_or_reuse_task_packet(&[], task_input("do it"), || Ok(Default::default()))
-                .unwrap();
-        assert!(created);
-
-        let past_pending = DelegatedWorkPacket {
-            problem_statement: None,
-            status: DelegatedStatus::Running,
-            ..pending.clone()
-        };
-        let legacy = DelegatedWorkPacket {
-            prompt_digest: None,
-            ..pending.clone()
-        };
-        for existing in [pending.clone(), past_pending, legacy] {
-            let (reused, created) = create_or_reuse_task_packet(
-                std::slice::from_ref(&existing),
-                task_input("do it"),
-                || panic!("reattach must not capture"),
-            )
-            .unwrap();
-            assert!(!created);
-            assert_eq!(reused.id, existing.id);
-        }
-        let (_, created) = create_or_reuse_task_packet(&[pending], task_input("do else"), || {
-            Ok(Default::default())
-        })
-        .unwrap();
-        assert!(created, "a different prompt is a different task");
-    }
-}
-
-#[cfg(test)]
-mod output_contract_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn unknown_preset_is_rejected() {
-        let schema = OutputSchema::Preset("nonexistent".to_string());
-        resolve_delegated_output_contract(Some(&schema)).unwrap_err();
-    }
-
-    #[test]
-    fn malformed_inline_schema_is_rejected() {
-        let schema = OutputSchema::Custom(json!({"type": "string", "pattern": "("}));
-        resolve_delegated_output_contract(Some(&schema)).unwrap_err();
     }
 }
