@@ -192,6 +192,7 @@ async fn serve(root: PathBuf, _lock: File) -> Result<(), String> {
             display_name: bootstrap.display_name.clone(),
             staged_bundle: Some(bootstrap.bundle.clone()),
             approver: None,
+            local: None,
         },
         store,
         BundleCache::new(root.join("bundles")),
@@ -283,6 +284,7 @@ mod tests {
         let (bridge, _listener) = Bridge::bind(Config {
             upstream: Arc::new(Dead),
             approvals: None,
+            local: None,
             device: Device {
                 display_name: "tablet".into(),
                 enrollment_id: "enrollment-1".into(),

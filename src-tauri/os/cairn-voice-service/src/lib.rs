@@ -1,9 +1,15 @@
 pub use cairn_config::voice::{DictationMode, VoiceModel, VoicePreferences};
 
 mod catalog;
+mod commands;
+mod host;
+mod owner;
 mod service;
 
-pub use service::{VoiceService, VoiceServiceHandle};
+pub use commands::COMMANDS;
+pub use host::VoiceHost;
+pub(crate) use service::VoiceService;
+pub use service::{VoiceServiceHandle, VOICE_EVENT_NAME};
 mod installer;
 mod supervisor;
 
@@ -166,6 +172,8 @@ pub enum VoiceError {
     Incompatible(String),
     #[error("voice engine is busy")]
     Busy,
+    #[error("voice is in use by another Cairn process on this machine")]
+    InUse,
     #[error("voice command queue is full; retry after pending audio is processed")]
     Backpressure,
     #[error("invalid voice input: {0}")]
@@ -182,7 +190,26 @@ pub enum VoiceError {
     RealtimeUnsupported,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Request,
+    Unavailable,
+    Internal,
+}
+
 impl VoiceError {
+    pub fn fault(&self) -> Fault {
+        match self {
+            VoiceError::InvalidInput(_) => Fault::Request,
+            VoiceError::UnsupportedTarget
+            | VoiceError::NotInstalled
+            | VoiceError::Busy
+            | VoiceError::InUse
+            | VoiceError::Backpressure => Fault::Unavailable,
+            _ => Fault::Internal,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             VoiceError::UnsupportedTarget => "unsupported_target",
@@ -190,6 +217,7 @@ impl VoiceError {
             VoiceError::Corrupt(_) => "corrupt_component",
             VoiceError::Incompatible(_) => "protocol_mismatch",
             VoiceError::Busy => "busy",
+            VoiceError::InUse => "in_use",
             VoiceError::Backpressure => "backpressure",
             VoiceError::InvalidInput(_) => "invalid_input",
             VoiceError::Request { .. } => "request_failed",

@@ -521,6 +521,7 @@ mod session {
                 display_name: "Laptop".into(),
                 staged_bundle: None,
                 approver: None,
+                local: None,
             },
             DeviceStore::new(home.join("device")),
             BundleCache::new(home.join("bundles")),

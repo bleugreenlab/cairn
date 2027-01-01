@@ -2527,6 +2527,7 @@ dependencies = [
 name = "cairn-voice-service"
 version = "0.14.17"
 dependencies = [
+ "base64 0.22.1",
  "cairn-common",
  "cairn-config",
  "cairn-platform",

@@ -7,7 +7,8 @@ use tokio::task::JoinHandle;
 use crate::approval::{Approvals, Approver};
 use crate::bridge::{Bridge, Config, Dead, Device, LinkReport, LinkState, Upstream, CODE_TTL};
 use crate::{
-    ActiveBundle, BundleCache, DeviceStore, Error, GuiClient, KeyLoader, RunnerIdentity, TailnetTcp,
+    ActiveBundle, BundleCache, DeviceStore, Error, GuiClient, KeyLoader, LocalCommands,
+    RunnerIdentity, TailnetTcp,
 };
 
 pub struct Endpoint {
@@ -15,6 +16,7 @@ pub struct Endpoint {
     pub display_name: String,
     pub staged_bundle: Option<String>,
     pub approver: Option<Arc<dyn Approver>>,
+    pub local: Option<Arc<dyn LocalCommands>>,
 }
 
 pub struct BridgeSession {
@@ -92,6 +94,7 @@ impl BridgeSession {
         let (bridge, listener) = Bridge::bind(Config {
             upstream,
             approvals: approvals.clone(),
+            local: endpoint.local,
             device: Device {
                 display_name: endpoint.display_name,
                 enrollment_id: enrolled.enrollment_id,

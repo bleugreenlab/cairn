@@ -11,6 +11,8 @@ mod fsutil;
 mod host;
 mod key;
 #[cfg(feature = "bridge")]
+mod local;
+#[cfg(feature = "bridge")]
 mod session;
 mod state;
 
@@ -25,6 +27,8 @@ pub use error::{Error, Offline};
 pub use fsutil::write_atomic_private;
 pub use host::{colocated_executor, host_report, host_report_counting};
 pub use key::{create_key, DeviceKey, HostKeys, KeyBacking, KeyError, KeyLoader, KeyMaterial};
+#[cfg(feature = "bridge")]
+pub use local::LocalCommands;
 #[cfg(feature = "bridge")]
 pub use session::{BridgeSession, Endpoint};
 pub use state::{DeviceState, DeviceStore};

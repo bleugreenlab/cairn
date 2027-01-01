@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::approval::Approvals;
-use crate::{ActiveBundle, Error, GuiClient, GuiSocket, InvokeResponse};
+use crate::{ActiveBundle, Error, GuiClient, GuiSocket, InvokeResponse, LocalCommands};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -28,6 +28,7 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
 pub const SUBPROTOCOL: &str = "cairn-gui.v1";
@@ -40,6 +41,8 @@ const MAX_VISIBLE_IDS: usize = 256;
 const MAX_ID_LEN: usize = 128;
 const CSRF_HEADER: &str = "x-cairn-csrf";
 const CODE_PREFIX: &str = "open-";
+const VOICE_EVENT: &str = "voice-event";
+const AUTHORIZE_CAPTURE: &str = "voice_authorize_capture";
 
 #[async_trait]
 pub trait Upstream: Send + Sync {
@@ -224,6 +227,7 @@ pub struct Device {
 pub struct Config {
     pub upstream: Arc<dyn Upstream>,
     pub approvals: Option<Arc<Approvals>>,
+    pub local: Option<Arc<dyn LocalCommands>>,
     pub device: Device,
     pub bundle: Option<ActiveBundle>,
     pub link: LinkReport,
@@ -281,6 +285,7 @@ struct Inner {
     code_ttl: Duration,
     upstream: Arc<dyn Upstream>,
     approvals: Option<Arc<Approvals>>,
+    local: Option<Arc<dyn LocalCommands>>,
     device: Device,
     bundle: RwLock<Option<ActiveBundle>>,
     link: RwLock<LinkReport>,
@@ -481,16 +486,24 @@ impl Inner {
         (cursor, gap)
     }
 
-    fn translate(&self, text: &str, forced_gap: &mut bool) -> String {
+    fn local_commands(&self) -> &[&'static str] {
+        self.local.as_deref().map_or(&[], LocalCommands::commands)
+    }
+
+    fn translate(&self, text: &str, forced_gap: &mut bool) -> Option<String> {
         let Ok(mut frame) = serde_json::from_str::<Value>(text) else {
-            return text.to_owned();
+            return Some(text.to_owned());
         };
         let event = frame
             .get("event")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // WHY: a runner's own voice service is not the one this window dictates to.
+        if event.as_deref() == Some(VOICE_EVENT) {
+            return None;
+        }
         let Some(payload) = frame.get_mut("payload").and_then(Value::as_object_mut) else {
-            return text.to_owned();
+            return Some(text.to_owned());
         };
         let cursor = payload
             .remove("cursor")
@@ -514,10 +527,10 @@ impl Inner {
                 if let Some(cursor) = cursor {
                     payload.insert("cursor".into(), json!(cursor));
                 }
-                return text.to_owned();
+                return Some(text.to_owned());
             }
         }
-        frame.to_string()
+        Some(frame.to_string())
     }
 }
 
@@ -535,6 +548,7 @@ impl Bridge {
             code_ttl: config.code_ttl,
             upstream: config.upstream,
             approvals: config.approvals,
+            local: config.local,
             device: config.device,
             bundle: RwLock::new(config.bundle),
             link: RwLock::new(config.link),
@@ -721,10 +735,11 @@ async fn session(State(inner): State<Arc<Inner>>, request: Request) -> Response 
         .iter()
         .map(|(name, ..)| *name)
         .chain(inner.approvals.iter().flat_map(|_| page_approvals()))
+        .chain(inner.local_commands().iter().copied())
         .collect();
     let acts_as_desktop = inner.acts_as_desktop();
     let refusals: serde_json::Map<String, Value> = remote_page_exceptions()
-        .filter(|_| acts_as_desktop)
+        .filter(|(command, _)| acts_as_desktop && !inner.local_commands().contains(command))
         .map(|(command, reason)| (command.to_owned(), json!(reason)))
         .collect();
     let mut body = json!({
@@ -733,6 +748,7 @@ async fn session(State(inner): State<Arc<Inner>>, request: Request) -> Response 
             "commands": commands,
             "planConfirm": true,
             "actsAsDesktop": acts_as_desktop,
+            "dictation": inner.local_commands().contains(&AUTHORIZE_CAPTURE),
             "refusals": refusals,
         },
         "csrf": session.csrf,
@@ -757,6 +773,22 @@ fn command_allowed(command: &str) -> bool {
     REMOTE_CLIENT_COMMANDS
         .iter()
         .any(|(name, ..)| *name == command)
+}
+
+fn relay(reply: InvokeResponse) -> Response {
+    let mut response = Response::new(Body::from(reply.body));
+    *response.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_TYPE, reply.content_type),
+        (header::CONTENT_ENCODING, reply.content_encoding),
+    ] {
+        if let Some(value) = value.and_then(|value| HeaderValue::from_str(&value).ok()) {
+            headers.insert(name, value);
+        }
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
@@ -789,6 +821,11 @@ async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     } else {
         call.args
     };
+    if let Some(local) = &inner.local {
+        if local.commands().contains(&call.command.as_str()) {
+            return relay(local.invoke(&call.command, args).await);
+        }
+    }
     let approvals = if inner.acts_as_desktop() {
         if let Some((_, reason)) =
             remote_page_exceptions().find(|(command, _)| *command == call.command)
@@ -825,20 +862,7 @@ async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     match reply {
         Ok(reply) => {
             inner.set_link(LinkReport::connected());
-            let mut response = Response::new(Body::from(reply.body));
-            *response.status_mut() =
-                StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let headers = response.headers_mut();
-            for (name, value) in [
-                (header::CONTENT_TYPE, reply.content_type),
-                (header::CONTENT_ENCODING, reply.content_encoding),
-            ] {
-                if let Some(value) = value.and_then(|value| HeaderValue::from_str(&value).ok()) {
-                    headers.insert(name, value);
-                }
-            }
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
+            relay(reply)
         }
         Err(error) => inner.failure(error),
     }
@@ -923,6 +947,19 @@ fn visibility_frame(text: &str) -> Option<String> {
     })
 }
 
+async fn local_event(events: &mut Option<broadcast::Receiver<String>>) -> String {
+    if let Some(events) = events {
+        loop {
+            match events.recv().await {
+                Ok(frame) => return frame,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    std::future::pending().await
+}
+
 async fn pump(
     inner: Arc<Inner>,
     mut socket: WebSocket,
@@ -931,17 +968,28 @@ async fn pump(
     _guard: SocketGuard,
 ) {
     let mut upstream_closed = false;
+    let mut local = inner.local.as_ref().map(|local| local.events());
+    // WHY: the page drops a connection whose first frame is not the runner's opening one.
+    let mut opened = false;
     loop {
         tokio::select! {
+            frame = local_event(&mut local), if opened => {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    break;
+                }
+            }
             frame = upstream.next() => {
                 let Some(text) = frame else {
                     upstream_closed = true;
                     break;
                 };
-                let out = inner.translate(&text, &mut forced_gap);
+                let Some(out) = inner.translate(&text, &mut forced_gap) else {
+                    continue;
+                };
                 if socket.send(Message::Text(out.into())).await.is_err() {
                     break;
                 }
+                opened = true;
             }
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => {
@@ -1203,6 +1251,15 @@ mod tests {
         approver: Option<Arc<dyn Approver>>,
         ttl: Duration,
     ) -> Rig {
+        rig_serving(upstream, approver, None, ttl).await
+    }
+
+    async fn rig_serving(
+        upstream: Option<Arc<dyn Upstream>>,
+        approver: Option<Arc<dyn Approver>>,
+        local: Option<Arc<dyn LocalCommands>>,
+        ttl: Duration,
+    ) -> Rig {
         let root = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
         let (bridge, listener) = Bridge::bind(Config {
@@ -1214,6 +1271,7 @@ mod tests {
                     "enrollment-1".into(),
                 ))
             }),
+            local,
             device: Device {
                 display_name: "tablet".into(),
                 enrollment_id: "enrollment-1".into(),
@@ -1680,6 +1738,209 @@ mod tests {
         assert!(session["capabilities"]["refusals"]["voice_status"]
             .as_str()
             .is_some_and(|reason| reason.contains("dictation")));
+    }
+
+    const VOICE: &[&str] = &[
+        "voice_authorize_capture",
+        "voice_status",
+        "voice_enable",
+        "voice_download_model",
+        "voice_set_preferred_model",
+        "voice_disable",
+        "voice_remove",
+        "voice_stream_start",
+        "voice_stream_feed",
+        "voice_stream_finish",
+        "voice_stream_cancel",
+        "voice_set_dictation_mode",
+        "voice_set_input_device",
+    ];
+
+    struct Voice {
+        answered: Mutex<Vec<(String, Value)>>,
+        events: broadcast::Sender<String>,
+    }
+
+    #[async_trait]
+    impl LocalCommands for Voice {
+        fn commands(&self) -> &[&'static str] {
+            VOICE
+        }
+
+        async fn invoke(&self, command: &str, args: Value) -> InvokeResponse {
+            self.answered
+                .lock()
+                .unwrap()
+                .push((command.to_owned(), args));
+            InvokeResponse {
+                status: if command == "voice_enable" { 503 } else { 200 },
+                content_type: Some("application/json".into()),
+                content_encoding: None,
+                body: Bytes::from_static(br#"{"error":"answered here"}"#),
+            }
+        }
+
+        fn events(&self) -> broadcast::Receiver<String> {
+            self.events.subscribe()
+        }
+    }
+
+    async fn rig_with_voice() -> (Rig, Arc<Voice>) {
+        let voice = Arc::new(Voice {
+            answered: Mutex::default(),
+            events: broadcast::channel(16).0,
+        });
+        let rig = rig_serving(None, None, Some(voice.clone()), CODE_TTL).await;
+        (rig, voice)
+    }
+
+    fn acting_as_desktop(acts_as_desktop: bool) -> DeviceStatus {
+        DeviceStatus {
+            expires_at: i64::MAX,
+            last_active: true,
+            acts_as_desktop,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_voice_command_is_answered_here_and_the_runner_never_hears_of_it() {
+        let (rig, voice) = rig_with_voice().await;
+        let (cookie, csrf) = rig.login().await;
+        for acts_as_desktop in [false, true] {
+            rig.bridge.set_status(acting_as_desktop(acts_as_desktop));
+            for command in VOICE {
+                let body = json!({"command": command, "args": {"data": "audio"}}).to_string();
+                let reply = rig.post(&cookie, Some(&csrf), &body).await;
+                let expected = if *command == "voice_enable" { 503 } else { 200 };
+                assert_eq!(reply.status, expected, "{command}");
+                assert_eq!(reply.body, r#"{"error":"answered here"}"#);
+                let answered = voice.answered.lock().unwrap().pop().unwrap();
+                assert_eq!(answered, (command.to_string(), json!({"data": "audio"})));
+                assert_eq!(rig.post(&cookie, None, &body).await.status, 403);
+                assert_eq!(rig.post("", Some(&csrf), &body).await.status, 401);
+            }
+            for command in ["voice_transcribe_file", "voice_cancel_transcription"] {
+                let body = json!({"command": command, "args": {}}).to_string();
+                assert_eq!(rig.post(&cookie, Some(&csrf), &body).await.status, 403);
+            }
+            let session = rig
+                .send("GET", "/_cairn/session", &[("Cookie", &cookie)], "")
+                .await;
+            let session: Value = serde_json::from_str(&session.body).unwrap();
+            let capabilities = &session["capabilities"];
+            assert_eq!(capabilities["dictation"], true);
+            for command in VOICE {
+                assert!(capabilities["refusals"].get(command).is_none(), "{command}");
+                let listed = capabilities["commands"].as_array().unwrap();
+                assert!(listed.iter().any(|name| name == command), "{command}");
+            }
+            assert_eq!(
+                capabilities["refusals"]
+                    .get("voice_transcribe_file")
+                    .is_some(),
+                acts_as_desktop
+            );
+        }
+        assert!(voice.answered.lock().unwrap().is_empty());
+        assert!(rig.fake.invoked.lock().unwrap().is_empty());
+        assert!(rig.fake.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_local_handler_dictation_is_not_offered() {
+        let rig = rig().await;
+        let (cookie, csrf) = rig.login().await;
+        let session = rig
+            .send("GET", "/_cairn/session", &[("Cookie", &cookie)], "")
+            .await;
+        let session: Value = serde_json::from_str(&session.body).unwrap();
+        assert_eq!(session["capabilities"]["dictation"], false);
+        for acts_as_desktop in [false, true] {
+            rig.bridge.set_status(acting_as_desktop(acts_as_desktop));
+            let body = r#"{"command":"voice_stream_start"}"#;
+            assert_eq!(rig.post(&cookie, Some(&csrf), body).await.status, 403);
+        }
+        assert!(rig.fake.invoked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_voice_events_follow_the_opening_frame_and_the_runners_are_dropped() {
+        struct Gated(tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<String>>>);
+
+        #[async_trait]
+        impl Upstream for Gated {
+            async fn invoke(&self, _: &str, _: &Value) -> Result<InvokeResponse, Error> {
+                unreachable!()
+            }
+
+            async fn ask(&self, _: &str, _: &Value) -> Result<InvokeResponse, Error> {
+                unreachable!()
+            }
+
+            async fn events(&self, _: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error> {
+                let (sender, receiver) = tokio::sync::mpsc::channel(8);
+                let frames = self.0.lock().await.recv().await.unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    for frame in frames {
+                        sender.send(frame).await.unwrap();
+                    }
+                    sender.closed().await;
+                });
+                Ok(Box::new(GatedEvents(receiver)))
+            }
+        }
+
+        struct GatedEvents(tokio::sync::mpsc::Receiver<String>);
+
+        #[async_trait]
+        impl UpstreamEvents for GatedEvents {
+            async fn next(&mut self) -> Option<String> {
+                self.0.recv().await
+            }
+
+            async fn send(&mut self, _: String) -> bool {
+                panic!("nothing about voice goes upstream")
+            }
+        }
+
+        let partial = |text: &str| {
+            json!({"event": "voice-event", "payload": {"type": "partial", "text": text}})
+                .to_string()
+        };
+        let hello = json!({"event": "low-data-v1", "payload": {"gap": true}}).to_string();
+        let (scripts, upstream) = tokio::sync::mpsc::channel(2);
+        let voice = Arc::new(Voice {
+            answered: Mutex::default(),
+            events: broadcast::channel(16).0,
+        });
+        let rig = rig_serving(
+            Some(Arc::new(Gated(tokio::sync::Mutex::new(upstream)))),
+            None,
+            Some(voice.clone()),
+            CODE_TTL,
+        )
+        .await;
+        let (cookie, csrf) = rig.login().await;
+        for round in ["first", "after a reconnect"] {
+            scripts
+                .send(vec![partial("the runner's"), hello.clone()])
+                .await
+                .unwrap();
+            let mut socket = rig.socket("", &cookie, &csrf).await;
+            while voice.events.receiver_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            voice.events.send(partial(round)).unwrap();
+            assert_eq!(frame(&mut socket).await["event"], "low-data-v1");
+            let event = frame(&mut socket).await;
+            assert_eq!(event["event"], "voice-event");
+            assert_eq!(event["payload"]["text"], round);
+            drop(socket);
+            while voice.events.receiver_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 
     #[tokio::test]

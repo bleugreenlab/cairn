@@ -1,4 +1,5 @@
 use super::installer::EngineCapabilities;
+use super::owner::{self, OwnerLock};
 use super::{
     current_target, model_catalog, ComponentInstaller, ComponentState, DictationMode, EngineState,
     InstallEvent, ManagedComponent, ModelPurpose, ProtocolCommand, ProtocolEvent, Transcript,
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{watch, Mutex, Notify, Semaphore};
 use uuid::Uuid;
 
 const RELEASE_BASE: &str = "https://github.com/bleugreenlab/cairn/releases/download";
@@ -75,7 +76,7 @@ struct VoiceServiceInner {
     input_device_id: Mutex<Option<String>>,
     loaded_model: Mutex<Option<VoiceModel>>,
     stream_state: Mutex<StreamState>,
-    shutting_down: AtomicBool,
+    shutting_down: watch::Sender<bool>,
     process: Mutex<Option<VoiceProcess>>,
     file_transcription_cancellations: Mutex<HashMap<String, Arc<Notify>>>,
     stream_feed_admission: Arc<Semaphore>,
@@ -83,6 +84,9 @@ struct VoiceServiceInner {
     engine_failure: Mutex<Option<VoiceFailure>>,
     restart_attempts: AtomicU32,
     emitter: Arc<dyn EventEmitter>,
+    // WHY: declared last and held here rather than by the service, so the home stays claimed until
+    // the engine and the last work in flight are gone.
+    _owner: OwnerLock,
 }
 
 #[derive(Clone)]
@@ -98,7 +102,7 @@ impl VoiceService {
         app_version: impl Into<String>,
         build_identity: impl Into<String>,
         emitter: Arc<dyn EventEmitter>,
-    ) -> Self {
+    ) -> VoiceResult<Self> {
         let engine_override = cfg!(debug_assertions)
             .then(|| std::env::var_os("CAIRN_VOICE_ENGINE_PATH").map(PathBuf::from))
             .flatten();
@@ -121,7 +125,8 @@ impl VoiceService {
         release_base: &str,
         target: Option<&'static str>,
         engine_override: Option<PathBuf>,
-    ) -> Self {
+    ) -> VoiceResult<Self> {
+        let owner = owner::claim(&data_dir)?;
         let app_version = app_version.into();
         let preferences = cairn_config::settings::load_voice_preferences(&data_dir);
         let install_emitter = emitter.clone();
@@ -163,7 +168,7 @@ impl VoiceService {
                 emit_voice_event(install_emitter.as_ref(), event);
             },
         );
-        Self {
+        Ok(Self {
             handle: VoiceServiceHandle(Arc::new(VoiceServiceInner {
                 installer,
                 config_dir: data_dir,
@@ -177,7 +182,7 @@ impl VoiceService {
                 input_device_id: Mutex::new(preferences.input_device_id),
                 loaded_model: Mutex::new(None),
                 stream_state: Mutex::new(StreamState::Idle),
-                shutting_down: AtomicBool::new(false),
+                shutting_down: watch::Sender::new(false),
                 process: Mutex::new(None),
                 file_transcription_cancellations: Mutex::new(HashMap::new()),
                 stream_feed_admission: Arc::new(Semaphore::new(8)),
@@ -185,8 +190,9 @@ impl VoiceService {
                 engine_failure: Mutex::new(None),
                 restart_attempts: AtomicU32::new(0),
                 emitter,
+                _owner: owner,
             })),
-        }
+        })
     }
 
     pub fn handle(&self) -> VoiceServiceHandle {
@@ -199,13 +205,18 @@ impl VoiceService {
         }
         let voice = self.handle.clone();
         cairn_common::task::spawn(async move {
-            voice.refresh_engine().await;
-            voice.warm_dictation_model().await;
+            tokio::select! {
+                () = async {
+                    voice.refresh_engine().await;
+                    voice.warm_dictation_model().await;
+                } => {}
+                () = voice.until_shutdown() => {}
+            }
         });
     }
 
     pub fn begin_shutdown(&self) {
-        self.handle.0.shutting_down.store(true, Ordering::Release);
+        self.handle.begin_shutdown();
     }
 
     pub async fn shutdown(self) {
@@ -267,12 +278,15 @@ impl VoiceServiceHandle {
     pub fn prewarm_dictation(&self) {
         let voice = self.clone();
         cairn_common::task::spawn(async move {
-            voice.warm_dictation_model().await;
+            tokio::select! {
+                _ = voice.warm_dictation_model() => {}
+                () = voice.until_shutdown() => {}
+            }
         });
     }
 
     async fn warm_dictation_model(&self) -> bool {
-        if self.0.shutting_down.load(Ordering::Acquire) || !self.0.enabled.load(Ordering::Acquire) {
+        if self.is_shutting_down() || !self.0.enabled.load(Ordering::Acquire) {
             return false;
         }
         if !self
@@ -344,7 +358,16 @@ impl VoiceServiceHandle {
         *self.0.preferred_dictation_model.lock().await
     }
     pub fn begin_shutdown(&self) {
-        self.0.shutting_down.store(true, Ordering::Release);
+        self.0.shutting_down.send_replace(true);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        *self.0.shutting_down.borrow()
+    }
+
+    pub(crate) async fn until_shutdown(&self) {
+        let mut shutting_down = self.0.shutting_down.subscribe();
+        let _ = shutting_down.wait_for(|begun| *begun).await;
     }
 
     pub async fn status(&self) -> VoiceResult<VoiceStatus> {
@@ -746,7 +769,7 @@ impl VoiceServiceHandle {
     }
 
     fn ensure_available(&self) -> VoiceResult<()> {
-        if self.0.shutting_down.load(Ordering::Acquire) {
+        if self.is_shutting_down() {
             return Err(VoiceError::Transport(
                 "voice service is shutting down".into(),
             ));
@@ -1103,7 +1126,8 @@ mod tests {
                 OFFLINE_RELEASES,
                 Some(TEST_TARGET),
                 None,
-            );
+            )
+            .unwrap();
             let voice = service.handle();
             assert_eq!(
                 voice.status().await.unwrap().fast_model,
@@ -1172,7 +1196,8 @@ mod tests {
             &release_base,
             None,
             None,
-        );
+        )
+        .unwrap();
         let voice = service.handle();
 
         voice.refresh_engine().await;
@@ -1210,6 +1235,7 @@ while IFS= read -r command; do
 @SCRIPT@
   esac
 done
+: > "$LOG.ended"
 "#;
 
     const COOPERATIVE: &str = r#"    *'"type":"beginStream"'*)
@@ -1371,7 +1397,8 @@ done
                     OFFLINE_RELEASES,
                     Some(TEST_TARGET),
                     engine_override,
-                ),
+                )
+                .unwrap(),
                 directory,
             }
         }
@@ -1454,6 +1481,126 @@ done
                 .find(|line| line.contains(&format!("\"type\":\"{kind}\"")))
                 .unwrap_or_else(|| panic!("no {kind} command was sent"))
         }
+    }
+
+    fn open_with_fake_engine(root: &Path) -> VoiceResult<VoiceService> {
+        VoiceService::with_engine(
+            root.to_path_buf(),
+            APP_VERSION,
+            BUILD_IDENTITY,
+            Arc::new(CapturingEmitter::new()),
+            OFFLINE_RELEASES,
+            Some(TEST_TARGET),
+            Some(root.join("fake-voice-engine")),
+        )
+    }
+
+    fn host_on(root: &Path) -> crate::VoiceHost {
+        let root = root.to_path_buf();
+        crate::VoiceHost::opening(move || open_with_fake_engine(&root))
+    }
+
+    async fn appears(path: &Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !path.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{} never appeared",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_host_waits_for_the_first_to_end_and_then_takes_over() {
+        let harness = Harness::new(COOPERATIVE);
+        let root = harness.directory.path();
+        let (first, second) = (harness.voice(), host_on(root));
+        first.stream_start().await.expect("session opens");
+
+        let args = serde_json::json!({});
+        let refused = second.invoke("voice_status", &args).await.unwrap_err();
+        assert!(matches!(refused, VoiceError::InUse), "{refused:?}");
+
+        let Harness { service, directory } = harness;
+        service.shutdown().await;
+        assert!(
+            directory.path().join("commands.log.ended").exists(),
+            "shutdown returns only once the engine has exited"
+        );
+        let refused = second.invoke("voice_status", &args).await.unwrap_err();
+        assert!(
+            matches!(refused, VoiceError::InUse),
+            "work still holding the first service keeps the home: {refused:?}"
+        );
+
+        drop(first);
+        let status = second.invoke("voice_status", &args).await.unwrap();
+        assert_eq!(status["enabled"], true);
+        second.shutdown().await;
+        assert!(second.invoke("voice_status", &args).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_work_in_flight_and_frees_the_home() {
+        let harness = Harness::new(COOPERATIVE);
+        harness.slow_loads();
+        let Harness { service, directory } = harness;
+        drop(service);
+        let host = host_on(directory.path());
+        let starting = {
+            let host = host.clone();
+            cairn_common::task::spawn(async move {
+                host.invoke("voice_stream_start", &serde_json::json!({}))
+                    .await
+            })
+        };
+        appears(&directory.path().join("commands.log")).await;
+
+        host.shutdown().await;
+        let ended = starting.await.unwrap();
+        assert!(matches!(ended, Err(VoiceError::Transport(_))), "{ended:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Err(error) = open_with_fake_engine(directory.path()) {
+            assert!(tokio::time::Instant::now() < deadline, "{error}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_killed_host_takes_its_engine_with_it() {
+        const HOME: &str = "CAIRN_VOICE_TEST_KILLED_HOST";
+        if let Some(root) = std::env::var_os(HOME).map(PathBuf::from) {
+            let service = open_with_fake_engine(&root).unwrap();
+            service.handle().stream_start().await.unwrap();
+            std::fs::write(root.join("dictating"), b"").unwrap();
+            let _ = std::io::stdin().read_line(&mut String::new());
+            return;
+        }
+
+        let Harness { service, directory } = Harness::new(COOPERATIVE);
+        drop(service);
+        let root = directory.path();
+        let mut host = cairn_common::spawn::tokio_command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "service::tests::a_killed_host_takes_its_engine_with_it",
+            ])
+            .env(HOME, root)
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        appears(&root.join("dictating")).await;
+        assert!(matches!(
+            open_with_fake_engine(root),
+            Err(VoiceError::InUse)
+        ));
+
+        host.kill().await.unwrap();
+        appears(&root.join("commands.log.ended")).await;
+        assert!(open_with_fake_engine(root).is_ok());
     }
 
     #[tokio::test]

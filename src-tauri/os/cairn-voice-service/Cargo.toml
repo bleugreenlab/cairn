@@ -10,6 +10,7 @@ cairn-common = { path = "../cairn-common" }
 cairn-config = { path = "../cairn-config" }
 cairn-platform = { path = "../cairn-platform" }
 cairn-tls = { path = "../cairn-tls" }
+base64 = "0.22"
 futures-util = "0.3"
 log = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["stream"] }
