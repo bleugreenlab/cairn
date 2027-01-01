@@ -145,6 +145,29 @@ fn the_short_form_keeps_typed_keys_and_names_the_full_contract() {
 }
 
 #[test]
+fn only_the_help_page_carries_the_contract_description() {
+    for kind in ResourceKind::ALL {
+        let Some(contract) = cairn_common::contract::contract_for(*kind) else {
+            continue;
+        };
+        let description = contract.description.trim();
+        assert!(!description.is_empty(), "{kind:?}");
+        let heading = format!("## {}\n\n", contract.name);
+        let full = affordance_for_kind(*kind);
+        let sections = full.strip_prefix(&heading).expect("a titled block");
+        assert_eq!(
+            help_page_for_kind(*kind),
+            format!("{heading}{description}\n\n{sections}")
+        );
+        let spec = affordance_spec_for_kind(*kind, None).expect("a contract");
+        let short = render_affordance_short(&spec, &ReadCaller::default(), "cairn://help");
+        for block in [&full, &short] {
+            assert!(!block.contains(description), "{kind:?}: {block}");
+        }
+    }
+}
+
+#[test]
 fn no_short_form_carries_the_universal_grep_or_modifier_lines() {
     for kind in ResourceKind::ALL {
         let Some(spec) = affordance_spec_for_kind(*kind, None) else {

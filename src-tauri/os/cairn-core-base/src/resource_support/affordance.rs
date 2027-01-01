@@ -122,7 +122,24 @@ pub fn affordance_for_kind(kind: ResourceKind) -> String {
         .unwrap_or_default()
 }
 
+pub fn help_page_for_kind(kind: ResourceKind) -> String {
+    let Some((contract, spec)) = contract_for(kind).zip(affordance_spec_for_kind(kind, None))
+    else {
+        return String::new();
+    };
+    format!(
+        "## {}\n\n{}\n\n{}",
+        spec.name,
+        contract.description.trim(),
+        affordance_sections(&spec)
+    )
+}
+
 pub fn render_affordance(spec: &AffordanceSpec) -> String {
+    format!("## {}\n\n{}", spec.name, affordance_sections(spec))
+}
+
+fn affordance_sections(spec: &AffordanceSpec) -> String {
     let mut sections = String::new();
     if !spec.links.is_empty() {
         sections.push_str("### links\n");
@@ -173,7 +190,7 @@ pub fn render_affordance(spec: &AffordanceSpec) -> String {
         }
         sections.push('\n');
     }
-    format!("## {}\n\n{}", spec.name, sections)
+    sections
 }
 
 pub fn render_affordance_short(

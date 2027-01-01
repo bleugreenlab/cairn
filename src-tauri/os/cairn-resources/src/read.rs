@@ -26,9 +26,9 @@ use super::progress::read_node_progress;
 use super::rebase::read_node_rebase;
 use super::symbols::{read_node_symbols, read_project_symbols};
 use cairn_common::read::BodyFormat;
-use cairn_core_base::resource_support::affordance::affordance_for_kind;
 use cairn_core_base::resource_support::affordance::affordance_from_spec;
 use cairn_core_base::resource_support::affordance::affordance_spec_for_kind;
+use cairn_core_base::resource_support::affordance::help_page_for_kind;
 use cairn_core_base::resource_support::home::resolve_home_relative_resource_uri;
 use cairn_core_base::resource_support::query::find_query_value;
 use cairn_core_base::resource_support::sql_values::{
@@ -5717,7 +5717,7 @@ async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -
 fn render_help(params: &[QueryParam]) -> String {
     match find_query_value(params, "kind") {
         Some(slug) => match cairn_uri::ResourceKind::from_slug(slug) {
-            Some(kind) => affordance_for_kind(kind),
+            Some(kind) => help_page_for_kind(kind),
             None => format!(
                 "Unknown resource-kind slug '{slug}' for cairn://help?kind=. Expected a kebab-case resource-kind slug such as `issue`, `node`, or `node-artifact`."
             ),
@@ -5967,6 +5967,27 @@ mod tests {
             "- axon/axon: not installed: artifact unavailable",
         ] {
             assert!(page.contains(line), "{line}\n{page}");
+        }
+    }
+
+    #[test]
+    fn workspace_search_help_describes_its_views() {
+        let params = [QueryParam {
+            key: "kind".to_string(),
+            value: "workspace-search".to_string(),
+        }];
+        let page = render_help(&params);
+        let (prose, _) = page.split_once("### filters\n").expect("filters");
+        assert!(prose.starts_with("## Workspace search\n\n"), "{page}");
+        for expected in [
+            "documents(key, uri, kind",
+            "chat_turn",
+            "hits('query'",
+            "body, snippet and row are lazy",
+            "must end in LIMIT n",
+            "Example: SELECT",
+        ] {
+            assert!(prose.contains(expected), "{expected}: {page}");
         }
     }
 
