@@ -1,9 +1,9 @@
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::inference::write_inventory;
 use cairn_core::internal::orchestrator::inference::Authoring;
 use cairn_core::internal::orchestrator::inference::Removals;
 use cairn_core_base::storage::LocalDb;
 use cairn_core_base::storage::RowExt;
+use cairn_fleet::models::inventory::load_inventory;
 use cairn_inference::import;
 use cairn_inference::import::ImportSpec;
 use cairn_inference::Engine;

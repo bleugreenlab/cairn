@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records::{
     deployment_phases, list_generations, load_verifications, requester, Gate, GenerationRow,
     VerificationRow, VERIFIED,
 };
@@ -14,11 +14,11 @@ use cairn_models::types::catalog::{Modality, VerbKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use cairn_core::internal::fleet::models::settings::{duration_label, Ms};
-use cairn_core::internal::fleet::models::{self};
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::settings::{duration_label, Ms};
+use cairn_fleet::models::{self};
 use cairn_fleet::pools::PoolKey;
 
 pub const SWEEP_EVERY: Duration = Duration::from_secs(30);

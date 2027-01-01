@@ -1,9 +1,9 @@
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::runs::batches::ledger::testing::*;
 use cairn_core::runs::batches::ledger::*;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_fleet::handle::DispatchFleetExt as _;
+use cairn_fleet::handle::TestingFleetExt as _;
 use std::time::Duration;
 use tokio::sync::mpsc;
 

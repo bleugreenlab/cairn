@@ -1,8 +1,8 @@
-use cairn_core::internal::orchestrator::inference_records::PIN_MOVE_COLUMNS;
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_db::turso::params;
+use cairn_fleet::models::records::PIN_MOVE_COLUMNS;
+use cairn_fleet::models::records::{
     digest, load_moves, load_verifications, surface_of, Gate, PinMove, VerificationRow, VERIFYING,
 };
-use cairn_db::turso::params;
 use cairn_inference::engine_pins::EnginePins;
 use cairn_inference::{
     DeploymentId, Engine, InferenceProfile, InferenceProfileId, Inventory, ProfileOrigin,
@@ -10,9 +10,10 @@ use cairn_inference::{
 
 use crate::inference_verify::{self};
 use cairn_core::internal::orchestrator::inference::{
-    load_inventory, prepare_inventory_write, save_rows_in, Authoring, Removals, INVENTORY,
+    prepare_inventory_write, save_rows_in, Authoring, Removals,
 };
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::models::inventory::{load_inventory, INVENTORY};
 
 pub const MOVED: &str = "moved";
 pub const FAILED: &str = "failed";
@@ -91,7 +92,7 @@ pub async fn start(
 ) -> Result<String, String> {
     let pool = crate::inference_generate::detected_pool(orch, pool)?;
     let db = &orch.db.local;
-    let pins = cairn_core::internal::orchestrator::inference_pins::current();
+    let pins = cairn_inference::engine_pins::current();
     let now = cairn_fleet::unix_time_ms() as i64;
     let row = {
         let held = INVENTORY.lock().await;

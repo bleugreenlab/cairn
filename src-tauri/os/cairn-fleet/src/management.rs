@@ -11,6 +11,27 @@ use serde::{Deserialize, Serialize};
 use crate::node_provision::{NodeCheck, NodeOptions};
 use crate::unix_time_ms;
 
+mod drains;
+mod enrollment;
+mod executors;
+mod host;
+mod lease;
+pub mod node;
+mod placement;
+mod roles;
+mod service_paths;
+mod service_selection;
+
+pub use drains::*;
+pub use enrollment::*;
+pub use executors::*;
+pub use host::ManagementHost;
+pub use lease::*;
+pub use placement::*;
+pub use roles::*;
+pub use service_paths::*;
+pub use service_selection::*;
+
 const RETAINED_TERMINAL_OPERATIONS: usize = 8;
 
 pub const ENROLLMENT_OPERATION_ABANDONED_AFTER: std::time::Duration =

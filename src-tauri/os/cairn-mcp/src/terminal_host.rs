@@ -7,12 +7,12 @@ use cairn_core::execution::terminal_recovery_clock::{
     terminal_owner_recovery_window_elapsed,
 };
 use cairn_core::execution::terminal_slug::slugify;
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_fleet::drain_projection::SnapshotReceipt;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use cairn_session::terminals::clear_unadvertised_exited_terminal_lease_bindings;
 pub use cairn_session::terminals::{mark_terminal_recovering, TerminalRecovery};
 use serde::Serialize;

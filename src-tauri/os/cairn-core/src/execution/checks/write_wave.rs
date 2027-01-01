@@ -470,7 +470,8 @@ async fn complete_owned_write_wave(
                     Ok(()) => break,
                     Err(error) => {
                         log::error!("write-wave {id} retains summary pending checkpoint: {error}");
-                        tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                        tokio::time::sleep(cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY)
+                            .await;
                     }
                 }
             }
@@ -777,7 +778,7 @@ async fn drive_write_wave_prepared(
                 &crate::execution::check_identity::this_platform(),
                 &orch
                     .fleet
-                    .executor_name_for_text(crate::fleet::COLOCATED_EXECUTOR_ID),
+                    .executor_name_for_text(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
             ),
         };
         durable::retry("snapshot", || {
@@ -859,7 +860,7 @@ async fn drive_write_wave_prepared(
                 &crate::execution::check_identity::this_platform(),
                 &orch
                     .fleet
-                    .executor_name_for_text(crate::fleet::COLOCATED_EXECUTOR_ID),
+                    .executor_name_for_text(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
             )
         });
     phase_marks.send_modify(|current| current.phases.fixer_count = Some(split.fixers.len()));
@@ -1022,7 +1023,10 @@ async fn drive_write_wave_prepared(
                                 log::error!(
                                     "write-wave {wave_id} retains fold pending checkpoint: {error}"
                                 );
-                                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                                tokio::time::sleep(
+                                    cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1179,7 +1183,7 @@ async fn drive_write_wave_prepared(
             Ok(()) => break,
             Err(error) => {
                 log::error!("write-wave {wave_id} retains convergence plan: {error}");
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY).await;
             }
         }
     }
@@ -1434,7 +1438,7 @@ async fn drive_write_wave_prepared(
             Ok(()) => break,
             Err(error) => {
                 log::error!("write-wave {wave_id} retains verdict aggregation: {error}");
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY).await;
             }
         }
     }
@@ -1603,7 +1607,7 @@ pub struct FixerFold<'a> {
     pub cwd: &'a str,
     pub request: &'a CellRequest,
     pub store_dir: &'a Path,
-    pub delta: &'a crate::fleet::MutationDelta,
+    pub delta: &'a cairn_common::executor_protocol::MutationDelta,
     pub fixer: &'a str,
 }
 

@@ -1,8 +1,5 @@
 pub(super) use super::requests::testing::{commit, passed_batch};
 use super::*;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt as _;
-use crate::fleet::DispatchFleetExt as _;
 use crate::runs::branch::BranchResolution;
 use crate::stack_headroom::{assert_state, within_budget};
 use cairn_common::executor_protocol::ExecutorMessage;
@@ -10,6 +7,9 @@ use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, init_project, jj_bin};
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::SearchIndex;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::CoreFleetExt as _;
+use cairn_fleet::handle::DispatchFleetExt as _;
 use tokio::sync::mpsc;
 
 #[test]
@@ -160,7 +160,7 @@ async fn submission(
             }
         };
         fleet.handle_executor_message(
-            crate::fleet::COLOCATED_EXECUTOR_ID,
+            cairn_config::fleet::COLOCATED_EXECUTOR_ID,
             generation,
             ExecutorMessage::Claim { entry_id },
         );
@@ -178,7 +178,7 @@ async fn submission(
         assert_eq!(batch.items.len(), 1, "one check, one batch item");
         let outcome = passed_batch(&request, &batch.items[0].header, generation);
         fleet.handle_executor_message(
-            crate::fleet::COLOCATED_EXECUTOR_ID,
+            cairn_config::fleet::COLOCATED_EXECUTOR_ID,
             generation,
             ExecutorMessage::Result {
                 request_id: request.request_id.clone(),

@@ -5,9 +5,9 @@ use cairn_common::executor_protocol::{
     ResidencyRuntimeConfig,
 };
 use cairn_common::object_grant::{proof_key_thumbprint, VerifyingKey};
-use cairn_core::internal::fleet::CoreFleetInternal2;
 use cairn_core_base::object_plane::{grant_events::GrantEventJournal, ObjectPlaneState};
 use cairn_fleet::connection::selected_executor;
+use cairn_fleet::handle::CoreFleetInternal2;
 use tokio::sync::mpsc;
 
 const MIRROR: &str = "mirror";

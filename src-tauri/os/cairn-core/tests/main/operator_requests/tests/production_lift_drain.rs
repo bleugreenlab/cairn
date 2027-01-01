@@ -40,7 +40,7 @@ async fn installed(with_thread: bool) -> (Orchestrator, Arc<LiftDrainConsumer>) 
     let orch = fixture().await;
     let consumer = LiftDrainConsumer::new();
     orch.operator_requests.register(consumer.clone()).unwrap();
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config
             .remote_executors
             .insert(ID.into(), remote("machine-a"));
@@ -226,7 +226,7 @@ async fn a_direct_own_lift_declines_open_cards_for_that_machine_only() {
         host: "machine-b.local".into(),
         ..remote("machine-b")
     };
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config
             .remote_executors
             .insert(ID.into(), remote("machine-a"));
@@ -259,10 +259,8 @@ async fn a_direct_own_lift_declines_open_cards_for_that_machine_only() {
         .drains
         .records(ID)[0]
         .generation;
-    let actor =
-        cairn_core::internal::fleet::management::ProvenOperator::from_appearance(appearance)
-            .unwrap();
-    cairn_core::internal::fleet::management::set_operator_drain(
+    let actor = cairn_fleet::management::ProvenOperator::from_appearance(appearance).unwrap();
+    cairn_fleet::management::set_operator_drain(
         &orch,
         "machine-a",
         false,
@@ -283,7 +281,7 @@ async fn a_direct_own_lift_declines_open_cards_for_that_machine_only() {
 #[tokio::test]
 async fn filing_without_an_operator_record_refuses_by_name() {
     let (orch, _) = installed(false).await;
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config.drains.clear_thread(ID, "none").map(|_| ())?;
         let revision = config.drains.machine_revision(ID);
         assert!(revision > 0);
@@ -310,7 +308,7 @@ async fn another_owners_change_spends_the_attempt_and_clears_nothing() {
     let (orch, _) = installed(false).await;
     let card = file_lift(&orch).await;
     let accepted = accept_card(&orch, &card).await.unwrap();
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config
             .drains
             .impose_thread(ID, "thread-b", &human("thread"), "new hold", &[], 5)
@@ -335,7 +333,7 @@ async fn another_owners_change_spends_the_attempt_and_clears_nothing() {
 async fn another_owners_hold_since_the_card_answers_changed_and_the_next_press_accepts() {
     let (orch, _) = installed(false).await;
     let card = file_lift(&orch).await;
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config
             .drains
             .impose_thread(ID, "thread-b", &human("thread"), "new hold", &[], 5)
@@ -358,7 +356,7 @@ async fn a_rename_after_acceptance_still_lifts_the_same_machine() {
     let (orch, _) = installed(false).await;
     let card = file_lift(&orch).await;
     let accepted = accept_card(&orch, &card).await.unwrap();
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config
             .remote_executors
             .insert(ID.into(), remote("machine-renamed"));
@@ -415,11 +413,11 @@ async fn crash_after_publication_before_report_never_clears_a_newer_drain() {
     let card = file_lift(&orch).await;
     let accepted = accept_card(&orch, &card).await.unwrap();
     let application = claim(&orch, &accepted).await;
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config.drains.apply_lift(application.clone()).map(|_| ())
     })
     .unwrap();
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config
             .drains
             .impose_operator(ID, &human("operator"), "second maintenance", &[], 9)
@@ -444,7 +442,7 @@ async fn real_atomic_replace_failure_has_no_effect_and_requires_fresh_acceptance
     let bytes = std::fs::read(&path).unwrap();
     let before = cairn_config::settings::read_fleet_strict(&orch.config_dir).unwrap();
 
-    let result = cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    let result = cairn_fleet::management::mutate_fleet(&orch, |config| {
         let receipt = config.drains.apply_lift(application.clone())?;
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
@@ -578,7 +576,7 @@ async fn a_report_failure_after_committed_clear_remains_recoverable_without_anot
         .execute("DROP TRIGGER refuse_lift_report", ())
         .await
         .unwrap();
-    cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+    cairn_fleet::management::mutate_fleet(&orch, |config| {
         config
             .drains
             .impose_operator(ID, &human("operator"), "replacement", &[], 3)?;

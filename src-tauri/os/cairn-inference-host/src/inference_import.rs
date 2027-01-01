@@ -9,10 +9,9 @@ use cairn_inference::{
 use sha2::{Digest, Sha256};
 
 use crate::inference_models::{read_repo, Hub};
-use cairn_core::internal::orchestrator::inference::{
-    load_inventory, write_inventory, Authoring, Removals,
-};
+use cairn_core::internal::orchestrator::inference::{write_inventory, Authoring, Removals};
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::models::inventory::load_inventory;
 
 fn github_repo(url: &str) -> Result<(String, String), String> {
     let path = url

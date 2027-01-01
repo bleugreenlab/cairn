@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records::{
     digest, load_verifications, Admission, Binding, Gate, VerificationRow,
 };
 
@@ -13,12 +13,12 @@ use super::{
 };
 use crate::inference_control::rendered_head;
 use crate::inference_generate::promotion::{self};
-use cairn_core::internal::fleet::models::store::load_pins;
 use cairn_core::internal::orchestrator::inference::{
-    load_inventory, prepare_inventory_write, save_rows_in, Authoring, Removals, RowChange,
-    INVENTORY,
+    prepare_inventory_write, save_rows_in, Authoring, Removals, RowChange,
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::models::inventory::{load_inventory, INVENTORY};
+use cairn_fleet::models::store::load_pins;
 use cairn_fleet::pools::{Pool, PoolKey};
 
 #[derive(Clone)]
@@ -183,9 +183,7 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
 
 fn keeper(generation: Option<&str>, run: Option<i64>) -> Option<String> {
     match generation {
-        Some(generation) => {
-            Some(cairn_core::internal::orchestrator::inference_records::requester(generation))
-        }
+        Some(generation) => Some(cairn_fleet::models::records::requester(generation)),
         None => run.map(crate::inference_run::requester),
     }
 }

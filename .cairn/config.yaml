@@ -555,6 +555,7 @@ checks:
     - src-tauri/cairn-orch/src/executor_distribution.rs
     - src-tauri/os/cairn-core/src/execution/**
     - src-tauri/os/cairn-core/src/fleet/mod.rs
+    - src-tauri/os/cairn-fleet/src/handle/mod.rs
     - src-tauri/os/cairn-fleet/src/colocated.rs
     - src-tauri/os/cairn-core/src/fleet/run_batch_adapter.rs
     - src-tauri/os/cairn-fleet/src/connection.rs
@@ -566,18 +567,20 @@ checks:
     - src-tauri/os/cairn-fleet/src/execution_lifetime.rs
     - src-tauri/os/cairn-fleet/src/rollout_runtime.rs
     - src-tauri/os/cairn-fleet/src/enrollment.rs
-    - src-tauri/os/cairn-core/src/fleet/listener.rs
-    - src-tauri/os/cairn-core/src/fleet/colocated.rs
-    - src-tauri/os/cairn-core/src/fleet/relay_authority.rs
+    - src-tauri/os/cairn-fleet/src/handle/listener.rs
+    - src-tauri/os/cairn-fleet/src/handle/colocated.rs
+    - src-tauri/os/cairn-fleet/src/handle/relay_authority.rs
     - src-tauri/os/cairn-fleet/src/callback_sink.rs
     - src-tauri/os/cairn-fleet/src/check_declaration.rs
-    - src-tauri/os/cairn-core/src/fleet/residency_routes.rs
+    - src-tauri/os/cairn-fleet/src/handle/residency_routes.rs
+    - src-tauri/os/cairn-fleet/src/handle/residency_routes/acquisition.rs
     - src-tauri/os/cairn-fleet/src/residency_store.rs
     - src-tauri/os/cairn-core/src/fleet/object_mirrors.rs
     - src-tauri/os/cairn-fleet/src/object_link.rs
     - src-tauri/os/cairn-core/src/fleet/purpose.rs
-    - src-tauri/os/cairn-core/src/fleet/selection.rs
-    - src-tauri/os/cairn-core/src/fleet/dispatch.rs
+    - src-tauri/os/cairn-fleet/src/handle/selection.rs
+    - src-tauri/os/cairn-fleet/src/handle/dispatch.rs
+    - src-tauri/os/cairn-fleet/src/handle/dispatch/process.rs
     - src-tauri/os/cairn-fleet/src/dispatcher.rs
     - src-tauri/os/cairn-fleet/src/eligibility.rs
     - src-tauri/os/cairn-fleet/src/resource_profiles.rs
@@ -596,22 +599,23 @@ checks:
     - src-tauri/os/cairn-fleet/src/dispatcher/shared_room.rs
     - src-tauri/os/cairn-fleet/src/seat.rs
     - src-tauri/os/cairn-fleet/src/purpose.rs
-    - src-tauri/os/cairn-core/src/fleet/assignments.rs
+    - src-tauri/os/cairn-fleet/src/handle/assignments.rs
     - src-tauri/os/cairn-fleet/src/placement_facts.rs
     - src-tauri/os/cairn-fleet/src/placement_record.rs
     - src-tauri/os/cairn-fleet/src/queue.rs
     - src-tauri/os/cairn-fleet/src/process_evidence.rs
-    - src-tauri/os/cairn-core/src/fleet/health.rs
-    - src-tauri/os/cairn-core/src/fleet/requirements.rs
+    - src-tauri/os/cairn-fleet/src/handle/health.rs
+    - src-tauri/os/cairn-fleet/src/handle/requirements.rs
     - src-tauri/os/cairn-core/src/fleet/operator_act.rs
     - src-tauri/os/cairn-fleet/src/operator_adoptions.rs
-    - src-tauri/os/cairn-core/src/fleet/check_adoptions.rs
+    - src-tauri/os/cairn-fleet/src/handle/check_adoptions.rs
     - src-tauri/os/cairn-fleet/src/check_adoptions.rs
-    - src-tauri/os/cairn-core/src/fleet/drain_projection.rs
+    - src-tauri/os/cairn-fleet/src/handle/drain_projection.rs
     - src-tauri/os/cairn-fleet/src/admission_policy.rs
     - src-tauri/os/cairn-fleet/src/drain_projection.rs
     - src-tauri/os/cairn-fleet/src/model_room.rs
     - src-tauri/os/cairn-core/src/fleet/residency.rs
+    - src-tauri/os/cairn-fleet/src/residency.rs
     - src-tauri/os/cairn-fleet/src/resident_relay.rs
     - src-tauri/os/cairn-fleet/src/service_placement.rs
     - src-tauri/os/cairn-common/src/executor_protocol.rs

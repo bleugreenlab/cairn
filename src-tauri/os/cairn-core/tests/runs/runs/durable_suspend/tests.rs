@@ -3,8 +3,8 @@ use super::{testing::*, *};
 mod adoption {
     use super::*;
     use cairn_common::executor_protocol::{ExecutorMessage, ReauthorizedTransfer};
-    use cairn_core::internal::fleet::{DispatchFleetExt as _, TestingFleetExt as _};
     use cairn_core::runs::batches::{adopted, PersistedSettlement};
+    use cairn_fleet::handle::{DispatchFleetExt as _, TestingFleetExt as _};
 
     #[tokio::test]
     async fn a_loss_whose_call_was_never_resumed_resumes_it_after_a_restart() {

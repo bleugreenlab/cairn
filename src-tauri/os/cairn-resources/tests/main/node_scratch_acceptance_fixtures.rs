@@ -526,7 +526,7 @@ impl Node {
     }
 
     pub(crate) async fn drain(&self, machine: &str, drained: bool) {
-        cairn_core::internal::fleet::management::mutate_fleet(self.orch(), |config| {
+        cairn_fleet::management::mutate_fleet(self.orch(), |config| {
             if drained {
                 config.drains.impose_thread(
                     machine,

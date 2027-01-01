@@ -1,4 +1,4 @@
-use cairn_core::internal::fleet::ListenerFleetExt as _;
+use cairn_fleet::handle::ListenerFleetExt as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1172,7 +1172,7 @@ async fn an_attach_grants_the_scratches_it_advertises_before_it_returns() {
         .orch
         .fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::current(advertisement),
+            cairn_fleet::enrollment::ExecutorHello::current(advertisement),
             sender,
             true,
         )
@@ -1208,7 +1208,7 @@ async fn advertised_unknown_scratch_is_retained_but_known_closed_scratch_is_dele
         .orch
         .fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::current(advertisement),
+            cairn_fleet::enrollment::ExecutorHello::current(advertisement),
             sender,
             true,
         )
@@ -1238,7 +1238,7 @@ async fn an_unacknowledged_close_is_asked_again_on_every_maintenance_pass() {
         .orch
         .fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::current(advertisement(&world.scratch_id)),
+            cairn_fleet::enrollment::ExecutorHello::current(advertisement(&world.scratch_id)),
             sender,
             true,
         )
@@ -1411,7 +1411,7 @@ async fn cas_http_requires_proof_of_unscoped_digests_and_scopes_snapshot_reads()
         .orch
         .fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::current(advertisement(&world.scratch_id)),
+            cairn_fleet::enrollment::ExecutorHello::current(advertisement(&world.scratch_id)),
             sender,
             true,
         )
@@ -1767,7 +1767,7 @@ async fn cas_http_requires_proof_of_unscoped_digests_and_scopes_snapshot_reads()
         .orch
         .fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::remote(
+            cairn_fleet::enrollment::ExecutorHello::remote(
                 advertisement(&world.scratch_id),
                 Default::default(),
                 None,
@@ -1812,7 +1812,7 @@ async fn cas_abandoned_begins_stay_bounded_per_scratch_grant() {
         .orch
         .fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::current(advertisement(&world.scratch_id)),
+            cairn_fleet::enrollment::ExecutorHello::current(advertisement(&world.scratch_id)),
             sender,
             true,
         )

@@ -534,12 +534,12 @@ mod declared_lands {
         ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct, FencedCommandReport,
         RequestAttemptOutcome,
     };
-    use cairn_core::internal::fleet::CoreFleetExt2 as _;
     use cairn_core::operator_requests::fenced_command::consumer::{
         lands_report, perform_lands, CommandRun, LandsEnd, LandsRunner, Observed,
     };
     use cairn_core::operator_requests::fenced_command::declared;
     use cairn_core::operator_requests::wait::{render_fenced_command, FencedCommandOutput};
+    use cairn_fleet::handle::CoreFleetExt2 as _;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const CONFIG: &str = r#"approvedCommands:

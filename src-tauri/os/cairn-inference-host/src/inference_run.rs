@@ -1,23 +1,22 @@
 mod stage;
 
-use cairn_core::internal::orchestrator::inference_records;
-use cairn_core::internal::orchestrator::inference_records::{
-    load_verification, VerificationRow, STARTING, VERIFIED,
-};
 use cairn_db::turso::params;
+use cairn_fleet::models::records as inference_records;
+use cairn_fleet::models::records::{load_verification, VerificationRow, STARTING, VERIFIED};
 use cairn_inference::{DeploymentId, InferenceProfileId};
 use serde::Serialize;
 
 use crate::inference_generate as generate;
 use crate::inference_overview::DownloadProgress;
 use crate::inference_verify::{deployment_on, identity_conflict, ordinary_deployment_id};
-use cairn_core::internal::fleet::models::requests::{Request, RequestState};
-use cairn_core::internal::fleet::models::{self, store::load_pins};
 use cairn_core::internal::orchestrator::inference::{
-    load_inventory, now_ms, write_inventory_held, Authoring, Removals, INVENTORY,
+    now_ms, write_inventory_held, Authoring, Removals,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::models::inventory::{load_inventory, INVENTORY};
+use cairn_fleet::models::requests::{Request, RequestState};
+use cairn_fleet::models::{self, store::load_pins};
 use cairn_fleet::pools::PoolKey;
 
 use stage::{awaiting_confirmation, why_ended};
@@ -340,7 +339,7 @@ async fn facts(orch: &Orchestrator, run: &RunRow) -> Result<Facts, String> {
         });
     let (phase, progress) = match deployment {
         Some(deployment) => (
-            cairn_core::internal::orchestrator::inference_records::load_states(db)
+            cairn_fleet::models::records::load_states(db)
                 .await?
                 .get(&deployment)
                 .map(|row| row.phase.clone()),

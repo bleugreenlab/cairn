@@ -6,13 +6,13 @@ use crate::authorization::handoff::{
 };
 use crate::execution::jobs::ResumeContext;
 use crate::execution::terminal_refs as terminal_ref;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt2 as _;
 use crate::models::{TurnState, TurnYieldReason};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::types::TerminalWaitEvent;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::CoreFleetExt2 as _;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 const COLLISION_POLL_INITIAL: Duration = Duration::from_millis(50);

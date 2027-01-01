@@ -1,8 +1,8 @@
-use crate::fleet::DispatchFleetInternal as _;
-use crate::fleet::ResidencyRoutesFleetExt as _;
-use crate::fleet::SelectionFleetInternal as _;
 use cairn_common::protocol::CallbackRequest;
 use cairn_domain::NarrowMemoryClass;
+use cairn_fleet::handle::DispatchFleetInternal as _;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
+use cairn_fleet::handle::SelectionFleetInternal as _;
 use futures_util::future::BoxFuture;
 
 use crate::authorization::fence;
@@ -22,6 +22,22 @@ impl DeclaredCheckPolicy for DeclaredChecks {
 }
 
 impl FleetHost for Orchestrator {
+    fn fleet(&self) -> &cairn_fleet::Fleet {
+        &self.fleet
+    }
+
+    fn runner_callback_url(&self) -> String {
+        crate::fleet::residency::runner_callback_url(self)
+    }
+
+    fn runner_secret(&self) -> Option<String> {
+        self.mcp_auth.get_secret_for_mcp().ok()
+    }
+
+    fn resident_repl_slugs(&self, job_id: &str) -> Vec<String> {
+        self.repl_state.resident_slugs(job_id)
+    }
+
     fn residency(&self) -> &dyn ResidencyHost {
         self.residency_ports.as_ref()
     }
@@ -143,7 +159,7 @@ impl FleetHost for Orchestrator {
 
 #[derive(Clone)]
 pub struct ResidencyPorts {
-    pub(crate) fleet: crate::fleet::Fleet,
+    pub(crate) fleet: cairn_fleet::Fleet,
     pub(super) db: std::sync::Arc<cairn_core_base::db::DbState>,
     pub(super) config_dir: std::path::PathBuf,
     pub(super) mcp_auth: std::sync::Arc<crate::callback::auth::McpAuthState>,
@@ -178,7 +194,7 @@ impl ResidencyHost for ResidencyPorts {
         &self,
         process: &cairn_common::executor_protocol::ResidentProcessSpec,
     ) -> Result<(), String> {
-        crate::fleet::residency::refuse_runner_secret_in_start(
+        cairn_fleet::residency::refuse_runner_secret_in_start(
             process,
             self.mcp_auth.get_secret_for_mcp().ok().as_deref(),
         )
@@ -262,7 +278,7 @@ impl ResidencyHost for ResidencyPorts {
             // WHY: A Workspace verdict uses the configuration sealed when it was planned,
             // never whatever the operator has at HEAD when the executor is ready.
             if context.is_workspace() && check_lane {
-                return Err(crate::fleet::Fleet::UNSEALED_WORKSPACE_CHECK.into());
+                return Err(cairn_fleet::Fleet::UNSEALED_WORKSPACE_CHECK.into());
             }
             context
                 .live_config(&self.config_dir)
@@ -272,12 +288,12 @@ impl ResidencyHost for ResidencyPorts {
     }
 }
 
-use crate::fleet::residency;
 use cairn_common::executor_protocol::{
     ResidencyAcquireRequest, ResidencyFence, ResidencyHolder, ResidencyOperation, ResidencyResult,
 };
 use cairn_fleet::lease_residency::{LeaseResidency, ResidentSubscriber, ResidentSubscriptionGuard};
 use cairn_fleet::placement::PlacementRefusal;
+use cairn_fleet::residency;
 
 impl LeaseResidency for ResidencyPorts {
     fn acquire(
@@ -287,6 +303,7 @@ impl LeaseResidency for ResidencyPorts {
         log_failure: bool,
     ) -> BoxFuture<'_, Result<ResidencyFence, PlacementRefusal>> {
         Box::pin(residency::acquire_service_residency(
+            &self.fleet,
             self,
             request,
             fenced_spawn,
@@ -299,11 +316,11 @@ impl LeaseResidency for ResidencyPorts {
     }
 
     fn renew<'a>(&'a self, fence: &'a ResidencyFence) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(residency::renew_with_ports(self, fence))
+        Box::pin(residency::renew_with_ports(&self.fleet, self, fence))
     }
 
     fn release<'a>(&'a self, fence: &'a ResidencyFence) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(residency::release_with_ports(self, fence))
+        Box::pin(residency::release_with_ports(&self.fleet, self, fence))
     }
 
     fn stop<'a>(
@@ -311,7 +328,12 @@ impl LeaseResidency for ResidencyPorts {
         fence: &'a ResidencyFence,
         process_key: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(residency::stop_with_ports(self, fence, process_key))
+        Box::pin(residency::stop_with_ports(
+            &self.fleet,
+            self,
+            fence,
+            process_key,
+        ))
     }
 
     fn service_holders(&self) -> Vec<ResidencyHolder> {

@@ -6,9 +6,9 @@ use std::time::Duration;
 use cairn_db::storage::requests as store;
 
 use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
-use crate::fleet::OperatorActStanding;
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend;
+use cairn_fleet::operator_adoptions::OperatorActStanding;
 
 const RECHECK: Duration = Duration::from_secs(30);
 

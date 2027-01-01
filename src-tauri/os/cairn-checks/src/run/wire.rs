@@ -1,9 +1,9 @@
-use crate::run::batch::PureVerdictBatchItem;
 use crate::run::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
 use cairn_common::executor_protocol::{CellRequest, CommandResourceIdentity, MutationPolicy};
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_config::project_settings::{CheckCommand, CheckResourceClass};
 use cairn_fleet::check_declaration::MemoryClass;
+use cairn_fleet::check_declaration::PureVerdictBatchItem;
 use cairn_fleet::check_declaration::{
     check_placement_work_class, configured_check_resource_key, heaviest_command_class,
 };

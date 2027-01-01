@@ -4,12 +4,12 @@ use cairn_common::executor_protocol::{
     ResidencyFootprint, ResidencyHolder, ResidencyPhase, ResidentProcess, ResidentProcessKind,
     ResidentProcessStatus, ResidentPtySize,
 };
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
 use cairn_uri::CairnResource;
 use std::sync::Arc;
 use tempfile::tempdir;

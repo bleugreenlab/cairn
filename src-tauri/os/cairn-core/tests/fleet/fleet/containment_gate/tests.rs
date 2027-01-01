@@ -331,7 +331,7 @@ fn a_stale_mismatched_or_absent_read_witness_refuses() {
 async fn a_paired_host_without_a_current_observation_is_refused() {
     let (orch, _) = cairn_core::bucket_testing::fixture().await;
     crate::unit_defaults(&orch);
-    let refused = paired_host_containment(&orch, &target(&[HOST]))
+    let refused = paired_host_containment(&orch.fleet, &orch.db.local, &target(&[HOST]))
         .await
         .unwrap_err();
     assert!(

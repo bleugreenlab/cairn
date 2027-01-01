@@ -5,14 +5,14 @@ use cairn_core::execution::checks_turn_end::{
     current_turn_end_attempt, request_turn_end_attempt, run_turn_end_checks,
     transition_turn_end_attempt,
 };
-use cairn_core::internal::fleet::{
-    CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _, TestingFleetExt as _,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_fleet::handle::{
+    CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _, TestingFleetExt as _,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -91,7 +91,7 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
             executor_protocol_version: None,
             warmth: None,
             load_context: None,
-            executor_id: cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
+            executor_id: cairn_config::fleet::COLOCATED_EXECUTOR_ID.into(),
             executor_device_id: "local-device".into(),
             executor_connection_generation: generation,
             cell_id: "cell".into(),
@@ -251,17 +251,15 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
 
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
-    orch.fleet.announce_room_for_test(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
-        generation,
-    );
+    orch.fleet
+        .announce_room_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID, generation);
     let fleet = orch.fleet.clone();
     let (grants_tx, mut grants) = mpsc::unbounded_channel::<Grant>();
     let (release_held, held_released) = oneshot::channel::<()>();
     let machine = cairn_common::task::spawn(async move {
         let answer = |request: &CellRequest, outcome: CellOutcome| {
             fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -276,7 +274,7 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
             match executor.recv().await {
                 Some(ExecutorMessage::Offer { entry_id, .. }) => {
                     fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -409,10 +407,8 @@ fn base_relative_contract() -> String {
 fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
-    orch.fleet.announce_room_for_test(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
-        generation,
-    );
+    orch.fleet
+        .announce_room_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID, generation);
     let fleet = orch.fleet.clone();
     let (grants_tx, grants) = mpsc::unbounded_channel::<String>();
     cairn_common::task::spawn(async move {
@@ -420,7 +416,7 @@ fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
             match message {
                 ExecutorMessage::Offer { entry_id, .. } => {
                     fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -433,7 +429,7 @@ fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
                     let suite = batch.items[0].header.clone();
                     let _ = grants_tx.send(suite.clone());
                     fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Result {
                             request_id: request.request_id.clone(),
@@ -595,7 +591,7 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
     h.orch.fleet.attach_announced_executor(sender);
     h.orch
         .fleet
-        .set_update_hold_for_test(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID, true);
+        .set_update_hold_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID, true);
     cairn_core::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
     std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
     h.advance_main(

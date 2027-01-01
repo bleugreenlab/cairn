@@ -1,4 +1,4 @@
-use cairn_core::internal::fleet::models::DeploymentUse;
+use cairn_fleet::models::DeploymentUse;
 use cairn_inference::served;
 use cairn_inference::served::ServedModel;
 use cairn_inference::DeploymentId;

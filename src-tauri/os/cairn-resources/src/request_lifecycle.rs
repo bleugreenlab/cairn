@@ -1,4 +1,4 @@
-use cairn_core::internal::fleet::DispatchFleetExt as _;
+use cairn_fleet::handle::DispatchFleetExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_db::turso::params;
@@ -57,7 +57,7 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
         rows.len()
     );
     for row in rows {
-        let cairn_core::internal::fleet::ParkedRequest {
+        let cairn_fleet::placement_dispatch::ParkedRequest {
             request_id,
             project_id,
             since_unix_ms: since,

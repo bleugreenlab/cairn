@@ -74,7 +74,7 @@ fn capacity_lease_scope(
         AuthorityPlace::Executor {
             runner_device_id: orch.anon_device_manager.device_id(),
             executor_id: executor_id.into(),
-            device_id: crate::fleet::management::executor_device_id(orch, executor_id),
+            device_id: cairn_fleet::management::executor_device_id(orch, executor_id),
         },
         AuthorityAction::Lease,
     )
@@ -200,7 +200,7 @@ pub async fn mint_capacity_grant(
         .validate_at(PrincipalPosition::DecisionActor)
         .map_err(|error| error.to_string())?;
 
-    let (resolved, machine) = crate::fleet::leases::machine_of(orch, &executor_id)?;
+    let (resolved, machine) = cairn_fleet::management::machine_of(orch, &executor_id)?;
     if resolved != executor_id {
         return Err("approval requires the stable executor ID, not its name".into());
     }

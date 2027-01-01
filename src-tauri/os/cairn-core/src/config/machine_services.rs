@@ -56,7 +56,7 @@ impl MachineServiceSnapshot {
             })
             .collect();
         for (executor_id, config) in &fleet.remote_executors {
-            let name = crate::fleet::management::public_name(orch, executor_id);
+            let name = cairn_fleet::management::public_name(orch, executor_id);
             let target = config.platform.target().to_string();
             let candidate = machines
                 .entry(name.clone())
@@ -197,7 +197,7 @@ pub fn clear_selections(
     if selected.is_empty() {
         return Ok(());
     }
-    crate::fleet::management::mutate_fleet(orch, |config| {
+    cairn_fleet::management::mutate_fleet(orch, |config| {
         for key in &selected {
             config.machine_services.0.remove(key);
         }

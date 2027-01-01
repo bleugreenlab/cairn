@@ -7,12 +7,6 @@ pub type PublicationRole =
     cairn_fleet::coalescing::PublicationRole<cairn_fleet::check_adoptions::CheckConsumerGuard<()>>;
 pub type CoalescedDelivery = cairn_fleet::coalescing::CoalescedDelivery<()>;
 
-pub struct PureVerdictBatchItem {
-    pub manual_request_id: Option<String>,
-    pub result_identity: cairn_domain::CheckResultIdentity,
-    pub process: cairn_common::executor_protocol::ProcessBatchItem,
-}
-
 pub fn check_stream_id(tool_use_id: &str, index: usize) -> String {
     format!("{tool_use_id}:check-{index}")
 }

@@ -5,10 +5,6 @@ use crate::pr_actions_fixtures::{
 };
 use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, ProcessBatchItemOutcome};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::CoreFleetExt as _;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeFile, RecipeNode, RecipeNodeType,
@@ -21,6 +17,10 @@ use cairn_core_base::services::{HttpClient, RealGitClient, TransportKind};
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::storage::pr_submissions::{self, Submission};
 use cairn_db::turso::params;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::CoreFleetExt as _;
+use cairn_fleet::handle::DispatchFleetExt as _;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
 use cairn_pr::actions::create_pr::prose_edit_seam;
 use cairn_pr::actions::forge_wait::{self, HeldOutcome};
 use cairn_pr::actions::github_fake::{protect_main, Forge};
@@ -743,7 +743,7 @@ impl Machine {
         let red = failing.clone();
         let (on, woken) = (answering.clone(), wake.clone());
         tokio::spawn(async move {
-            let id = cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;
+            let id = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
             let mut offered = Vec::new();
             loop {
                 tokio::select! {

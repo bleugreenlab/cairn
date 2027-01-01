@@ -6,7 +6,7 @@ mod progress;
 
 pub use host::PublicationsHost;
 
-use cairn_core::internal::fleet::SelectionFleetInternal as _;
+use cairn_fleet::handle::SelectionFleetInternal as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,11 +28,11 @@ use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core::config::project_settings::CheckResourceClass;
 use cairn_core::execution::cache::InfraScopes;
 use cairn_core::internal::execution::seal_workspace_command;
-use cairn_core::internal::fleet::KnownMachinePlatform;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::publication_port::{is_release_version, StartRequest};
 use cairn_core::security::RedactionPolicy;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::handle::KnownMachinePlatform;
 use plan::{LegVerdict, TargetSpec, ALL_TARGETS};
 
 pub use cairn_db::storage::publications::{

@@ -1,11 +1,9 @@
-use cairn_core::internal::orchestrator::inference_records::{
-    backfill_rows, list_generations, Gate,
-};
+use cairn_fleet::models::records::{backfill_rows, list_generations, Gate};
 
 use cairn_db::turso::params;
 
-use cairn_core::internal::orchestrator::inference::{load_inventory, INVENTORY};
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::models::inventory::{load_inventory, INVENTORY};
 
 pub async fn settle(db: &LocalDb, verification: &str) -> Result<Option<String>, String> {
     let _held = INVENTORY.lock().await;

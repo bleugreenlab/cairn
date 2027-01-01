@@ -7,9 +7,6 @@ use super::provisional::BatchCoordinate;
 use super::testing::{busy_home, named, test_placement};
 use super::{host_batch_testing, testing};
 use cairn_common::executor_protocol::{CellOutcome, ExecutorSelector, MutationPolicy, PinBasis};
-use cairn_core::internal::fleet::{
-    CoreFleetExt2 as _, DispatchFleetExt as _, TestingFleetExt as _,
-};
 use cairn_core::internal::runs::batches::records::{BatchResidence, RUN_NOT_EXECUTED};
 use cairn_core::internal::runs::batches::residence::{
     outdated_home_note, outdated_home_wait, pin_basis, update_gap, CannotPlace, HomeFacts,
@@ -19,6 +16,7 @@ use cairn_core::internal::runs::batches::settlement::{
     failure_without_result, BatchAnswer, PlacementNotes,
 };
 use cairn_core::internal::runs::batches::{detached, occupancy, BatchControl};
+use cairn_fleet::handle::{CoreFleetExt2 as _, DispatchFleetExt as _, TestingFleetExt as _};
 
 #[test]
 fn a_superseded_residency_refusal_settles_as_not_run_once_it_stops_progressing() {

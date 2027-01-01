@@ -1,7 +1,7 @@
 use super::admission::admit;
 use super::*;
-use cairn_core::internal::orchestrator::inference_records::insert_generation;
-use cairn_core::internal::orchestrator::inference_records::RUNNING;
+use cairn_fleet::models::records::insert_generation;
+use cairn_fleet::models::records::RUNNING;
 
 const SHIPPED: &str =
     include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/inference-generate.yaml");
@@ -324,12 +324,10 @@ async fn a_runs_generation_is_bound_as_it_is_recorded_or_not_recorded() {
     let mut other = starting("exec-2");
     other.id = "g-other".into();
     assert!(record(&db, &other, None, Some(ended)).await.is_err());
-    assert!(
-        cairn_core::internal::orchestrator::inference_records::get_generation(&db, "g-other")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(cairn_fleet::models::records::get_generation(&db, "g-other")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -340,12 +338,10 @@ async fn a_capture_that_does_not_hold_records_no_generation() {
     assert!(record(&db, &starting("exec-1"), Some(&other_model), None)
         .await
         .is_err());
-    assert!(
-        cairn_core::internal::orchestrator::inference_records::get_generation(&db, "g1")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(cairn_fleet::models::records::get_generation(&db, "g1")
+        .await
+        .unwrap()
+        .is_none());
 
     record(&db, &starting("exec-1"), None, None).await.unwrap();
     assert_eq!(current(&db).await.state, STARTING);
@@ -445,7 +441,7 @@ fn starting(execution: &str) -> GenerationRow {
 }
 
 async fn current(db: &LocalDb) -> GenerationRow {
-    cairn_core::internal::orchestrator::inference_records::get_generation(db, "g1")
+    cairn_fleet::models::records::get_generation(db, "g1")
         .await
         .unwrap()
         .unwrap()

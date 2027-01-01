@@ -1,5 +1,5 @@
-use cairn_core::internal::orchestrator::inference_records;
-use cairn_core::internal::orchestrator::inference_records::VerificationRow;
+use cairn_fleet::models::records as inference_records;
+use cairn_fleet::models::records::VerificationRow;
 use cairn_fleet::models::settings::LoadRow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,8 +16,8 @@ use super::{
     DownloadProgress, LoadableModel, Loading, MachineFacts, PoolMemory, ProfileLoadable, Rates,
     RunningModel, RunningState, FAILED_SHOWN_MS,
 };
-use cairn_core::internal::fleet::models::requests::{Request, RequestState};
-use cairn_core::internal::fleet::models::{ModelsView, PoolView};
+use cairn_fleet::models::requests::{Request, RequestState};
+use cairn_fleet::models::{ModelsView, PoolView};
 use cairn_fleet::pools::PoolKey;
 
 #[doc(hidden)]

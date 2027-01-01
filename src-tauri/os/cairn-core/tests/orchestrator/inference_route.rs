@@ -1,5 +1,5 @@
 use cairn_config::inference::InferenceProfileDeclaration;
-use cairn_core::internal::fleet::models::RequestHandle;
+use cairn_fleet::models::RequestHandle;
 use cairn_inference::InferenceProfile;
 use cairn_inference::InferenceProfileId;
 use cairn_inference::Inventory;

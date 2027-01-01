@@ -1,5 +1,4 @@
 use cairn_core::internal::backends::codex::ScriptedStdinFixture;
-use cairn_core::internal::fleet::{DispatchFleetExt as _, TestingFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::batches::types::TerminalWaitEvent;
 use cairn_core::runs::batches::{adopted, detached};
@@ -7,6 +6,7 @@ use cairn_core::runs::durable_suspend::{testing::*, *};
 use cairn_core::runs::{mcp_continuation, owned_wait};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::{DispatchFleetExt as _, TestingFleetExt as _};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use cairn_config::mcp_tools::McpToolCatalog;
@@ -1218,7 +1218,7 @@ mod adoption {
                 Some("feat: x"),
                 None,
                 Some(PlacedOn {
-                    executor_id: cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
+                    executor_id: cairn_config::fleet::COLOCATED_EXECUTOR_ID.into(),
                     name: "local".into(),
                 }),
             ),

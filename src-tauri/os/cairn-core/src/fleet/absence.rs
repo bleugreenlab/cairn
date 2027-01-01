@@ -1,8 +1,8 @@
-use crate::fleet::*;
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::detached;
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::absence::{events, lane_in_db, load, save, Fact, LinkIdentity};
+use cairn_fleet::handle::*;
 use std::collections::HashMap;
 
 async fn last_lane(orch: &Orchestrator, id: &str) -> Result<Option<Fact>, String> {

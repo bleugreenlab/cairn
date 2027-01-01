@@ -4,7 +4,7 @@ use cairn_common::executor_protocol::{
     ResidentProcessEvent, ResidentProcessEventKind, ResidentProcessKind, ResidentProcessSpec,
     ResidentProcessStatus, ResidentPtySize,
 };
-use cairn_core::internal::fleet::{
+use cairn_fleet::handle::{
     DispatchFleetExt as _, HealthFleetExt as _, ListenerFleetExt as _, ResidencyRoutesFleetExt as _,
 };
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -203,13 +203,9 @@ async fn workflow_spawn_transport_case(replace_existing: bool, fail_stop: bool) 
         },
     )
     .unwrap();
-    let tip = cairn_core::internal::fleet::residency::resolve_logical_commit(
-        &orch,
-        checkout.path(),
-        "main",
-    )
-    .await
-    .unwrap();
+    let tip = cairn_fleet::residency::resolve_logical_commit(&orch, checkout.path(), "main")
+        .await
+        .unwrap();
     let fence = ResidencyFence {
         holder: ResidencyHolder::Workflow {
             run_id: run_id.into(),
@@ -474,7 +470,8 @@ async fn restart_workflow_homed_on_a_machine_that_cannot_fence(
     use cairn_core::internal::backends::workflow_testing::{
         spawn_workflow_process, WorkflowSpawnParams,
     };
-    use cairn_core::internal::fleet::{management, CoreFleetExt as _, CoreFleetInternal2 as _};
+    use cairn_fleet::handle::{CoreFleetExt as _, CoreFleetInternal2 as _};
+    use cairn_fleet::management;
     use std::time::Duration;
 
     let db = cairn_core_base::storage::migrated_test_db("workflow_unfenced_home.db").await;
@@ -532,13 +529,9 @@ async fn restart_workflow_homed_on_a_machine_that_cannot_fence(
     std::fs::write(package.path().join("package.json"), "{}").unwrap();
     let script = package.path().join("main.ts");
     std::fs::write(&script, "export {};").unwrap();
-    let tip = cairn_core::internal::fleet::residency::resolve_logical_commit(
-        &orch,
-        checkout.path(),
-        "main",
-    )
-    .await
-    .unwrap();
+    let tip = cairn_fleet::residency::resolve_logical_commit(&orch, checkout.path(), "main")
+        .await
+        .unwrap();
     let fence = ResidencyFence {
         holder: ResidencyHolder::Workflow {
             run_id: run_id.into(),

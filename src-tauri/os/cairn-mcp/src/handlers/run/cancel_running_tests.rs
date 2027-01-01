@@ -3,13 +3,13 @@ use super::host_batch_testing::call_request;
 use cairn_common::executor_protocol::CellOutcome;
 use cairn_common::executor_protocol::ExecutorMessage;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::fleet::{CoreFleetExt as _, DispatchFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::cancel;
 use cairn_core::internal::runs::publication::testing::{
     orchestrator, seed_publisher_agent, straddle,
 };
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{CoreFleetExt as _, DispatchFleetExt as _};
 use serde_json::json;
 use std::time::Duration;
 

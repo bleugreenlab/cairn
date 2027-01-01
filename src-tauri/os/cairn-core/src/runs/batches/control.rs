@@ -1,4 +1,4 @@
-use crate::fleet::SelectionFleetInternal as _;
+use cairn_fleet::handle::SelectionFleetInternal as _;
 use uuid::Uuid;
 
 use super::super::{branch, durable_suspend};
@@ -8,9 +8,9 @@ use super::{
     SnapshotAttribution,
 };
 use crate::callback::answer_timeline::{self, AnswerOutcome};
-use crate::fleet::CellRequest;
 use crate::orchestrator::Orchestrator;
 use crate::responses::{Interrupter, Interruption};
+use cairn_common::executor_protocol::CellRequest;
 
 pub const CALL_ABANDONED_REASON: &str =
     "the `run` call that issued it was abandoned before it answered";
@@ -73,7 +73,7 @@ pub struct BatchControl {
     phases: std::sync::Mutex<(std::time::Instant, Vec<(&'static str, std::time::Duration)>)>,
     persisted: std::sync::Mutex<Option<PersistedSettlement>>,
     pub bound: std::sync::OnceLock<branch::BranchResolution>,
-    pub unfenced: std::sync::OnceLock<crate::fleet::unfenced::UnfencedMachine>,
+    pub unfenced: std::sync::OnceLock<cairn_fleet::unfenced::UnfencedMachine>,
     pending_grant: std::sync::Mutex<Option<PendingGrant>>,
     stage: std::sync::Mutex<PlacementStage>,
     pub record_gate: tokio::sync::Mutex<()>,
@@ -99,14 +99,14 @@ pub struct BatchControl {
     pub inline_child: std::sync::OnceLock<crate::runs::inline_child::InlineChildMark>,
     pub answered_detached: std::sync::atomic::AtomicBool,
     pub call_notes: std::sync::OnceLock<Vec<String>>,
-    next_runner_hold: std::sync::Mutex<Option<crate::fleet::RunBatchHold>>,
+    next_runner_hold: std::sync::Mutex<Option<cairn_fleet::handle::RunBatchHold>>,
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) grant_hooks: GrantTestHooks,
 }
 
 pub struct PendingHold<'a> {
     control: &'a BatchControl,
-    hold: Option<crate::fleet::RunBatchHold>,
+    hold: Option<cairn_fleet::handle::RunBatchHold>,
 }
 
 impl PendingHold<'_> {
@@ -363,7 +363,7 @@ impl BatchControl {
 
     pub fn hold_before_writing<'a>(
         &'a self,
-        fleet: &crate::fleet::Fleet,
+        fleet: &cairn_fleet::Fleet,
     ) -> Option<PendingHold<'a>> {
         let held = self
             .next_runner_hold
@@ -561,7 +561,7 @@ impl BatchControl {
             .is_some()
     }
 
-    pub(crate) fn note_publishing(&self, observed: &crate::fleet::ObservedPublication) {
+    pub(crate) fn note_publishing(&self, observed: &cairn_fleet::runtime::ObservedPublication) {
         // WHY: the attempt stays pinned until its phase is recorded, so a retry cannot reset
         // between the identity check and this publication write.
         let attempt = self.attempt.lock().unwrap_or_else(|p| p.into_inner());
@@ -661,7 +661,7 @@ impl BatchControl {
             .clone()
     }
 
-    pub fn progress(&self, fleet: &crate::fleet::Fleet) -> detached::BatchProgress {
+    pub fn progress(&self, fleet: &cairn_fleet::Fleet) -> detached::BatchProgress {
         use detached::BatchProgress;
         if let Some(publishing) = self
             .publication
@@ -999,7 +999,7 @@ impl BatchControl {
                 return Err(Permanent(format!(
                     "{} may no longer run agents' commands without a sandbox; nothing ran. See {}.",
                     machine.name,
-                    crate::fleet::unfenced::SETTING
+                    cairn_fleet::unfenced::SETTING
                 )));
             }
             log::warn!(
@@ -1205,7 +1205,7 @@ impl BatchControl {
 
     pub async fn persist_recorded_settlement(
         &self,
-        fleet: &crate::fleet::Fleet,
+        fleet: &cairn_fleet::Fleet,
     ) -> Result<(), String> {
         // WHY: this precedes every placement, so an earlier attempt loses its upload authority
         // before another can be granted.
@@ -1259,7 +1259,7 @@ impl BatchControl {
             .clone()
     }
 
-    pub fn persisted_for_record(&self, fleet: &crate::fleet::Fleet) -> Option<PersistedSettlement> {
+    pub fn persisted_for_record(&self, fleet: &cairn_fleet::Fleet) -> Option<PersistedSettlement> {
         let mut persisted = self.persisted()?;
         if persisted.placed_on.is_none() {
             persisted.placed_on = fleet

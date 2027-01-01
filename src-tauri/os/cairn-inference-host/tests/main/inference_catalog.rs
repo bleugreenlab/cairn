@@ -1,19 +1,18 @@
 use cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY;
-use cairn_core::internal::fleet::TestingFleetExt as _;
-use cairn_core::internal::orchestrator::inference_records::{digest, surface_of};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::handle::TestingFleetExt as _;
+use cairn_fleet::models::records::{digest, surface_of};
 use std::sync::Arc;
 
 use cairn_db::turso::params;
 use cairn_inference::InferenceProfileId;
 
-use cairn_core::internal::orchestrator::inference::{
-    load_inventory, write_inventory, Authoring, Removals,
-};
+use cairn_core::internal::orchestrator::inference::{write_inventory, Authoring, Removals};
 use cairn_core::internal::orchestrator::inference_catalog::*;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::SearchIndex;
+use cairn_fleet::models::inventory::load_inventory;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -261,7 +260,7 @@ async fn inference_embeddings_recover_after_discovery_and_placement() {
 
         orch.fleet.hydrate_machine_roles([(
             executor.unwrap(),
-            cairn_core::internal::fleet::MachineRole::ExplicitOnly,
+            cairn_config::fleet::MachineRole::ExplicitOnly,
         )]);
         pass_for_orchestrator(&orch, now + 1_004).await.unwrap();
         assert_eq!(emit_count(), if delayed { 4 } else { 3 });

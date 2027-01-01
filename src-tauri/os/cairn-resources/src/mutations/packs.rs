@@ -1128,7 +1128,7 @@ mod tests {
     }
 
     fn select_probe(ws: &Workspace, key: &cairn_config::fleet::MachineServiceKey) {
-        cairn_core::internal::fleet::management::mutate_fleet(&ws.orch, |config| {
+        cairn_fleet::management::mutate_fleet(&ws.orch, |config| {
             config.machine_services.select(
                 key.clone(),
                 "alpha",

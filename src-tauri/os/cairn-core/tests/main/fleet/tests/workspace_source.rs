@@ -10,13 +10,14 @@ use cairn_core::execution::checks::{
     checks_contract_at_commit, load_checks_contract_at_commit,
     load_checks_contract_at_commit_detailed,
 };
-use cairn_core::internal::fleet::{DispatchFleetInternal, Fleet};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
 use cairn_core_base::project_source_context::ProjectSourceContext;
+use cairn_fleet::handle::DispatchFleetInternal;
 use cairn_fleet::project_services::sources::{OwnerSources, SourceProvider};
 use cairn_fleet::project_services::ServiceOwner;
 use cairn_fleet::unix_time_ms;
+use cairn_fleet::Fleet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

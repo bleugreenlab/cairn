@@ -1,6 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::{
-    digest, load_history, requires_attributed_footprint,
-};
+use cairn_fleet::models::records::{digest, load_history, requires_attributed_footprint};
 use cairn_fleet::models::settings::FootprintSource;
 
 use cairn_common::executor_protocol::DeploymentApiKey;
@@ -14,11 +12,10 @@ use super::{
     phase, record, set_stage, still_running, wait_for, Act, Failure, Measured, Planned, POLL_MS,
 };
 use crate::inference_control::SETTLE_MS;
-use cairn_core::internal::orchestrator::inference::{
-    load_inventory, write_inventory, Authoring, Removals,
-};
+use cairn_core::internal::orchestrator::inference::{write_inventory, Authoring, Removals};
 use cairn_core::internal::orchestrator::inference_keys::{self};
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::models::inventory::load_inventory;
 
 #[doc(hidden)]
 pub fn served_context(

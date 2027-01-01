@@ -1,8 +1,8 @@
-use crate::fleet::ResidencyRoutesFleetExt as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::archival::{ArchiveRange, ArchiveTarget};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -596,7 +596,7 @@ async fn release_job_environments(
         .map(|(job_id, fence)| async move {
             let error = bounded_teardown(
                 "the execution environment release",
-                crate::fleet::residency::release(orch, &fence),
+                cairn_fleet::residency::release(orch, &fence),
             )
             .await
             .err();

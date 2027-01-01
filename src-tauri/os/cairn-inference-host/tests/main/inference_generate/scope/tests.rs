@@ -1,6 +1,6 @@
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
-use cairn_core::internal::orchestrator::inference_records::{GenerationRow, RUNNING};
 use cairn_core_base::db::DbState;
+use cairn_fleet::models::records::{GenerationRow, RUNNING};
 use cairn_inference_host::inference_generate::scope::testing::*;
 use cairn_inference_host::inference_generate::scope::*;
 use serde_json::json;
@@ -828,7 +828,7 @@ async fn a_run_is_marked_for_its_own_jobs_generation_once() {
     let dbs = dbs().await;
     let mut older = generation("gaveUp");
     older.started_at = 1;
-    cairn_core::internal::orchestrator::inference_records::insert_generation(&dbs.local, &older)
+    cairn_fleet::models::records::insert_generation(&dbs.local, &older)
         .await
         .unwrap();
     let mut newer = generation(RUNNING);
@@ -836,7 +836,7 @@ async fn a_run_is_marked_for_its_own_jobs_generation_once() {
     newer.job_id = "j-second".into();
     newer.execution_id = Some("e2".into());
     newer.started_at = 5;
-    cairn_core::internal::orchestrator::inference_records::insert_generation(&dbs.local, &newer)
+    cairn_fleet::models::records::insert_generation(&dbs.local, &newer)
         .await
         .unwrap();
     let marked = |run: &'static str, job: &'static str| {

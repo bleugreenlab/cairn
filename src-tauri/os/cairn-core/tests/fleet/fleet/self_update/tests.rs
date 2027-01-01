@@ -615,7 +615,8 @@ fn startup_recovers_only_prior_boot_self_update_tokens() {
             4,
         )
         .unwrap();
-    recover_orphans(&mut config, &fleet).unwrap();
+    cairn_fleet::self_update::recover_orphans(&mut config, &fleet.self_update_runtime.boot_id)
+        .unwrap();
     let remaining = config.drains.records("remote-id");
     assert_eq!(remaining.len(), 3);
     assert!(!remaining
@@ -628,6 +629,7 @@ fn startup_recovers_only_prior_boot_self_update_tokens() {
         .iter()
         .any(|record| record.generation == current.generation));
     let revision = config.drains.machine_revision("remote-id");
-    recover_orphans(&mut config, &fleet).unwrap();
+    cairn_fleet::self_update::recover_orphans(&mut config, &fleet.self_update_runtime.boot_id)
+        .unwrap();
     assert_eq!(config.drains.machine_revision("remote-id"), revision);
 }

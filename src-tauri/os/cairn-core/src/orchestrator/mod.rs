@@ -1,9 +1,9 @@
-use crate::fleet::CoreFleetInternal as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::DrainProjectionFleetExt as _;
 use crate::fleet::PurposeFleetInternal2 as _;
-use crate::fleet::ResidencyRoutesFleetInternal as _;
 use cairn_common::task::spawn_onto;
+use cairn_fleet::handle::CoreFleetInternal as _;
+use cairn_fleet::handle::DispatchFleetExt as _;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
+use cairn_fleet::handle::ResidencyRoutesFleetInternal as _;
 pub mod account_events;
 pub mod account_manager;
 mod account_notice;
@@ -59,7 +59,6 @@ pub mod inference;
 pub mod inference_catalog;
 pub mod inference_keys;
 pub mod inference_pins;
-pub mod inference_records;
 pub mod inference_route;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
@@ -770,11 +769,13 @@ impl OrchestratorBuilder {
         if let Err(error) = anon_device_manager.resolve_device_id_blocking() {
             log::warn!("this installation's device id is not resolved yet: {error}");
         }
-        let fleet = crate::fleet::Fleet::with_residency_route_path(
+        let fleet = cairn_fleet::Fleet::with_residency_route_path(
             self.config_dir.join("build-slot-residency-routes.json"),
         )
         .with_publication_observer(crate::runs::batches::detached::note_publishing)
         .with_facts_observer(crate::fleet::republish_run_request_facts);
+        #[cfg(test)]
+        fleet.enter_test_admission();
         // WHY: the runner-event journal attaches first so its `runner_started` row
         // opens the incarnation, where its connection generations begin.
         if !self.quiet {
@@ -1680,7 +1681,7 @@ pub struct Orchestrator {
     #[doc(hidden)]
     pub operator_requests: Arc<crate::operator_requests::registry::RequestRegistry>,
     invoke_authority: Arc<std::sync::Mutex<Option<crate::operator_requests::InvokeAuthority>>>,
-    pub fleet: crate::fleet::Fleet,
+    pub fleet: cairn_fleet::Fleet,
     residency_ports: Arc<ResidencyPorts>,
     pub(crate) object_grant_signer: Arc<object_plane::grant_signer::GrantSigner>,
     pub object_plane: Arc<cairn_core_base::object_plane::ObjectPlaneState>,
@@ -2078,7 +2079,7 @@ impl Orchestrator {
 
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
-    pub fn replace_fleet_for_test(&mut self, fleet: crate::fleet::Fleet) {
+    pub fn replace_fleet_for_test(&mut self, fleet: cairn_fleet::Fleet) {
         Arc::make_mut(&mut self.residency_ports).fleet = fleet.clone();
         self.fleet = fleet;
     }
@@ -2357,7 +2358,7 @@ impl Orchestrator {
         }
         let status = substrate_health_status(&reasons);
         let enrolled_remotes = self.fleet.unattached_enrolled_remotes();
-        let publishers = crate::fleet::publishers::fleet_publishers(
+        let publishers = cairn_fleet::publishers::fleet_publishers(
             &executors,
             &enrolled_remotes,
             &self.fleet.publisher_hosts(),
@@ -2390,9 +2391,9 @@ impl Orchestrator {
         self.fleet.is_request_in_flight(request_id)
     }
 
-    pub fn cancel_cell_request(&self, request_id: &str) -> crate::fleet::CancelOutcome {
+    pub fn cancel_cell_request(&self, request_id: &str) -> cairn_fleet::coalescing::CancelOutcome {
         let cancelled = self.fleet.cancel_request(request_id);
-        if cancelled != crate::fleet::CancelOutcome::Unknown {
+        if cancelled != cairn_fleet::coalescing::CancelOutcome::Unknown {
             let _ = self
                 .services
                 .emitter

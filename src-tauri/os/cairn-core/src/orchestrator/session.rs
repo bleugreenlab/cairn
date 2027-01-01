@@ -1599,7 +1599,7 @@ fn resolve_placement_default_line(
             .await
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(
-            crate::fleet::placement_default::for_job(&db, &job_id)
+            cairn_fleet::placement_default::for_job(&db, &job_id)
                 .await
                 .and_then(|default| default.orientation_line()),
         )

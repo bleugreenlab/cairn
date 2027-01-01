@@ -1247,7 +1247,7 @@ async fn a_placement_default_naming_nothing_is_refused_with_the_machines_that_ex
 
 #[tokio::test]
 async fn only_the_desktop_operator_sets_a_placement_default_without_a_run() {
-    use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
+    use cairn_fleet::placement_default::{load, DefaultOwner};
     let orch = seeded_orch().await;
     let thread_id = seed_thread(&orch).await;
     let unattributable = [
@@ -1317,7 +1317,7 @@ async fn a_thread_tasks_placement_default_is_its_own() {
         payload: Some(serde_json::json!({ "executor": { "os": "macos" } })),
     };
     apply_as_operator(&orch, &task).await.unwrap();
-    use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
+    use cairn_fleet::placement_default::{load, DefaultOwner};
     let task_default = load(&orch.db.local, &DefaultOwner::Job("j-probe".into()))
         .await
         .unwrap()

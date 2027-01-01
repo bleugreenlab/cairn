@@ -13,9 +13,6 @@ use super::placement::{routed_cancel_detail, run_routed_batch, BatchPlacement, J
 use super::serve::answer_call;
 use super::testing::{named, test_placement};
 use cairn_common::executor_protocol::{CellOutcome, RepositoryLocator};
-use cairn_core::internal::fleet::{
-    DispatchFleetExt as _, QueueTestingFleetExt as _, TestingFleetExt as _,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::control::{Background, BatchFacts};
 use cairn_core::internal::runs::batches::records::RUN_CANCELLED;
@@ -26,6 +23,7 @@ use cairn_core::internal::runs::batches::testing::{carried_by_codex, env};
 use cairn_core::internal::runs::batches::{cancel, detached, BatchControl};
 use cairn_core::internal::runs::durable_suspend;
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{DispatchFleetExt as _, QueueTestingFleetExt as _, TestingFleetExt as _};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -595,7 +593,7 @@ async fn a_lost_attempts_upload_leaves_its_retry_cancellable() {
     assert!(!orch.fleet.request_is_publishing(&control.request_id));
     detached::note_publishing(
         &control.request_id,
-        &cairn_core::internal::fleet::ObservedPublication {
+        &cairn_fleet::runtime::ObservedPublication {
             attempt_id: "attempt-1".into(),
             delta_bytes: Some(1_000_000),
             since_ms: now,

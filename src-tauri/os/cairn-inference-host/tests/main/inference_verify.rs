@@ -1,16 +1,15 @@
-use cairn_core::internal::orchestrator::inference_records;
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records as inference_records;
+use cairn_fleet::models::records::{
     insert_generation, load_verification, load_verifications, Gate, GenerationRow,
 };
 use std::collections::BTreeMap;
 
 use cairn_common::executor_protocol::DeploymentApiKey;
-use cairn_core::internal::orchestrator::inference::{
-    load_inventory, write_inventory, Authoring, Removals,
-};
 use cairn_core::internal::orchestrator::inference::{save_profile, WriteError};
+use cairn_core::internal::orchestrator::inference::{write_inventory, Authoring, Removals};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::models::inventory::load_inventory;
 use cairn_fleet::models::rules::Pin;
 use cairn_fleet::models::store::load_pins;
 use cairn_fleet::models::store::{delete_pin, save_pin, StoredPin};
@@ -461,7 +460,7 @@ segment_packers: vec![],
                 context,
                 disk_cache_bytes: None,
             }),
-            ..cairn_core::internal::orchestrator::inference_records::testing::profile("inkling", 1)
+            ..cairn_fleet::models::records::testing::profile("inkling", 1)
         }
     };
     let (context, unenforced) = served_context(&omlx(Some(131_072)), Some(1_048_576));
@@ -496,7 +495,7 @@ async fn seeded(name: &str) -> LocalDb {
 }
 
 async fn own(db: &LocalDb, profile: &str) -> GenerationRow {
-    use cairn_core::internal::orchestrator::inference_records::testing::{generation, owned};
+    use cairn_fleet::models::records::testing::{generation, owned};
     let inventory = load_inventory(db).await.unwrap();
     let row = owned(&inventory.profiles[&InferenceProfileId::from(profile)], 1);
     db.execute(
@@ -567,11 +566,10 @@ async fn a_draft_is_claimed_once_held_while_it_runs_and_promoted_only_once_its_p
         .await
         .unwrap();
     assert!(!plan.replayed);
-    let bound =
-        cairn_core::internal::orchestrator::inference_records::get_generation(&db, &generation.id)
-            .await
-            .unwrap()
-            .unwrap();
+    let bound = cairn_fleet::models::records::get_generation(&db, &generation.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(bound.verification_id.as_deref(), Some(plan.id.as_str()));
     let again = begin(&db, "embed", &solo(), &Network::default(), "agent", 2)
         .await
@@ -739,13 +737,10 @@ async fn a_failure_outside_the_profile_leaves_its_revision_verifiable_again() {
         .await
         .unwrap_or_else(|why| panic!("{name}: the same revision is verified again: {why}"));
         assert_ne!(again.id, first.id, "{name}: a fresh claim, not a replay");
-        let row = cairn_core::internal::orchestrator::inference_records::get_generation(
-            &db,
-            &generation.id,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let row = cairn_fleet::models::records::get_generation(&db, &generation.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (row.draft_revision, row.verification_id.as_deref()),
             (generation.draft_revision, Some(again.id.as_str())),
@@ -787,8 +782,8 @@ async fn a_generated_draft_that_does_not_fit_its_cache_fails_and_is_not_rewritte
 
 #[tokio::test]
 async fn the_final_start_refuses_an_unpromoted_draft_and_starts_only_its_claim() {
-    use cairn_core::internal::orchestrator::inference_records::load_states;
-    use cairn_core::internal::orchestrator::inference_records::testing::FakeHeads;
+    use cairn_fleet::models::records::load_states;
+    use cairn_fleet::models::records::testing::FakeHeads;
     use cairn_inference::control::Request;
     use cairn_inference_host::inference_control::{launch, request};
 

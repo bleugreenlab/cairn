@@ -3,8 +3,8 @@ use cairn_common::executor_protocol::{
     ResidentProcessEventKind, ResidentProcessStatus,
 };
 use cairn_core::execution::terminal_refs::TerminalOwner;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_db::turso::params;
+use cairn_fleet::handle::DispatchFleetExt as _;
 
 use super::fake_executor_tests::{
     pre_start_cell, recovery_state, restart_the_runner, spawn_node_terminal, StatefulExecutor,
@@ -207,12 +207,10 @@ async fn a_failed_rematerialisation_never_strands_its_sibling() {
     let db = cairn_core_base::storage::migrated_test_db("term_rematerialise_siblings.db").await;
     let (orch, _emitter) = test_orchestrator_with_emitter(db);
     seed(&orch.db.local).await;
-    let selector = cairn_core::internal::fleet::residency::persisted_resident_selector(Some(
-        &ExecutorSelector {
-            name: Some("nowhere-7082".into()),
-            ..ExecutorSelector::default()
-        },
-    ));
+    let selector = cairn_fleet::residency::persisted_resident_selector(Some(&ExecutorSelector {
+        name: Some("nowhere-7082".into()),
+        ..ExecutorSelector::default()
+    }));
     for (id, slug, created_at) in [("t-a", "alpha", 1), ("t-b", "beta", 2)] {
         orch.db
             .local

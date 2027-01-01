@@ -140,7 +140,9 @@ pub async fn cancel_batch(
             cancel.detail(true, false).trim_end_matches('.'),
         );
         return match orch.cancel_cell_request(request_id) {
-            crate::fleet::CancelOutcome::Unknown => cancel_unheld(orch, db, request_id, by).await,
+            cairn_fleet::coalescing::CancelOutcome::Unknown => {
+                cancel_unheld(orch, db, request_id, by).await
+            }
             _ => CancelReport::Retracted,
         };
     };

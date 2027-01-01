@@ -1,10 +1,6 @@
-use cairn_core::internal::fleet::models::settings::Ms;
-use cairn_core::internal::orchestrator::inference_records::testing::{
-    generation, owned, verification,
-};
-use cairn_core::internal::orchestrator::inference_records::{
-    Gate, GenerationRow, Owned, VerificationRow, VERIFIED,
-};
+use cairn_fleet::models::records::testing::{generation, owned, verification};
+use cairn_fleet::models::records::{Gate, GenerationRow, Owned, VerificationRow, VERIFIED};
+use cairn_fleet::models::settings::Ms;
 use cairn_inference::Deployment;
 use cairn_inference::InferenceProfile;
 use cairn_inference::Inventory;

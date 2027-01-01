@@ -11,9 +11,6 @@ use super::host_batch_testing::{
 };
 use super::serve::answer_call;
 use cairn_common::executor_protocol::CellOutcome;
-use cairn_core::internal::fleet::{
-    CoreFleetExt2 as _, DispatchFleetExt as _, TestingFleetExt as _,
-};
 use cairn_core::internal::runs::batches::control::{Background, BatchFacts};
 use cairn_core::internal::runs::batches::settlement::{
     failure_without_result, BatchAnswer, RUN_BATCH_SUSPENDED_MARKER,
@@ -21,6 +18,7 @@ use cairn_core::internal::runs::batches::settlement::{
 use cairn_core::internal::runs::batches::testing::{carried_by_codex, env};
 use cairn_core::internal::runs::batches::{detached, BatchControl};
 use cairn_core::internal::runs::durable_suspend;
+use cairn_fleet::handle::{CoreFleetExt2 as _, DispatchFleetExt as _, TestingFleetExt as _};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;

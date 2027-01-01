@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::project_settings::{CheckCommand, CheckResourceClass, LandingRegenerateRule};
 use crate::execution::cache::InfraScopes;
-use crate::fleet::{CellPriority, MutationPolicy};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_checks::failure::CheckExecutionFailure;
 use cairn_checks::run::batch::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
 use cairn_checks::run::submit::submit_regeneration_lease;
 use cairn_checks::run::wire::CheckResourceIdentityInput;
+use cairn_common::executor_protocol::MutationPolicy;
+use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub(crate) const PENDING: &str = "pending";
@@ -2537,7 +2538,7 @@ fn describe_failure(failure: &CheckExecutionFailure) -> String {
 struct FleetDelta {
     store_dir: PathBuf,
     request: cairn_common::executor_protocol::CellRequest,
-    delta: crate::fleet::MutationDelta,
+    delta: cairn_common::executor_protocol::MutationDelta,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -2545,7 +2546,7 @@ struct FleetDelta {
 pub fn fleet_delta_for_test(
     store: &Path,
     request: cairn_common::executor_protocol::CellRequest,
-    delta: crate::fleet::MutationDelta,
+    delta: cairn_common::executor_protocol::MutationDelta,
 ) -> Box<dyn RegeneratedDelta> {
     Box::new(FleetDelta {
         store_dir: store.to_path_buf(),

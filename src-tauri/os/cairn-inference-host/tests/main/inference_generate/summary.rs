@@ -1,7 +1,5 @@
-use cairn_core::internal::orchestrator::inference_records::{
-    insert_generation, GenerationRow, RUNNING,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::models::records::{insert_generation, GenerationRow, RUNNING};
 use cairn_inference::InferenceProfile;
 use cairn_inference_host::inference_generate::PoolFacts;
 use std::collections::BTreeMap;
@@ -10,10 +8,11 @@ use std::sync::Arc;
 use cairn_inference::fit::Arch;
 use cairn_inference::{AcceleratorFamily, Inventory};
 
-use cairn_core::internal::orchestrator::inference::{load_inventory, write_inventory, Authoring};
+use cairn_core::internal::orchestrator::inference::{write_inventory, Authoring};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::SearchIndex;
+use cairn_fleet::models::inventory::load_inventory;
 use cairn_inference_host::inference_generate::summary::*;
 use cairn_inference_host::inference_generate::MachineFacts;
 

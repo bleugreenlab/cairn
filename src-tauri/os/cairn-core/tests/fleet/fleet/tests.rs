@@ -1,9 +1,9 @@
 use super::serialize_process_batch;
 use super::*;
-use cairn_checks::run::batch::PureVerdictBatchItem;
 use cairn_core::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::candidate::HostedWork;
+use cairn_fleet::check_declaration::PureVerdictBatchItem;
 use cairn_fleet::eligibility::capabilities_with_cores;
 use cairn_fleet::placement;
 use cairn_fleet::testing::executing;
@@ -574,8 +574,12 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
             warmth: false,
         })
     );
-    let held = cairn_checks::render::describe_queued_hold(&declines, Some(&account), turn.as_ref())
-        .unwrap();
+    let held = cairn_fleet::placement_account::describe_queued_hold(
+        &declines,
+        Some(&account),
+        turn.as_ref(),
+    )
+    .unwrap();
     for phrase in [
         "pinned to local, so not offered to bginf-studio, bgsrv-mac",
         "local: no announced room fits: needs ",
@@ -585,11 +589,12 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
     }
     for mac in ["bginf-studio", "bgsrv-mac"] {
         assert_eq!(
-            cairn_checks::render::describe_machine_standing(&account, mac).as_deref(),
+            cairn_fleet::placement_account::describe_machine_standing(&account, mac).as_deref(),
             Some("not offered it: the request is pinned to local")
         );
     }
-    let local = cairn_checks::render::describe_machine_standing(&account, "local").unwrap();
+    let local =
+        cairn_fleet::placement_account::describe_machine_standing(&account, "local").unwrap();
     assert!(local.starts_with("no announced room fits"), "{local}");
 }
 
@@ -725,9 +730,12 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             .iter()
             .map(|machine| (machine.executor_name.as_str(), status_kind(&machine.status)))
             .collect();
-        let held =
-            cairn_checks::render::describe_queued_hold(&declines, Some(&account), turn.as_ref())
-                .unwrap();
+        let held = cairn_fleet::placement_account::describe_queued_hold(
+            &declines,
+            Some(&account),
+            turn.as_ref(),
+        )
+        .unwrap();
         for ((name, kind), phrase) in expected.iter().zip(phrases) {
             let named = pin.is_none_or(|pin| {
                 pin == *name || (pin == "private-away" && *name == "public-away")
@@ -785,7 +793,8 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                 .unwrap();
             assert_eq!(status_kind(&refuser.status), "declined");
             assert!(refuser.superseded.is_none());
-            cairn_checks::render::describe_queued_hold(&declines, Some(&account), None).unwrap();
+            cairn_fleet::placement_account::describe_queued_hold(&declines, Some(&account), None)
+                .unwrap();
 
             pool.announce_room_with_memory_for_test("refuser", 1, Some((0, 256 << 30)));
             let Some(CheckDispatchPhase::Placing {
@@ -809,7 +818,8 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                     .map(|old| (old.decline.room_seq, old.current_seq)),
                 Some((Some(1), Some(3)))
             );
-            cairn_checks::render::describe_queued_hold(&declines, Some(&account), None).unwrap();
+            cairn_fleet::placement_account::describe_queued_hold(&declines, Some(&account), None)
+                .unwrap();
         }
     }
 }
@@ -4845,13 +4855,13 @@ fn holder_work_admitted_before_the_deadline_renews_a_lease_ticked_after_it() {
 #[tokio::test]
 async fn a_resident_start_is_attributed_to_its_caller_not_its_residency() {
     assert_eq!(
-        super::leases::current_caller(),
+        cairn_fleet::handle::current_caller(),
         None,
         "no caller outside a start"
     );
-    let seen = super::leases::CALLER_JOB
+    let seen = cairn_fleet::handle::CALLER_JOB
         .scope(Some("holder-task".to_string()), async {
-            super::leases::current_caller()
+            cairn_fleet::handle::current_caller()
         })
         .await;
     assert_eq!(seen.as_deref(), Some("holder-task"));

@@ -11,7 +11,6 @@ use super::serve::answer_call;
 use super::testing::{named, test_placement};
 use cairn_common::executor_protocol::{CellOutcome, RepositoryLocator};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::fleet::{DispatchFleetExt as _, TestingFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::control::{
     Background, BatchFacts, UNSTEERED_CAPPED_HOST_BATCH,
@@ -24,6 +23,7 @@ use cairn_core::internal::runs::batches::settlement::BatchAnswer;
 use cairn_core::internal::runs::batches::testing::{carried_by_codex, env};
 use cairn_core::internal::runs::batches::{detached, BatchControl, PersistedSettlement};
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{DispatchFleetExt as _, TestingFleetExt as _};
 use serde_json::json;
 use std::time::{Duration, Instant};
 

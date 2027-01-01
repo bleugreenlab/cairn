@@ -1,9 +1,9 @@
 use cairn_common::protocol::CallbackRequest;
-use cairn_core::internal::fleet::TestsFleetInternal as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::authority;
 pub use cairn_core::internal::project_services::supervisor::testing::*;
 use cairn_core::internal::project_services::supervisor::*;
+use cairn_fleet::handle::TestsFleetInternal as _;
 use cairn_fleet::project_services::boot::{crashed, restart, start, stop};
 use cairn_fleet::project_services::calls::settle_answer;
 use cairn_fleet::project_services::declaration::ServiceSource;
@@ -2709,8 +2709,7 @@ async fn the_host_is_ready_only_with_a_marked_install_or_an_override() {
 #[tokio::test]
 async fn a_fleet_service_is_served_to_every_machine_it_ships_for() {
     let m = fleet_harness(vec![view("fedora")]).await;
-    let wanted =
-        cairn_core::internal::fleet::machine_services::wanted_artifacts(&m.h.orch, "fedora", LINUX);
+    let wanted = cairn_fleet::machine_services::wanted_artifacts(&m.h.orch, "fedora", LINUX);
     assert_eq!(wanted.len(), 1);
     assert_eq!(
         (wanted[0].pack.as_str(), wanted[0].service.as_str()),
@@ -2719,24 +2718,20 @@ async fn a_fleet_service_is_served_to_every_machine_it_ships_for() {
     assert_eq!(wanted[0].sha256, PROBE_SHA);
     assert_eq!(wanted[0].archive, None);
     assert_eq!(wanted[0].prove_args, ["--version"]);
-    assert!(
-        cairn_core::internal::fleet::machine_services::wanted_artifacts(
-            &m.h.orch,
-            "bginf-sp1",
-            "aarch64-unknown-linux-gnu"
-        )
-        .is_empty()
-    );
+    assert!(cairn_fleet::machine_services::wanted_artifacts(
+        &m.h.orch,
+        "bginf-sp1",
+        "aarch64-unknown-linux-gnu"
+    )
+    .is_empty());
 
     select(&m.h, "fedora");
     assert!(
-        cairn_core::internal::fleet::machine_services::wanted_artifacts(&m.h.orch, "fedora", LINUX)
-            .is_empty(),
+        cairn_fleet::machine_services::wanted_artifacts(&m.h.orch, "fedora", LINUX).is_empty(),
         "an overridden machine runs its own binary and is served nothing"
     );
     assert_eq!(
-        cairn_core::internal::fleet::machine_services::wanted_artifacts(&m.h.orch, "other", LINUX)
-            .len(),
+        cairn_fleet::machine_services::wanted_artifacts(&m.h.orch, "other", LINUX).len(),
         1
     );
 }

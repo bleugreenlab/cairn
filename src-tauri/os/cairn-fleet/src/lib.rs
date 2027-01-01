@@ -1,9 +1,13 @@
 pub mod callback_sink;
+pub mod executor_hosts;
+pub mod handle;
 pub mod host;
+pub mod initialization;
 pub mod learned_requirements;
 pub mod lease_residency;
 pub mod link_clock;
 pub mod load;
+pub mod machine_services;
 pub mod management;
 pub mod node_provision;
 pub mod output_guard;
@@ -73,7 +77,9 @@ pub mod publishers;
 pub mod reliability;
 pub mod repair;
 pub mod reservation_plan;
+pub mod residency;
 pub mod residency_store;
+pub mod unfenced;
 pub mod unreturned;
 
 pub mod absence;
@@ -88,6 +94,7 @@ pub fn compact_duration(ms: u64) -> String {
 }
 pub mod colocated;
 pub mod connection;
+pub mod containment;
 pub mod enrollment;
 pub mod execution_lifetime;
 pub mod health_snapshot;
@@ -95,6 +102,8 @@ pub mod model_room;
 pub mod models;
 pub mod node_scratch;
 pub mod object_link;
+pub mod placement_account;
+pub mod placement_default;
 pub mod placement_dispatch;
 pub mod placement_state;
 pub mod rollout_evidence;

@@ -13,7 +13,7 @@ async fn author(
     if request.is_desktop_operator() {
         return Ok((project.unwrap_or_default().to_string(), "operator".into()));
     }
-    let actor = cairn_core::internal::fleet::management::thread_drain_actor(orch, request).await?;
+    let actor = cairn_fleet::management::thread_drain_actor(orch, request).await?;
     for db in orch.db.all_dbs().await {
         let found = db.query_opt(
             "SELECT p.key,t.name,parent.name FROM threads t JOIN projects p ON p.id=t.project_id
@@ -46,9 +46,8 @@ pub(super) async fn set_executor_notice(
     notice: &Value,
     dry_run: bool,
 ) -> Result<String, String> {
-    let executor_id =
-        cairn_core::internal::fleet::management::resolve_executor_reference(orch, name)?;
-    let name = cairn_core::internal::fleet::management::public_name(orch, &executor_id);
+    let executor_id = cairn_fleet::management::resolve_executor_reference(orch, name)?;
+    let name = cairn_fleet::management::public_name(orch, &executor_id);
     let (project, author) = author(orch, request, None).await?;
     let payload = if notice.is_null() {
         serde_json::json!({"text":null})

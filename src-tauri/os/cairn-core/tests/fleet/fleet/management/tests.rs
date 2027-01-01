@@ -138,7 +138,7 @@ async fn a_renamed_machine_answers_only_to_its_enrolled_name() {
     let (sender, _link) = tokio::sync::mpsc::unbounded_channel();
     orch.fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::current(advertisement),
+            cairn_fleet::enrollment::ExecutorHello::current(advertisement),
             sender,
             false,
         )
@@ -751,7 +751,7 @@ async fn profile_activation_tolerates_generation_change_before_live_application(
         ..Default::default()
     };
     orch.fleet.set_desired_executor_runtime_policy(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
         expected_policy.clone(),
     );
     let (replacement_sender, mut replacement_executor) = tokio::sync::mpsc::unbounded_channel();
@@ -774,7 +774,7 @@ async fn profile_activation_tolerates_generation_change_before_live_application(
 
     let application = apply_profile_runtime_policy(
         &orch,
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
         snapshotted_generation,
         expected_policy.clone(),
     );
@@ -791,7 +791,7 @@ async fn profile_activation_tolerates_generation_change_before_live_application(
         };
         assert_eq!(policy, expected_policy);
         orch.fleet.handle_executor_message(
-            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+            cairn_config::fleet::COLOCATED_EXECUTOR_ID,
             replacement_generation,
             ExecutorMessage::RuntimePolicyResponse {
                 correlation_id,
@@ -833,23 +833,23 @@ async fn a_drain_is_persisted_before_the_machine_is_told() {
     assert!(outcome.enabled);
     assert!(
         cairn_core::config::settings::load_fleet(&orch.config_dir)
-            .is_machine_drained(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
+            .is_machine_drained(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
         "the drain has to be on disk, or the next runner does not know about it"
     );
     let records = cairn_core::config::settings::load_fleet(&orch.config_dir)
         .drains
-        .records(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID);
+        .records(cairn_config::fleet::COLOCATED_EXECUTOR_ID);
     assert_eq!(records[0].reason, "thread maintenance");
     assert_eq!(records[0].refs, ["cairn://p/cairn/6226"]);
     assert_eq!(
         orch.fleet
-            .drain_blockers(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID)[0]
+            .drain_blockers(cairn_config::fleet::COLOCATED_EXECUTOR_ID)[0]
             .refs,
         records[0].refs
     );
     assert!(orch
         .fleet
-        .is_drained(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID));
+        .is_drained(cairn_config::fleet::COLOCATED_EXECUTOR_ID));
     assert!(matches!(
         executor.recv().await,
         Some(ExecutorMessage::DrainModeRequest { enabled: true, .. })
@@ -867,7 +867,7 @@ async fn a_drain_is_persisted_before_the_machine_is_told() {
     .expect("clearing a drain resolves");
     assert!(
         !cairn_core::config::settings::load_fleet(&orch.config_dir)
-            .is_machine_drained(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
+            .is_machine_drained(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
         "clearing has to reach disk too, or a cleared machine comes back drained"
     );
 }
@@ -1281,13 +1281,13 @@ async fn publish_only_is_never_patched_in_or_out() {
     set_machine_role(
         &orch,
         cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME,
-        cairn_core::internal::fleet::MachineRole::PublishOnly,
+        cairn_config::fleet::MachineRole::PublishOnly,
     )
     .unwrap_err();
     mutate_fleet(&orch, |config| {
         config.set_machine_role(
-            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
-            cairn_core::internal::fleet::MachineRole::PublishOnly,
+            cairn_config::fleet::COLOCATED_EXECUTOR_ID,
+            cairn_config::fleet::MachineRole::PublishOnly,
         );
         Ok(())
     })
@@ -1295,13 +1295,13 @@ async fn publish_only_is_never_patched_in_or_out() {
     set_machine_role(
         &orch,
         cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME,
-        cairn_core::internal::fleet::MachineRole::General,
+        cairn_config::fleet::MachineRole::General,
     )
     .unwrap_err();
     assert_eq!(
         cairn_core::config::settings::load_fleet(&orch.config_dir)
-            .machine_role(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
-        cairn_core::internal::fleet::MachineRole::PublishOnly
+            .machine_role(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
+        cairn_config::fleet::MachineRole::PublishOnly
     );
 }
 
@@ -1313,10 +1313,10 @@ async fn a_role_is_persisted_and_adopted_from_what_was_persisted() {
     orch.fleet.attach_executor(sender);
 
     for role in [
-        cairn_core::internal::fleet::MachineRole::ExplicitOnly,
-        cairn_core::internal::fleet::MachineRole::BuildsOnly,
-        cairn_core::internal::fleet::MachineRole::ExplicitOnly,
-        cairn_core::internal::fleet::MachineRole::BuildsOnly,
+        cairn_config::fleet::MachineRole::ExplicitOnly,
+        cairn_config::fleet::MachineRole::BuildsOnly,
+        cairn_config::fleet::MachineRole::ExplicitOnly,
+        cairn_config::fleet::MachineRole::BuildsOnly,
     ] {
         set_machine_role(
             &orch,
@@ -1326,37 +1326,37 @@ async fn a_role_is_persisted_and_adopted_from_what_was_persisted() {
         .unwrap();
         assert_eq!(
             cairn_core::config::settings::load_fleet(&orch.config_dir)
-                .machine_role(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
+                .machine_role(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
             role
         );
         assert_eq!(
             orch.fleet
-                .live_machine_role_for_test(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
+                .live_machine_role_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
             Some(role)
         );
     }
     let reloaded = cairn_core::config::settings::load_fleet(&orch.config_dir);
     assert_eq!(
-        reloaded.machine_role(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
-        cairn_core::internal::fleet::MachineRole::BuildsOnly,
+        reloaded.machine_role(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
+        cairn_config::fleet::MachineRole::BuildsOnly,
         "the role has to be on disk, or the next runner does not know about it"
     );
     assert_eq!(
         orch.fleet
-            .machine_role(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
-        cairn_core::internal::fleet::MachineRole::BuildsOnly
+            .machine_role(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
+        cairn_config::fleet::MachineRole::BuildsOnly
     );
     assert!(
         orch.fleet
-            .live_machine_role_for_test(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID)
-            == Some(cairn_core::internal::fleet::MachineRole::BuildsOnly),
+            .live_machine_role_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID)
+            == Some(cairn_config::fleet::MachineRole::BuildsOnly),
         "the attached entry placement reads is restamped"
     );
 
     set_machine_role(
         &orch,
         cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME,
-        cairn_core::internal::fleet::MachineRole::General,
+        cairn_config::fleet::MachineRole::General,
     )
     .unwrap();
     assert!(cairn_core::config::settings::load_fleet(&orch.config_dir)
@@ -1364,8 +1364,8 @@ async fn a_role_is_persisted_and_adopted_from_what_was_persisted() {
         .is_empty());
     assert_eq!(
         orch.fleet
-            .live_machine_role_for_test(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
-        Some(cairn_core::internal::fleet::MachineRole::General)
+            .live_machine_role_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
+        Some(cairn_config::fleet::MachineRole::General)
     );
 }
 
@@ -1377,7 +1377,7 @@ fn an_enrollment_request_refuses_unknown_keys_and_names_bad_roles() {
     .unwrap();
     assert_eq!(
         good.role,
-        Some(cairn_core::internal::fleet::MachineRole::ExplicitOnly)
+        Some(cairn_config::fleet::MachineRole::ExplicitOnly)
     );
     let aliased = serde_json::from_value::<EnrollmentRequest>(serde_json::json!({
         "host": "sp1.local", "ssh_user": "dev", "project_keys": ["CAIRN"]
@@ -1398,7 +1398,7 @@ fn an_enrollment_request_refuses_unknown_keys_and_names_bad_roles() {
 #[test]
 fn publish_kinds_resolve_only_for_a_publisher() {
     use cairn_common::executor_protocol::PublicationKind::DesktopRelease;
-    use cairn_core::internal::fleet::MachineRole;
+    use cairn_config::fleet::MachineRole;
     let defaults = declaration_defaults(&request("fedora"), &FleetConfig::default()).unwrap();
     let with = |role: Option<MachineRole>, kinds: Option<Vec<_>>| {
         resolve_role_and_publish_kinds(
@@ -1440,10 +1440,7 @@ fn publish_kinds_resolve_only_for_a_publisher() {
 #[test]
 fn a_repeated_enrollment_keeps_the_stored_role() {
     let first = declaration_defaults(&request("sp1.local"), &FleetConfig::default()).unwrap();
-    assert_eq!(
-        first.role,
-        cairn_core::internal::fleet::MachineRole::General
-    );
+    assert_eq!(first.role, cairn_config::fleet::MachineRole::General);
     let mut configured = FleetConfig::default();
     configured.remote_executors.insert(
         first.executor_id.clone(),
@@ -1465,12 +1462,12 @@ fn a_repeated_enrollment_keeps_the_stored_role() {
     );
     configured.set_machine_role(
         &first.executor_id,
-        cairn_core::internal::fleet::MachineRole::InferenceOnly,
+        cairn_config::fleet::MachineRole::InferenceOnly,
     );
     let repeated = declaration_defaults(&request("sp1.local"), &configured).unwrap();
     assert_eq!(
         repeated.role,
-        cairn_core::internal::fleet::MachineRole::InferenceOnly
+        cairn_config::fleet::MachineRole::InferenceOnly
     );
 }
 

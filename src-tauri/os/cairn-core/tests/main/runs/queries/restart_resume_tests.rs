@@ -769,7 +769,7 @@ async fn wait_sweeps_hold_until_startup_recovery_is_ready() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stopping_runner_leaves_a_resolved_wait_to_the_next_one() {
-    use cairn_core::internal::fleet::ColocatedFleetExt as _;
+    use cairn_fleet::handle::ColocatedFleetExt as _;
     let (orch, db, prompts, _backend) = host("wait-while-stopping").await;
     let wait = seed_parked_wait(&db, "jq", 1).await;
     orch.fleet.begin_runner_shutdown();

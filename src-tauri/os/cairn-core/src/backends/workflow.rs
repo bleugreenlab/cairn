@@ -1,4 +1,4 @@
-use crate::fleet::ResidencyRoutesFleetExt as _;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -118,7 +118,7 @@ pub async fn spawn_workflow_process(
             })?,
     );
     let output_name = params.output_name.clone();
-    let tip = crate::fleet::residency::resolve_logical_commit(
+    let tip = cairn_fleet::residency::resolve_logical_commit(
         orch,
         &params.repository_path,
         &params.anchor_branch,
@@ -139,7 +139,7 @@ pub async fn spawn_workflow_process(
     if fenced_spawn {
         leave_home_that_cannot_fence(orch, &holder, &params.run_id).await?;
     }
-    let fence = crate::fleet::residency::acquire(
+    let fence = cairn_fleet::residency::acquire(
         orch,
         ResidencyAcquireRequest {
             dev_setup_memory_bytes: 0,
@@ -165,7 +165,7 @@ pub async fn spawn_workflow_process(
             },
             priority: CellPriority::AgentInteractive,
             // WHY: Cold checkout provisioning can exceed a per-run wait; use the machine-wide bound.
-            wait_horizon_unix_ms: crate::fleet::default_wait_horizon_unix_ms(
+            wait_horizon_unix_ms: cairn_fleet::purpose::default_wait_horizon_unix_ms(
                 &crate::config::settings::load_fleet(&orch.config_dir),
             ),
             waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
@@ -177,13 +177,13 @@ pub async fn spawn_workflow_process(
     // WHY: Reacquiring a lease preserves processes. Stop the old one before subscribing
     // so its exit cannot settle the replacement.
     if params.replace_existing {
-        if let Err(error) = crate::fleet::residency::stop(orch, &fence, &params.run_id).await {
-            let _ = crate::fleet::residency::release(orch, &fence).await;
+        if let Err(error) = cairn_fleet::residency::stop(orch, &fence, &params.run_id).await {
+            let _ = cairn_fleet::residency::release(orch, &fence).await;
             return Err(error);
         }
     }
-    if let Err(error) = crate::fleet::residency::refresh(orch, &fence, &tip).await {
-        let _ = crate::fleet::residency::release(orch, &fence).await;
+    if let Err(error) = cairn_fleet::residency::refresh(orch, &fence, &tip).await {
+        let _ = cairn_fleet::residency::release(orch, &fence).await;
         return Err(error);
     }
     let assets = workflow_runtime_assets(&params.package_path)?;
@@ -263,7 +263,7 @@ pub async fn spawn_workflow_process(
                     settle_script_exit(&orch, &run_id, session_id, output_name, exit, stderr).await;
                     // WHY: Clearing the lease before finalization lets the stale-run reaper win.
                     orch.process_state.clear_workflow_lease(&run_id);
-                    let _ = crate::fleet::residency::release(&orch, &fence).await;
+                    let _ = cairn_fleet::residency::release(&orch, &fence).await;
                 });
             }
             _ => {}
@@ -292,7 +292,7 @@ pub async fn spawn_workflow_process(
     let unfenced = match started.await {
         Ok(unfenced) => unfenced,
         Err(error) => {
-            crate::fleet::residency::rollback(orch, &fence, &params.run_id).await;
+            cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
             return Err(error);
         }
     };
@@ -312,7 +312,7 @@ pub async fn spawn_workflow_process(
     ) {
         Ok(routed) => routed,
         Err(error) => {
-            crate::fleet::residency::rollback(orch, &fence, &params.run_id).await;
+            cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
             return Err(format!("failed to start workflow process: {error}"));
         }
     };
@@ -367,7 +367,7 @@ pub async fn spawn_workflow_process(
         )
         .await;
     let ResidencyResult::State { cell } = result else {
-        crate::fleet::residency::rollback(orch, &fence, &params.run_id).await;
+        cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
         return Err(format!("failed to start workflow process: {result:?}"));
     };
     let Some(process_generation) = cell
@@ -376,7 +376,7 @@ pub async fn spawn_workflow_process(
         .get(&params.run_id)
         .map(|p| p.generation)
     else {
-        crate::fleet::residency::rollback(orch, &fence, &params.run_id).await;
+        cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
         return Err("workflow start returned no process generation".to_string());
     };
     orch.process_state
@@ -421,7 +421,7 @@ pub async fn spawn_workflow_process(
         )
         .await;
         orch.process_state.clear_workflow_lease(&params.run_id);
-        let _ = crate::fleet::residency::release(orch, &fence).await;
+        let _ = cairn_fleet::residency::release(orch, &fence).await;
         return Ok(());
     }
     *subscription_slot.lock().unwrap() = Some(subscription);
@@ -433,7 +433,7 @@ pub async fn spawn_workflow_process(
         while !finished.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_secs(10)).await;
             if finished.load(Ordering::Acquire)
-                || crate::fleet::residency::renew(&renew_orch, &fence)
+                || cairn_fleet::residency::renew(&renew_orch, &fence)
                     .await
                     .is_err()
             {
@@ -461,8 +461,8 @@ async fn leave_home_that_cannot_fence(
     else {
         return Ok(());
     };
-    crate::fleet::residency::stop(orch, &fence, run_id).await?;
-    crate::fleet::residency::release(orch, &fence).await
+    cairn_fleet::residency::stop(orch, &fence, run_id).await?;
+    cairn_fleet::residency::release(orch, &fence).await
 }
 
 pub(crate) fn workflow_runtime_env(
@@ -472,8 +472,8 @@ pub(crate) fn workflow_runtime_env(
     run_id: &str,
     args_json: String,
     output_name: String,
-) -> Result<crate::fleet::residency::RoutedResidentEnv, String> {
-    crate::fleet::residency::route_resident_callbacks_on(
+) -> Result<cairn_fleet::residency::RoutedResidentEnv, String> {
+    cairn_fleet::residency::route_resident_callbacks_on(
         orch,
         placed,
         holder,

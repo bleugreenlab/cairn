@@ -9,8 +9,8 @@ use std::time::Duration;
 use super::notifying_orchestrator;
 use cairn_checks::cadence_rows::*;
 use cairn_checks::main_cadence::*;
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core_base::storage::check_lane_adoptions::RETIRED_CANDIDATE_CADENCE;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
 
 #[tokio::test]
 async fn a_deferred_lane_is_silent_releases_its_slot_and_keeps_covered_filing() {

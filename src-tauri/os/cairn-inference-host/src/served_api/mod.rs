@@ -23,8 +23,8 @@ pub fn listing_blocking(
                 log::warn!("served API: listing without local deployments: {error}");
                 Vec::new()
             });
-    let used = run_db_blocking(|| cairn_core::internal::fleet::models::deployment_use(orch))
-        .unwrap_or_else(|error| {
+    let used =
+        run_db_blocking(|| cairn_fleet::models::deployment_use(orch)).unwrap_or_else(|error| {
             log::warn!("served API: listing without placement's residency: {error}");
             Default::default()
         });

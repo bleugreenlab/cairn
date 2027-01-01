@@ -27,10 +27,10 @@ async fn insert_project(db: &LocalDb, id: &str, repo_path: &str, source: Option<
 #[tokio::test]
 async fn recorded_origin_policy_is_strict_and_never_reads_the_checkout() {
     use crate::config::dev_commands::{live_terminal_commands, resolve_carveouts};
-    use crate::fleet::RequirementsFleetInternal;
     use crate::node_scratch::owner::ceiling_bytes;
     use cairn_common::executor_protocol::ProjectCapability::GithubCredential;
     use cairn_config::library::{trust, ProjectTrust};
+    use cairn_fleet::handle::RequirementsFleetInternal;
 
     let Some(jj_bin) = jj::testing::jj_bin() else {
         return;

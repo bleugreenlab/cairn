@@ -1,5 +1,5 @@
 use cairn_common::identity::AppearanceTransport;
-use cairn_core::internal::orchestrator::inference_records::GenerationRow;
+use cairn_fleet::models::records::GenerationRow;
 use cairn_inference::OperatorAnswer;
 use serde_json::Value;
 
@@ -48,11 +48,7 @@ pub async fn stamp_operator_answers(
         return Ok(stamped);
     };
     let Some(generation) =
-        cairn_core::internal::orchestrator::inference_records::open_generation_for_job(
-            &orch.db.local,
-            caller_job,
-        )
-        .await?
+        cairn_fleet::models::records::open_generation_for_job(&orch.db.local, caller_job).await?
     else {
         return Ok(stamped);
     };

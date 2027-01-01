@@ -1,5 +1,5 @@
-use cairn_core::internal::orchestrator::inference_records;
-use cairn_core::internal::orchestrator::inference_records::StatedHardware;
+use cairn_fleet::models::records as inference_records;
+use cairn_fleet::models::records::StatedHardware;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -11,10 +11,10 @@ use cairn_inference::AcceleratorFamily;
 use cairn_inference::{control::gib, Model};
 use serde::Serialize;
 
-use cairn_core::internal::fleet::{build_presence, BuildPresence};
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_fleet::model_room::{build_presence, BuildPresence};
+use cairn_fleet::models::inventory::load_inventory;
 use cairn_inference_host::inference_generate::{
     self as generate, FitAnswer, GenerationView, PoolFacts,
 };
@@ -468,7 +468,7 @@ pub(crate) async fn render_templates(
         Ok(as_data) => as_data,
         Err(error) => return Err(error),
     };
-    let pins = cairn_core::internal::orchestrator::inference_pins::current();
+    let pins = cairn_inference::engine_pins::current();
     let Some(pool) = find_query_value(params, "pool") else {
         let all: Vec<&Template> = pins.templates().iter().collect();
         return templates_page(None, &all, as_data);
@@ -503,7 +503,7 @@ pub(crate) async fn render_template(
         return Err(error);
     }
     if find_query_value(params, "model").is_none() {
-        return match cairn_core::internal::orchestrator::inference_pins::current().template(id) {
+        return match cairn_inference::engine_pins::current().template(id) {
             Some(template) => {
                 let mut out = String::from("# Inference template\n\n");
                 template_lines(&mut out, template);

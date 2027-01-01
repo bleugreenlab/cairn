@@ -8,10 +8,8 @@ use cairn_core::execution::checks::requests::{load_request, CheckRequestAnswer, 
 use cairn_core::execution::gates::vocabulary::{
     CheckVerdictFact, GateContext, GateFact as _, GateOutcome,
 };
-use cairn_core::internal::fleet::{
-    CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _,
-};
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -55,10 +53,9 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                 .orch
                 .fleet
                 .attach_executor_with_toolchains(sender, &["bun"]);
-            f.orch.fleet.announce_room_for_test(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
-                generation,
-            );
+            f.orch
+                .fleet
+                .announce_room_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID, generation);
             let fleet = f.orch.fleet.clone();
             let shipped = Arc::new(std::sync::Mutex::new(Vec::new()));
             let received = shipped.clone();
@@ -67,7 +64,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                     match message {
                         ExecutorMessage::Offer { entry_id, .. } => {
                             fleet.handle_executor_message(
-                                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                                 generation,
                                 ExecutorMessage::Claim { entry_id },
                             );
@@ -87,7 +84,7 @@ fn base_relative_lanes_answer_the_head_their_node_judged_when_stacked_or_landed(
                             let outcome =
                                 passed_batch(&request, &batch.items[0].header, generation);
                             fleet.handle_executor_message(
-                                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                                 generation,
                                 ExecutorMessage::Result {
                                     request_id: request.request_id.clone(),
@@ -551,7 +548,7 @@ fn answer_every_lane(
         .fleet
         .attach_executor_with_toolchains(sender, &["bun"]);
     let fleet = f.orch.fleet.clone();
-    let executor_id = cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;
+    let executor_id = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
     fleet.announce_room_for_test(executor_id, generation);
     let executor = cairn_common::task::spawn(async move {
         while let Some(message) = machine.recv().await {

@@ -6,12 +6,7 @@ use cairn_common::identity::{
 use cairn_common::identity::{AppearanceSnapshot, AppearanceTransport, PrincipalRef};
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::*;
-use cairn_core::internal::fleet::ColocatedFleetExt as _;
-use cairn_core::internal::fleet::CoreFleetExt2 as _;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_core::internal::fleet::OperatorActFleetExt as _;
-use cairn_core::internal::fleet::TestingFleetExt as _;
-use cairn_core::internal::fleet::TestingFleetInternal2 as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core::operator_requests::testing::*;
@@ -21,6 +16,11 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::RowExt;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::storage::requests as store;
+use cairn_fleet::handle::ColocatedFleetExt as _;
+use cairn_fleet::handle::CoreFleetExt2 as _;
+use cairn_fleet::handle::DispatchFleetExt as _;
+use cairn_fleet::handle::TestingFleetExt as _;
+use cairn_fleet::handle::TestingFleetInternal2 as _;
 use registry::{ActorFacts, ConsumerReport, RequestConsumer};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -1243,7 +1243,8 @@ async fn enrolled_machine(
     id: &str,
     gap: Option<&str>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage> {
-    use cairn_core::internal::fleet::{management, CoreFleetExt as _};
+    use cairn_fleet::handle::CoreFleetExt as _;
+    use cairn_fleet::management;
     let link = orch
         .fleet
         .attach_reported_remote_on_os_for_test(id, "p", "linux");
@@ -1282,7 +1283,7 @@ async fn enrolled_machine(
 }
 
 fn set_fence_gap(orch: &Orchestrator, id: &str, gap: Option<&str>) {
-    use cairn_core::internal::fleet::CoreFleetInternal2 as _;
+    use cairn_fleet::handle::CoreFleetInternal2 as _;
     orch.fleet
         .lock_connections()
         .get_mut(id)
@@ -1395,8 +1396,9 @@ async fn letting_a_machine_run_unfenced_takes_the_operators_own_verification() {
 #[tokio::test]
 async fn a_listed_machine_runs_unfenced_only_work_that_names_it_and_only_for_its_enrollment() {
     use cairn_common::executor_protocol::{ExecutorSelector, RepositoryLocator, ResidencyHolder};
-    use cairn_core::internal::fleet::{management, unfenced};
+    use cairn_core::internal::fleet::unfenced;
     use cairn_core::runs::batches::sandbox_policy::RunCheckout;
+    use cairn_fleet::management;
 
     let orch = fixture().await;
     let _pi = enrolled_machine(&orch, "pi", Some("its kernel has no Landlock")).await;
@@ -3928,7 +3930,7 @@ mod production_lift_drain {
         let orch = fixture().await;
         let consumer = LiftDrainConsumer::new();
         orch.operator_requests.register(consumer.clone()).unwrap();
-        cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+        cairn_fleet::management::mutate_fleet(&orch, |config| {
             config
                 .remote_executors
                 .insert(ID.into(), remote("machine-a"));
@@ -4011,7 +4013,7 @@ mod production_lift_drain {
             .register(LiftDrainConsumer::new())
             .unwrap();
         let (principal, appearance) = operator();
-        cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+        cairn_fleet::management::mutate_fleet(&orch, |config| {
             config
                 .remote_executors
                 .insert(ID.into(), remote("machine-a"));
@@ -4027,7 +4029,7 @@ mod production_lift_drain {
             .drains
             .records(ID)[0]
             .generation;
-        cairn_core::internal::fleet::management::mutate_fleet(&orch, |config| {
+        cairn_fleet::management::mutate_fleet(&orch, |config| {
             config.drains.clear_own_operator(ID, &principal, lifted)?;
             config
                 .drains
@@ -4038,14 +4040,9 @@ mod production_lift_drain {
         let stale_facts = card.facts.as_ref().unwrap().version;
         let refreshed = refresh(&orch, &card.id).await.unwrap().unwrap();
         assert_ne!(refreshed.facts.as_ref().unwrap().version, stale_facts);
-        let actor = cairn_core::internal::fleet::management::ProvenOperator::from_appearance(
-            appearance.clone(),
-        )
-        .unwrap();
-        cairn_core::internal::fleet::management::settle_moot_lift_requests(
-            &orch, ID, lifted, &actor,
-        )
-        .await;
+        let actor =
+            cairn_fleet::management::ProvenOperator::from_appearance(appearance.clone()).unwrap();
+        cairn_fleet::management::settle_moot_lift_requests(&orch, ID, lifted, &actor).await;
         assert_eq!(state(&orch, &card.id).await.state, RequestState::Open);
         assert!(decline_at_facts(
             &orch,
@@ -5633,7 +5630,7 @@ mod raw_act_recovery {
     #[tokio::test]
     async fn shutdown_result_waits_for_account_and_settles_with_teardown() {
         for result_first in [true, false] {
-            let executor_id = cairn_core::internal::fleet::desktop_executor();
+            let executor_id = cairn_fleet::handle::desktop_executor();
             let (orch, card, attempt) = started_on(executor_id).await;
             orch.fleet.begin_runner_shutdown();
             let (orch, consumer) = restart(orch).await;
@@ -5800,7 +5797,7 @@ mod raw_act_recovery {
 
     #[tokio::test]
     async fn colocated_recovery_deadline_survives_restart_and_protects_a_live_cell() {
-        let executor_id = cairn_core::internal::fleet::desktop_executor();
+        let executor_id = cairn_fleet::handle::desktop_executor();
         for (live, fail_write) in [(false, false), (true, false), (false, true)] {
             let (orch, card, attempt) = started_on(executor_id).await;
             let (orch, consumer) = restart(orch).await;
@@ -10963,7 +10960,7 @@ mod outcome_delivery {
 
     #[tokio::test]
     async fn a_not_started_command_tells_a_parked_call_and_another_filer_once() {
-        use cairn_core::internal::fleet::OperatorActStanding;
+        use cairn_fleet::operator_adoptions::OperatorActStanding;
         let orch = fixture().await;
         let _consumer = register(&orch, RequestKind::Rebuild);
         home(&orch, "run").await;
@@ -11030,7 +11027,7 @@ mod outcome_delivery {
 
     #[tokio::test]
     async fn not_started_delivery_is_owned_and_never_doubles_an_outcome() {
-        use cairn_core::internal::fleet::OperatorActStanding;
+        use cairn_fleet::operator_adoptions::OperatorActStanding;
         let standing = || OperatorActStanding::Waiting {
             since_ms: Some(0),
             wait: None,

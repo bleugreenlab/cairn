@@ -290,7 +290,7 @@ pub async fn branch_head(
     let repository = repository
         .filter(|path| !path.trim().is_empty())
         .ok_or_else(|| "the project has no local repository".to_string())?;
-    crate::fleet::residency::resolve_logical_commit(orch, Path::new(&repository), branch).await
+    cairn_fleet::residency::resolve_logical_commit(orch, Path::new(&repository), branch).await
 }
 
 pub async fn announce(orch: &Orchestrator, project_id: &str, branch: &str) {

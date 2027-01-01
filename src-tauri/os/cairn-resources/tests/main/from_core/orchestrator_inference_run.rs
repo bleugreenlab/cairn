@@ -1,6 +1,6 @@
-use cairn_core::internal::fleet::models;
-use cairn_core::internal::fleet::models::requests::RequestState;
 use cairn_core::internal::orchestrator::inference::now_ms;
+use cairn_fleet::models;
+use cairn_fleet::models::requests::RequestState;
 use cairn_fleet::pools::PoolKey;
 use cairn_inference::DeploymentId;
 use cairn_inference_host::inference_run::*;

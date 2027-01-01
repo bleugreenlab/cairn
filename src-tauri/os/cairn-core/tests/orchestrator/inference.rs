@@ -2,6 +2,7 @@ use cairn_core::internal::orchestrator::inference::*;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_fleet::models::inventory::*;
 use cairn_inference::control::Phase;
 use cairn_inference::DeploymentId;
 use cairn_inference::InferenceProfileId;

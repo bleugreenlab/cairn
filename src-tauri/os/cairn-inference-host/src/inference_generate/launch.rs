@@ -1,8 +1,6 @@
 mod admission;
 
-use cairn_core::internal::orchestrator::inference_records::{
-    select_generations, GenerationRow, STARTING,
-};
+use cairn_fleet::models::records::{select_generations, GenerationRow, STARTING};
 use std::collections::BTreeMap;
 
 use cairn_db::turso::params;
@@ -303,8 +301,7 @@ async fn record(
     db.write(move |conn| {
         let (row, target) = (row.clone(), target.clone());
         Box::pin(async move {
-            cairn_core::internal::orchestrator::inference_records::insert_generation_in(conn, &row)
-                .await?;
+            cairn_fleet::models::records::insert_generation_in(conn, &row).await?;
             if let Some(target) = &target {
                 super::replacement::record_in(conn, &row.id, target).await?;
             }

@@ -1,4 +1,4 @@
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -150,10 +150,8 @@ pub async fn send_recorded(
     }
 
     if let Some((repo_path, branch)) = session.managed_branch.as_ref() {
-        let tip =
-            cairn_core::internal::fleet::residency::resolve_logical_commit(orch, repo_path, branch)
-                .await?;
-        cairn_core::internal::fleet::residency::refresh(orch, &session.fence, &tip)
+        let tip = cairn_fleet::residency::resolve_logical_commit(orch, repo_path, branch).await?;
+        cairn_fleet::residency::refresh(orch, &session.fence, &tip)
             .await
             .map_err(|error| {
                 format!(

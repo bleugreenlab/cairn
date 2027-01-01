@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
-use cairn_core::internal::fleet::models::ModelsView;
-use cairn_core::internal::orchestrator::inference::{load_inventory, now_ms, profile_capabilities};
-use cairn_core::internal::orchestrator::inference_records::{load_verifications, VerificationRow};
+use cairn_core::internal::orchestrator::inference::{now_ms, profile_capabilities};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::records::{load_verifications, VerificationRow};
+use cairn_fleet::models::ModelsView;
 use cairn_inference::{InferenceProfileId, Inventory};
 
 use crate::inference_control::{load_control_view, ControlView};
@@ -42,7 +43,7 @@ pub async fn load_view(orch: &Orchestrator) -> Result<InferenceView, String> {
         executors,
         network: orch.fleet.network(),
         deployment_control: load_control_view(orch).await?,
-        models: cairn_core::internal::fleet::models::view(orch).await?,
+        models: cairn_fleet::models::view(orch).await?,
         verifications: load_verifications(&orch.db.local).await?,
         now_ms: now_ms(),
     })

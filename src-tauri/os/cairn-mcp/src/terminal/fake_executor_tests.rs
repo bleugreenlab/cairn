@@ -4,12 +4,11 @@ use cairn_common::executor_protocol::{
     ResidentProcessEvent, ResidentProcessEventKind, ResidentProcessSpec, ResidentProcessStatus,
     ResidentPtySize,
 };
-use cairn_core::internal::fleet::{
-    DispatchFleetExt as _, Fleet, HealthFleetExt as _, ListenerFleetExt as _,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::{DispatchFleetExt as _, HealthFleetExt as _, ListenerFleetExt as _};
+use cairn_fleet::Fleet;
 use cairn_uri::CairnResource;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};

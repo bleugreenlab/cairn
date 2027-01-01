@@ -6,30 +6,13 @@ use cairn_config::settings::UnfencedExecutor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::management;
 use crate::internal::orchestrator::Orchestrator;
 use crate::orchestrator::owned_workspace_settings::WorkspacePreview;
 use crate::runs::batches::sandbox_policy::RunCheckout;
-
-pub const SETTING: &str = "cairn://settings/unfencedExecutors";
+use cairn_fleet::management;
+use cairn_fleet::unfenced::UnfencedMachine;
 
 const OWN_HOST: &str = "it is the computer Cairn itself runs on, where a command with no sandbox could read Cairn's own credentials and approve its own requests. A setup with one Linux machine and no Landlock can't use this setting";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnfencedMachine {
-    pub executor_id: String,
-    pub name: String,
-    pub gap: String,
-}
-
-impl UnfencedMachine {
-    pub fn note(&self) -> String {
-        format!(
-            "**No sandbox:** **{}** can't fence commands ({}), and the operator allows that there in {SETTING}.",
-            self.name, self.gap
-        )
-    }
-}
 
 fn barred(fleet: &FleetConfig, executor_id: &str, this_host: Option<&str>) -> Option<String> {
     if executor_id == COLOCATED_EXECUTOR_ID {
@@ -177,21 +160,6 @@ pub async fn on_landing(
         "{surface} was not started: it must run inside a fence, and **{}** can't fence it: {gap}. Nothing was started.",
         management::public_name(orch, &executor_id)
     ))
-}
-
-pub fn forget(orch: &Orchestrator, executor_id: &str) {
-    let forgotten =
-        cairn_config::settings::mutate_unfenced_executors(&orch.config_dir, |entries| {
-            entries.retain(|entry| entry.executor_id != executor_id);
-            Ok(())
-        });
-    if let Err(error) = forgotten {
-        tracing::warn!(
-            %error,
-            executor_id,
-            "could not drop the removed machine's unfencedExecutors entry; a new enrollment does not match it"
-        );
-    }
 }
 
 #[derive(Serialize, Deserialize)]

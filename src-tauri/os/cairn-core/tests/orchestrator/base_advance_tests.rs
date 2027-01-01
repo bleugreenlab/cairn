@@ -2,13 +2,13 @@ use cairn_common::executor_protocol::{
     ExecutorMessage, RepositoryLocator, ResidencyOperation, ResidencyResult,
 };
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
-use cairn_core::internal::fleet::{CoreFleetInternal2, DispatchFleetExt};
 use cairn_core::internal::orchestrator::{base_advance::*, Orchestrator};
 use cairn_core_base::jj::RECONCILE_TIMEOUT;
 use cairn_core_base::routing::owning_db_for_job;
 use cairn_core_base::services::terminal_checkout::CheckoutHoldCause;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_fleet::handle::{CoreFleetInternal2, DispatchFleetExt};
 use cairn_fleet::residency_store::ResidencyRoute;
 use cairn_fleet::testing::{fleet_entry_at, materialization_read_cell};
 use cairn_fleet::unix_time_ms;

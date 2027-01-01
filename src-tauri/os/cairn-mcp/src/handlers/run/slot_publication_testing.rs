@@ -4,7 +4,6 @@ use super::placement::settle_bound_joined_batch;
 use super::provisional::resolve_provisional_for_batch;
 use cairn_common::executor_protocol::CellOutcome;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::fleet::{CoreFleetExt as _, DispatchFleetExt as _, HealthFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::records::{BatchResidence, RunBatchSettlement};
 use cairn_core::internal::runs::batches::settlement::settle_adopted_result_for_test;
@@ -14,6 +13,7 @@ use cairn_core::internal::runs::batches::{
 use cairn_core::internal::runs::publication::testing::*;
 use cairn_core_base::jj::tests::{git, git_stdout};
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{CoreFleetExt as _, DispatchFleetExt as _, HealthFleetExt as _};
 
 pub struct AdoptableBatch {
     pub id: String,
@@ -233,7 +233,7 @@ pub async fn verify_queued_grant_binding() {
     };
     let cell: cairn_common::executor_protocol::PersistentCellState =
             serde_json::from_value(serde_json::json!({
-                "sizeBytes": 0, "classCompletions": [], "executorId": cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                "sizeBytes": 0, "classCompletions": [], "executorId": cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 "projectId": "project", "slotId": "home", "path": "/cells/home",
                 "workspaceName": "home", "repository": "repository", "authorityPath": "/authority/home",
                 "lifecycle": "active", "cellEpoch": 7, "lastSealedCommit": fx.base,
@@ -267,13 +267,12 @@ pub async fn verify_queued_grant_binding() {
         containment: None,
         node_scratch: None,
     };
-    bound_request.pinned_executor_id =
-        Some(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into());
+    bound_request.pinned_executor_id = Some(cairn_config::fleet::COLOCATED_EXECUTOR_ID.into());
     bound_request.timeout_ms = 30_000;
     let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
     let generation = orch.fleet.attach_announced_executor(sender);
     assert!(orch.fleet.set_executor_snapshot(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
         generation,
         cairn_common::executor_protocol::FleetSnapshot {
             cells: vec![cell.clone()],
@@ -404,7 +403,7 @@ pub async fn verify_queued_grant_binding() {
         .await
     );
     orch.fleet.handle_executor_message(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
         generation,
         ExecutorMessage::Claim { entry_id },
     );
@@ -455,7 +454,7 @@ pub async fn verify_queued_grant_binding() {
     assert!(refusal.contains("granted"), "{refusal}");
     assert_eq!(origin_tip(), sibling_head);
     orch.fleet.handle_executor_message(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
         generation,
         ExecutorMessage::Result {
             request_id: bound_request.request_id.clone(),

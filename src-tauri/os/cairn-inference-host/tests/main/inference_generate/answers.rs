@@ -1,9 +1,7 @@
 use cairn_common::identity::AppearanceTransport;
 use cairn_core::authorization::ask_resolution::AskResolution;
-use cairn_core::internal::orchestrator::inference_records::{
-    insert_generation, GenerationRow, RUNNING,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::models::records::{insert_generation, GenerationRow, RUNNING};
 use std::collections::BTreeMap;
 
 use cairn_core::authorization::prompts::{answer_prompt_payload, ask_questions};

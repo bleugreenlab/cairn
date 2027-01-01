@@ -2,10 +2,10 @@ use cairn_common::executor_protocol::{
     ExecutorSelector, ResidencyFence, ResidencyOperation, ResidentPtySize,
 };
 use cairn_core::execution::terminal_refs::lookup_terminal_for_wake_by_session_id;
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use cairn_uri::CairnResource;
 use serde::Serialize;
 use uuid::Uuid;
@@ -253,9 +253,7 @@ pub(super) async fn insert_terminal_resource(
     let command = command.to_string();
     let description = description.map(ToOwned::to_owned);
     let lease = target.lease.clone();
-    let selector = cairn_core::internal::fleet::residency::persisted_resident_selector(
-        target.selector.as_ref(),
-    );
+    let selector = cairn_fleet::residency::persisted_resident_selector(target.selector.as_ref());
     let created_by_run_id = target.created_by_run_id.clone();
     let replaces = target.replaces.clone();
     let restart_policy = target.restart_policy.as_str();

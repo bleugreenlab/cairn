@@ -291,7 +291,7 @@ pub fn live_catalog(
     orch: &Orchestrator,
     catalog: &mut cairn_models::types::catalog::ProviderModelCatalog,
 ) {
-    match run_db_blocking(|| crate::fleet::models::view(orch)) {
+    match run_db_blocking(|| cairn_fleet::models::view(orch)) {
         Ok(view) => attach_availability(&mut catalog.models, &view),
         Err(error) => {
             catalog.models.clear();
@@ -308,7 +308,7 @@ pub(crate) type AvailabilitySnapshot = std::collections::BTreeMap<
 pub(crate) async fn availability_snapshot(
     orch: &Orchestrator,
 ) -> Result<AvailabilitySnapshot, String> {
-    let view = crate::fleet::models::view(orch).await?;
+    let view = cairn_fleet::models::view(orch).await?;
     let mut models = orch.raw_inference_models()?;
     attach_availability(&mut models, &view);
     Ok(models
@@ -330,7 +330,7 @@ pub(crate) async fn availability_snapshot(
 #[doc(hidden)]
 pub fn attach_availability(
     models: &mut Vec<DiscoveredModel>,
-    view: &crate::fleet::models::ModelsView,
+    view: &cairn_fleet::models::ModelsView,
 ) {
     models.retain_mut(|model| {
         model.availability_by_verb = model
@@ -391,11 +391,11 @@ pub(crate) fn resident_segment_decision_route(
 
 #[doc(hidden)]
 pub fn availability(
-    view: &crate::fleet::models::ModelsView,
+    view: &cairn_fleet::models::ModelsView,
     model: &str,
     verb: VerbKind,
 ) -> Option<cairn_models::types::catalog::ModelAvailability> {
-    use crate::fleet::models::settings::SettingOrigin;
+    use cairn_fleet::models::settings::SettingOrigin;
     use cairn_inference::control::Phase;
     use cairn_models::types::catalog::ModelAvailability;
 

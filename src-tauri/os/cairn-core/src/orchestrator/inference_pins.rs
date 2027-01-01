@@ -1,28 +1,11 @@
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Mutex;
 
 use cairn_inference::engine_pins::{self, EnginePins};
 use cairn_models::managed::follow::Follow;
 use cairn_models::managed::spec::published_url;
 use cairn_models::managed::{PinOrigin, PublishedPin, UPDATE_INTERVAL};
 
-static CURRENT: RwLock<Option<(Arc<EnginePins>, PinOrigin)>> = RwLock::new(None);
-
-fn embedded() -> Arc<EnginePins> {
-    static EMBEDDED: OnceLock<Arc<EnginePins>> = OnceLock::new();
-    EMBEDDED
-        .get_or_init(|| Arc::new(EnginePins::embedded().clone()))
-        .clone()
-}
-
-pub fn current() -> Arc<EnginePins> {
-    match &*CURRENT
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-    {
-        Some((pins, _)) => pins.clone(),
-        None => embedded(),
-    }
-}
+static FOLLOWED: Mutex<Option<PinOrigin>> = Mutex::new(None);
 
 fn follow_once() {
     let source = PublishedPin::new(
@@ -40,16 +23,15 @@ fn follow_once() {
         prefer_embedded: cairn_common::paths::is_dev(),
     }
     .effective(EnginePins::parse, |_| true);
-    let mut current = CURRENT
-        .write()
+    let mut followed = FOLLOWED
+        .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let changed = current
-        .as_ref()
-        .is_none_or(|(was, was_origin)| **was != pins || *was_origin != origin);
+    let was = engine_pins::install(pins.clone());
+    let changed = was.is_none_or(|was| *was != pins) || *followed != Some(origin);
     if changed {
         log::info!("engine pins: following the {origin} engine pins");
     }
-    *current = Some((Arc::new(pins), origin));
+    *followed = Some(origin);
 }
 
 impl super::Orchestrator {

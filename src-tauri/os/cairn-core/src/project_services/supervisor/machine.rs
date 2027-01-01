@@ -70,13 +70,13 @@ impl cairn_fleet::project_services::machine::MachineServiceHost for Orchestrator
         let names = fleet
             .remote_executors
             .keys()
-            .map(|executor_id| crate::fleet::management::public_name(self, executor_id))
+            .map(|executor_id| cairn_fleet::management::public_name(self, executor_id))
             .collect();
         (fleet.machine_services, names)
     }
 
     fn describe_machine_setter(&self, setter: Option<&cairn_config::fleet::SetBy>) -> String {
-        crate::fleet::management::describe_setter(setter)
+        cairn_fleet::management::describe_setter(setter)
     }
 
     fn emit_machine_service_state_change(&self) {

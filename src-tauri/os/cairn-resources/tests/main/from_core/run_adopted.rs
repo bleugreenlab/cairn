@@ -1,10 +1,10 @@
-use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_core::internal::runs::batches::adopted::parked_cancel_testing::*;
 use cairn_core::internal::runs::batches::adopted::*;
 use cairn_core::internal::runs::batches::detached;
 use cairn_core::internal::runs::batches::records::PersistedSettlement;
 use cairn_core::internal::runs::durable_suspend;
 use cairn_core::internal::runs::durable_suspend::Condition;
+use cairn_fleet::handle::DispatchFleetExt as _;
 use std::time::Duration;
 
 #[tokio::test]

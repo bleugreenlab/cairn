@@ -1,11 +1,12 @@
-use cairn_core::internal::orchestrator::inference::{load_inventory, Authoring, Removals};
-use cairn_core::internal::orchestrator::inference_records::{
-    digest, get_generation, insert_generation, load_owned, GenerationRow, RUNNING, STARTING,
-    VERIFIED,
-};
+use cairn_core::internal::orchestrator::inference::{Authoring, Removals};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::records::{
+    digest, get_generation, insert_generation, load_owned, GenerationRow, RUNNING, STARTING,
+    VERIFIED,
+};
 use cairn_inference::InferenceProfileId;
 use cairn_inference_host::inference_generate::launch::{AGENT_MODE, LAUNCH_FAILED};
 use cairn_inference_host::inference_generate::promotion;

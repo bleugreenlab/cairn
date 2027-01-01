@@ -3,7 +3,6 @@ use std::path::Path;
 use super::batches::held;
 use super::batches::records::{CommitLanding, RunBatchSettlement};
 use super::branch;
-use crate::fleet::CellRequest;
 use crate::orchestrator::base_advance::preparation::{
     prepare_branch, PreparationPurpose, PreparationRefusal, PreparationRequest, PreparedBranch,
     PREPARATION_ATTEMPTS,
@@ -12,6 +11,7 @@ use crate::orchestrator::{
     acquire_store_lock, BranchReservation, JjStoreGuard, JjStoreOperationTrace, Orchestrator,
     STORE_LOCK_TIMEOUT,
 };
+use cairn_common::executor_protocol::CellRequest;
 use cairn_core_base::storage::RowExt;
 use cairn_vcs::PublicationIdentity;
 
@@ -47,7 +47,7 @@ pub async fn publish_and_seal_slot_delta_replayable(
     orch: &Orchestrator,
     store_dir: &Path,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     branch: &str,
     message: &str,
     author: Option<&PublicationIdentity>,
@@ -72,7 +72,7 @@ pub async fn publish_and_seal_slot_delta_replayable(
 #[doc(hidden)]
 pub fn delta_paths_outside(
     repository: &Path,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     admits: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<Vec<String>, String> {
     let names = git_output(
@@ -99,7 +99,7 @@ pub async fn publish_and_seal_slot_delta_within(
     orch: &Orchestrator,
     store_dir: &Path,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     branch: &str,
     message: &str,
     author: Option<&PublicationIdentity>,
@@ -117,7 +117,7 @@ async fn publish_and_seal_slot_delta_inner(
     orch: &Orchestrator,
     store_dir: &Path,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     branch: &str,
     message: &str,
     author: Option<&PublicationIdentity>,
@@ -191,7 +191,7 @@ async fn publish_and_seal_slot_delta_inner(
                 }));
             }
             Ok(cairn_core_base::jj::WithheldDelta::Narrowed { commit, paths }) => {
-                narrowed = crate::fleet::MutationDelta {
+                narrowed = cairn_common::executor_protocol::MutationDelta {
                     base_commit: delta.base_commit.clone(),
                     delta_commit: commit,
                     upload_receipt: None,
@@ -478,7 +478,7 @@ fn make_delta_objects_available(
     orch: &Orchestrator,
     repository: &std::path::Path,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
 ) -> Result<(bool, Option<std::path::PathBuf>), DeltaNotInstalled> {
     let Some(receipt) = delta.upload_receipt.as_ref() else {
         verify_available_delta(repository, delta).map_err(DeltaNotInstalled::spent)?;
@@ -545,7 +545,7 @@ fn make_delta_objects_available(
 
 pub(crate) fn verify_available_delta(
     repository: &std::path::Path,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
 ) -> Result<(), String> {
     git_output(
         repository,
@@ -839,7 +839,7 @@ fn make_delta_available(
     orch: &Orchestrator,
     repository: &Path,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
 ) -> Result<AvailableDelta, DeltaNotInstalled> {
     let (consume_receipt, installed_pack) =
         make_delta_objects_available(orch, repository, request, delta)?;
@@ -948,7 +948,7 @@ pub struct PreparedSlot {
 fn slot_delta_publication<'a>(
     target: &'a RunnerPublicationTarget,
     request: &'a CellRequest,
-    delta: &'a crate::fleet::MutationDelta,
+    delta: &'a cairn_common::executor_protocol::MutationDelta,
     message: &'a str,
     author: Option<&'a PublicationIdentity>,
     trace: Option<&'a JjStoreOperationTrace>,
@@ -981,7 +981,7 @@ pub async fn prepare_slot_publication(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     message: &str,
     author: Option<&PublicationIdentity>,
 ) -> Result<PreparedSlot, SlotPublicationError> {
@@ -1095,7 +1095,7 @@ pub async fn seal_request_delta(
     orch: &Orchestrator,
     store_dir: &Path,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     branch: &str,
     message: &str,
     admits: &(dyn Fn(&str) -> bool + Send + Sync),
@@ -1143,7 +1143,7 @@ async fn prepare_slot_branch(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     message: &str,
     author: Option<&PublicationIdentity>,
     prepared: &mut PreparedSlot,
@@ -1178,7 +1178,7 @@ pub async fn land_prepared_slot_delta(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     message: &str,
     author: Option<&PublicationIdentity>,
     reservation: &BranchReservation,
@@ -1267,7 +1267,7 @@ async fn hold_slot_delta(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     message: &str,
     author: Option<&PublicationIdentity>,
     run_id: Option<&str>,
@@ -1308,7 +1308,7 @@ async fn hold_slot_delta(
 pub struct OwnDelta<'a> {
     pub(crate) target: &'a RunnerPublicationTarget,
     pub(crate) request: &'a CellRequest,
-    pub(crate) delta: &'a crate::fleet::MutationDelta,
+    pub(crate) delta: &'a cairn_common::executor_protocol::MutationDelta,
     pub(crate) message: &'a str,
     pub(crate) author: Option<&'a PublicationIdentity>,
     pub(crate) slot: PreparedSlot,
@@ -1545,7 +1545,10 @@ pub async fn delta_barrier(
 
 type RoutedPublication = Result<SlotPublication, SlotPublicationError>;
 
-fn not_in_store(delta: &crate::fleet::MutationDelta, error: String) -> SlotPublicationError {
+fn not_in_store(
+    delta: &cairn_common::executor_protocol::MutationDelta,
+    error: String,
+) -> SlotPublicationError {
     SlotPublicationError::NotInStore {
         delta: delta.delta_commit.clone(),
         error,
@@ -1559,7 +1562,7 @@ async fn recover_earlier_landing(
     orch: &Orchestrator,
     s: &RunBatchSettlement,
     resolution: &branch::BranchResolution,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     job_id: Option<&str>,
     operation: &str,
 ) -> Option<(SlotPublication, Option<SealedPublication>)> {
@@ -1651,7 +1654,7 @@ pub(crate) async fn logical_commit_barrier(
     s: &RunBatchSettlement,
     resolution: &branch::BranchResolution,
     message: &str,
-    delta: Option<&crate::fleet::MutationDelta>,
+    delta: Option<&cairn_common::executor_protocol::MutationDelta>,
     request: Option<&CellRequest>,
     author: Option<&PublicationIdentity>,
 ) -> (
@@ -1759,7 +1762,7 @@ pub async fn publish_visible_slot_delta(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     message: &str,
     author: Option<&PublicationIdentity>,
     _trace: Option<&JjStoreOperationTrace>,
@@ -2449,7 +2452,7 @@ pub fn publication_mode(
 fn strand_conflicted_delta(
     repository: &std::path::Path,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     head: &str,
     paths: &[String],
 ) -> String {
@@ -2524,7 +2527,7 @@ fn straddled_conflict_message(head: &str, delta_commit: &str, paths: &[String]) 
 #[doc(hidden)]
 pub fn finalize_delta_receipt(
     orch: &Orchestrator,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
 ) -> Result<(), String> {
     let receipt = delta
         .upload_receipt

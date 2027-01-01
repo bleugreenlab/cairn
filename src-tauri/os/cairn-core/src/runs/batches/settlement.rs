@@ -10,9 +10,6 @@ use super::records::{
 use super::types::{ItemOutcome, RunPayload};
 use super::{detached, held, pace};
 use crate::callback::types::parse_payload;
-use crate::fleet::placement_default::with_default_suffix;
-use crate::fleet::unfenced::UnfencedMachine;
-use crate::fleet::{CellOutcome, CellRequest};
 use crate::orchestrator::Orchestrator;
 use crate::runs::publication::{
     batch_landing, climb_landing_rungs, finalize_delta_receipt, logical_commit_barrier,
@@ -21,8 +18,11 @@ use crate::runs::publication::{
 };
 use cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
 use cairn_common::executor_protocol::CheckoutSettlement;
+use cairn_common::executor_protocol::{CellOutcome, CellRequest};
 use cairn_common::read::run_failure_summary as failure_summary;
 use cairn_core_base::run_context;
+use cairn_fleet::placement_default::with_default_suffix;
+use cairn_fleet::unfenced::UnfencedMachine;
 use cairn_platform::stack::off_frame;
 use cairn_vcs::PublicationIdentity;
 
@@ -502,7 +502,7 @@ pub struct BatchAnswer {
     pub resume_text: String,
     pub is_error: bool,
     pub item_suspended: bool,
-    pub _result_ack: Option<crate::fleet::DeferredResultAck>,
+    pub _result_ack: Option<cairn_fleet::handle::DeferredResultAck>,
 }
 
 impl BatchAnswer {
@@ -1139,7 +1139,7 @@ pub(crate) fn compose_adopted_result(
 #[doc(hidden)]
 pub fn refusal_under_default(
     outcome: &CellOutcome,
-    default: Option<&crate::fleet::placement_default::PlacementDefault>,
+    default: Option<&cairn_fleet::placement_default::PlacementDefault>,
     text: String,
 ) -> String {
     match outcome {
@@ -1305,7 +1305,7 @@ pub async fn settle_run_batch(
     s: &RunBatchSettlement,
     residence: BatchResidence,
     mut outcomes: Vec<ItemOutcome>,
-    routed_delta: Option<Box<crate::fleet::MutationDelta>>,
+    routed_delta: Option<Box<cairn_common::executor_protocol::MutationDelta>>,
     routed_tracked_modifications: Option<
         cairn_common::executor_protocol::TrackedModificationEvidence,
     >,

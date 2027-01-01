@@ -914,7 +914,7 @@ pub async fn stop_workflow(orch: &Orchestrator, workflow_job_id: &str) -> Result
         .process_state
         .workflow_lease(&run_id)
         .ok_or_else(|| format!("workflow {run_id} has no live executor binding"))?;
-    crate::fleet::residency::stop(orch, &fence, &run_id).await
+    cairn_fleet::residency::stop(orch, &fence, &run_id).await
 }
 
 pub fn stop_call(orch: &Orchestrator, call_run_id: &str) -> Result<(), String> {

@@ -1,6 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::{
-    get_generation, GenerationRow, RUNNING,
-};
+use cairn_fleet::models::records::{get_generation, GenerationRow, RUNNING};
 use std::sync::Arc;
 
 use cairn_uri::CairnResource;
@@ -712,7 +710,7 @@ pub mod testing {
     }
 
     pub async fn with_generation(dbs: &DbState, row: GenerationRow) {
-        cairn_core::internal::orchestrator::inference_records::insert_generation(&dbs.local, &row)
+        cairn_fleet::models::records::insert_generation(&dbs.local, &row)
             .await
             .unwrap();
         mark_issue_runs(&dbs.local, &row.id, row.issue_id.as_deref().unwrap())

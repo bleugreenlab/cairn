@@ -1,4 +1,4 @@
-use cairn_core::internal::fleet::TestingFleetExt as _;
+use cairn_fleet::handle::TestingFleetExt as _;
 use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -1077,7 +1077,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
         }
     }
 
-    let requests = cairn_core::internal::fleet::models::store::load_every_request(&orch.db.local)
+    let requests = cairn_fleet::models::store::load_every_request(&orch.db.local)
         .await
         .unwrap();
     let requesters: Vec<&str> = requests
@@ -1100,7 +1100,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
         assert!(
             matches!(
                 request.state,
-                cairn_core::internal::fleet::models::requests::RequestState::Ready { .. }
+                cairn_fleet::models::requests::RequestState::Ready { .. }
             ),
             "{request:?}"
         );

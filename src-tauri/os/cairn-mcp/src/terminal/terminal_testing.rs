@@ -1,5 +1,5 @@
-use cairn_core::internal::fleet::{DispatchFleetExt, HealthFleetExt, ListenerFleetExt};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::handle::{DispatchFleetExt, HealthFleetExt, ListenerFleetExt};
 use std::sync::{Arc, Mutex};
 
 pub fn terminal_cell(
@@ -71,7 +71,7 @@ pub fn attach_answering_executor(
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let generation = fleet.attach_executor(sender);
     assert!(fleet.set_executor_snapshot(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
         generation,
         FleetSnapshot {
             cells: vec![cell.clone()],
@@ -111,7 +111,7 @@ pub fn attach_answering_executor(
                         },
                     );
                     assert!(fleet.set_executor_snapshot(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         FleetSnapshot {
                             cells: vec![cell.clone()],
@@ -136,7 +136,7 @@ pub fn attach_answering_executor(
                 }
             };
             fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::ResidencyResponse {
                     correlation_id,
@@ -145,7 +145,7 @@ pub fn attach_answering_executor(
             );
             if let Some((fence, process_key)) = stopped {
                 fleet.handle_executor_message(
-                    cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                    cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                     generation,
                     ExecutorMessage::ResidentProcessEvent {
                         event: ResidentProcessEvent {

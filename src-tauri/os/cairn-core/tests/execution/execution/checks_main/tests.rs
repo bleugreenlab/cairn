@@ -16,13 +16,13 @@ use cairn_checks::run::execute::execute_adopted_check_item;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::check_parsers::PLAN_AUDIT_EXIT_CODE;
-use cairn_core::internal::fleet::{CheckAdoptionsFleetInternal as _, HealthFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 use cairn_core_base::storage::{
     check_lane_adoptions::{self, Claim, Waiter},
     RowExt,
 };
+use cairn_fleet::handle::{CheckAdoptionsFleetInternal as _, HealthFleetExt as _};
 use cairn_fleet::purpose::PURPOSE_OWES_DEATH;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -682,7 +682,7 @@ async fn a_pass_the_restart_cancelled_is_rearmed_exactly_once_at_boot_and_cited(
         platform: lane.platform.clone(),
         commit: "5027f5473a57a1b2".into(),
         stopped_at_unix_ms: stopped_at,
-        executor_id: Some(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into()),
+        executor_id: Some(cairn_config::fleet::COLOCATED_EXECUTOR_ID.into()),
         cancelled_by: None,
     };
     record_interruption(&db, "p", &cancelled).await.unwrap();
@@ -4003,7 +4003,7 @@ fn restart_cancel(commit: &str, stopped_at_unix_ms: i64) -> Interruption {
         platform: "macos".into(),
         commit: commit.into(),
         stopped_at_unix_ms,
-        executor_id: Some(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into()),
+        executor_id: Some(cairn_config::fleet::COLOCATED_EXECUTOR_ID.into()),
         cancelled_by: None,
     }
 }
@@ -5032,7 +5032,7 @@ async fn an_adoption_lost_after_the_boot_scan_is_counted_in_its_streak() {
     assert_eq!(
         render_machine_restart_streaks(
             &orch.checks_host(),
-            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID
+            cairn_config::fleet::COLOCATED_EXECUTOR_ID
         ),
         ""
     );

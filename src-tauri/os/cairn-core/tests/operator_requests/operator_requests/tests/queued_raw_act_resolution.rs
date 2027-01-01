@@ -1159,12 +1159,13 @@ async fn attach_logged_executor(
         accepted_scratch_pre_start_proof, ExecutorMessage, ObjectChannelCredential,
         ProcessSandboxMode, ResidencyRuntimeConfig,
     };
-    use cairn_core::internal::fleet::{ExecutorHello, ListenerFleetExt as _};
+    use cairn_fleet::enrollment::ExecutorHello;
+    use cairn_fleet::handle::ListenerFleetExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let orch = &seed.orch;
     let runner_device_id = orch.anon_device_manager.device_id();
-    cairn_core::internal::fleet::initialization::load_authoritative(orch).unwrap();
+    cairn_fleet::initialization::load_authoritative(orch).unwrap();
     let generation = Arc::new(AtomicU64::new(0));
     let snapshot_generation = generation.clone();
     let fleet = orch.fleet.clone();

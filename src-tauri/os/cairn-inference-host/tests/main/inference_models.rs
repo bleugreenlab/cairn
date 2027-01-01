@@ -172,7 +172,7 @@ async fn registering_a_derivative_registers_its_base_and_says_so() {
         .await
         .unwrap();
     assert_eq!(registered.model, "Qwen/Qwen3.6-35B-A3B");
-    let inventory = cairn_core::internal::orchestrator::inference::load_inventory(&db)
+    let inventory = cairn_fleet::models::inventory::load_inventory(&db)
         .await
         .unwrap();
     let model = &inventory.models["Qwen/Qwen3.6-35B-A3B"];

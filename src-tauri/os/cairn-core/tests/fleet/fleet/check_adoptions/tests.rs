@@ -1,5 +1,5 @@
 use super::*;
-use cairn_checks::run::batch::PureVerdictBatchItem;
+use cairn_fleet::check_declaration::PureVerdictBatchItem;
 use tokio::sync::oneshot;
 
 fn claim(consumer: &str, state: &str) -> store::Claim {

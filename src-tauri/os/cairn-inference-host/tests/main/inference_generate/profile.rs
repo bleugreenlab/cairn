@@ -1,5 +1,5 @@
 use cairn_common::executor_protocol::{StartTiming, WeightTotals};
-use cairn_core::internal::orchestrator::inference_records::VerificationRow;
+use cairn_fleet::models::records::VerificationRow;
 use cairn_fleet::models::settings::{FootprintSource, LoadRow};
 use cairn_inference_host::inference_generate::profile::*;
 use cairn_inference_host::inference_generate::summary::DraftSummary;
@@ -162,16 +162,16 @@ mod saving {
     use cairn_core::execution::checkpoints::{
         confirm_gated_artifact, ConfirmError, Confirmed, Confirmer,
     };
-    use cairn_core::internal::orchestrator::inference_records::load_owned;
-    use cairn_core::internal::orchestrator::inference_records::profile_turn;
-    use cairn_core::internal::orchestrator::inference_records::{
-        get_generation, insert_generation, GenerationRow, RUNNING, VERIFIED,
-    };
     use cairn_core::internal::orchestrator::Orchestrator;
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{migrated_test_db, LocalDb, RowExt, SearchIndex};
     use cairn_db::turso::params;
+    use cairn_fleet::models::records::load_owned;
+    use cairn_fleet::models::records::profile_turn;
+    use cairn_fleet::models::records::{
+        get_generation, insert_generation, GenerationRow, RUNNING, VERIFIED,
+    };
     use cairn_inference_host::inference_generate::launch::AGENT_MODE;
     use cairn_inference_host::inference_generate::profile::*;
     use cairn_inference_host::inference_generate::write_generated;

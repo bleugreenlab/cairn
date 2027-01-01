@@ -552,7 +552,7 @@ fn a_cwd_outside_the_checkout_becomes_a_leading_cd() {
 fn context() -> FilingContext {
     let accepted = accepted_act();
     let mut floor = live(&accepted);
-    floor.executor_id = cairn_core::internal::fleet::desktop_executor().into();
+    floor.executor_id = cairn_fleet::handle::desktop_executor().into();
     FilingContext {
         floor: Ok(floor),
         project_id: "project".into(),

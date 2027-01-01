@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use super::inference_route::AdapterHost;
 use super::Orchestrator;
 use crate::callback::types::McpCallbackRequest;
-use crate::fleet::containment_gate::{self, EdgeWitness};
 use crate::models::decision::DecisionFailure;
 use crate::models::decision::DecisionQuestion;
 use cairn_buckets::{BucketActor, BucketError, GrantHolder, TicketTarget, Transfer};
 use cairn_common::identity::PrincipalRef;
+use cairn_fleet::containment::{self, EdgeWitness};
 use cairn_fleet::model_room::{AdapterStageRequest, AdapterStageTarget};
 
 pub(crate) const ADAPTER_GRANT_TTL: Duration = Duration::from_secs(120);
@@ -585,7 +585,11 @@ impl Orchestrator {
             }
             AdapterStageTarget::Dedicated(dedicated) => (
                 dedicated.host.as_str(),
-                handle.block_on(containment_gate::paired_host_containment(self, dedicated)),
+                handle.block_on(containment::paired_host_containment(
+                    &self.fleet,
+                    &self.db.local,
+                    dedicated,
+                )),
             ),
         };
         verdict.map_err(|evidence| {
@@ -605,7 +609,7 @@ impl Orchestrator {
             None => Err("it is not attached".to_string()),
             Some(machine) => {
                 inference_containment(&machine.advertisement.capabilities.os, |edge| {
-                    containment_gate::edge_refused(machine, edge)
+                    containment::edge_refused(machine, edge)
                 })
             }
         }

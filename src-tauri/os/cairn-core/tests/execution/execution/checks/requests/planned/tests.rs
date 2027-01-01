@@ -1375,12 +1375,10 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
 #[test]
 fn coalesced_return_checkpoint_retains_the_physical_publication_not_subscriber_identity() {
     let mut result = returned().results.remove(&0).unwrap().unwrap();
-    result.publication = Some(
-        cairn_core::internal::fleet::PublicationCoordination::for_request((
-            "leader".into(),
-            "grant".into(),
-        )),
-    );
+    result.publication = Some(cairn_fleet::handle::PublicationCoordination::for_request((
+        "leader".into(),
+        "grant".into(),
+    )));
     let outcome = PlannedCheckBatchOutcome {
         results: HashMap::from([(0, Ok(result))]),
         request: None,

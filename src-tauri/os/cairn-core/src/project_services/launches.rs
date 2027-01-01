@@ -97,7 +97,7 @@ impl MachineServiceLaunch {
         };
         let chooser = match (self.source, set_by.as_ref()) {
             ("artifact", None) => "the pack's pinned artifact".to_string(),
-            (_, set_by) => crate::fleet::management::describe_setter(set_by),
+            (_, set_by) => cairn_fleet::management::describe_setter(set_by),
         };
         format!(
             "{at}: {} {} {via}, {} ({chooser})",

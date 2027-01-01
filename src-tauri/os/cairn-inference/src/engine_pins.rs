@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +9,30 @@ use crate::profile::{is_pinned_image, Artifact, Engine, InferenceProfile, Native
 pub const ENGINE_PINS_SCHEMA: u32 = 1;
 
 pub const ENGINE_PINS_FILE: &str = "engine-pins.json";
+
+static CURRENT: RwLock<Option<Arc<EnginePins>>> = RwLock::new(None);
+
+fn embedded() -> Arc<EnginePins> {
+    static EMBEDDED: OnceLock<Arc<EnginePins>> = OnceLock::new();
+    EMBEDDED
+        .get_or_init(|| Arc::new(EnginePins::embedded().clone()))
+        .clone()
+}
+
+pub fn current() -> Arc<EnginePins> {
+    CURRENT
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(embedded)
+}
+
+pub fn install(pins: EnginePins) -> Option<Arc<EnginePins>> {
+    CURRENT
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .replace(Arc::new(pins))
+}
 
 pub fn release_tag() -> String {
     format!("engine-pins-v{ENGINE_PINS_SCHEMA}")

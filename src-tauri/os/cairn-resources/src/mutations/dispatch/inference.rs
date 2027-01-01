@@ -1,12 +1,12 @@
 use super::super::{build_failure, payload_str};
 use cairn_common::authorization::AuthorityRequest;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::fleet::models::{self, PinTarget};
 use cairn_core::internal::orchestrator::inference::{adopt, write_inventory, Authoring, Removals};
-use cairn_core::internal::orchestrator::inference_records;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_db::storage::RowExt as _;
+use cairn_fleet::models::records as inference_records;
+use cairn_fleet::models::{self, PinTarget};
 use cairn_fleet::pools::PoolKey;
 use cairn_inference::import::ImportSpec;
 use cairn_inference::RecordSource;
@@ -394,11 +394,7 @@ async fn run_project(
     named: Option<&str>,
 ) -> Result<Option<String>, String> {
     if let Some(named) = named.map(str::trim).filter(|named| !named.is_empty()) {
-        return match cairn_core::internal::fleet::management::resolve_project_ids(
-            orch,
-            &[named.to_string()],
-        )
-        .await
+        return match cairn_fleet::management::resolve_project_ids(orch, &[named.to_string()]).await
         {
             Ok(mut ids) => Ok(ids.pop()),
             Err(_) => Ok(Some(named.to_string())),
@@ -762,10 +758,9 @@ pub(super) async fn dispatch(
                     "Would verify {name}'s profiles on pool {pool}"
                 )));
             }
-            let inventory =
-                cairn_core::internal::orchestrator::inference::load_inventory(&orch.db.local)
-                    .await
-                    .map_err(fail)?;
+            let inventory = cairn_fleet::models::inventory::load_inventory(&orch.db.local)
+                .await
+                .map_err(fail)?;
             let detected = detected_pool(orch, &pool).map_err(fail)?;
             let family = pool_hardware(&detected, &snapshots(orch), &Default::default())
                 .ok()
@@ -888,24 +883,19 @@ pub(super) async fn dispatch(
                 .map(str::to_string)
             {
                 if let Ok(Some(row)) =
-                    cairn_core::internal::orchestrator::inference_records::get_generation(
+                    cairn_fleet::models::records::get_generation(&orch.db.local, &id).await
+                {
+                    let summary = match cairn_fleet::models::inventory::load_inventory(
                         &orch.db.local,
-                        &id,
                     )
                     .await
-                {
-                    let summary =
-                        match cairn_core::internal::orchestrator::inference::load_inventory(
-                            &orch.db.local,
-                        )
-                        .await
-                        {
-                            Ok(inventory) => generation::summary::snapshot(orch, &row, &inventory)
-                                .await
-                                .ok()
-                                .flatten(),
-                            Err(_) => None,
-                        };
+                    {
+                        Ok(inventory) => generation::summary::snapshot(orch, &row, &inventory)
+                            .await
+                            .ok()
+                            .flatten(),
+                        Err(_) => None,
+                    };
                     if let Some(summary) = summary {
                         data["summary"] = serde_json::to_value(summary).unwrap_or(Value::Null);
                     }

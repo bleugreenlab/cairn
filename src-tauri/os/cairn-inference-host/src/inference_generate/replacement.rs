@@ -1,12 +1,11 @@
-use cairn_core::internal::orchestrator::inference_records::{
-    digest, owner_refusal, surface_of, Gate, RUNNING, STARTING,
-};
 use cairn_db::turso::params;
+use cairn_fleet::models::records::{digest, owner_refusal, surface_of, Gate, RUNNING, STARTING};
 use cairn_inference::{InferenceProfile, InferenceProfileId};
 
 use super::launch::AGENT_MODE;
-use cairn_core::internal::orchestrator::inference::{load_inventory, now_ms, INVENTORY};
+use cairn_core::internal::orchestrator::inference::now_ms;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_fleet::models::inventory::{load_inventory, INVENTORY};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -183,7 +182,7 @@ async fn holds_in(
         .query(
             &format!(
                 "SELECT {} FROM inference_generations WHERE id = ?1",
-                cairn_core::internal::orchestrator::inference_records::GENERATION_COLUMNS
+                cairn_fleet::models::records::GENERATION_COLUMNS
             ),
             (target.prior_generation.as_str(),),
         )
@@ -191,7 +190,7 @@ async fn holds_in(
     let owner = rows
         .next()
         .await?
-        .map(|row| cairn_core::internal::orchestrator::inference_records::generation_of(&row))
+        .map(|row| cairn_fleet::models::records::generation_of(&row))
         .transpose()?;
     drop(rows);
     let Some(owner) = owner else {

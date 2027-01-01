@@ -82,7 +82,7 @@ fn waiting_for(orch: &Orchestrator, accepted: &RequestAcceptance) -> Option<Stri
 fn waiting_text(orch: &Orchestrator, executor_id: &str) -> String {
     format!(
         "accepted; waiting for {} to come back",
-        crate::fleet::management::public_name(orch, executor_id)
+        cairn_fleet::management::public_name(orch, executor_id)
     )
 }
 

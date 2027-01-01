@@ -15,13 +15,13 @@ use cairn_common::executor_protocol::{
 
 use super::owner::{self, NodeScratch};
 use super::{cas, legacy};
-use crate::fleet::CoreFleetInternal2 as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::node_scratch::{
     merge,
     plane::{uploads_root, UploadSession},
     store,
 };
+use cairn_fleet::handle::CoreFleetInternal2 as _;
 
 pub(super) const MAX_CHANGES: usize = 1_000_000;
 pub(super) const BEGIN_JSON_LIMIT: usize = 256 * 1024 * 1024;

@@ -586,10 +586,10 @@ fn request_offer_on(
     unsandboxed: bool,
 ) -> CommandRequestOffer {
     let (name, on_desktop, floor) =
-        match crate::fleet::management::resolve_executor_reference(orch, executor) {
+        match cairn_fleet::management::resolve_executor_reference(orch, executor) {
             Ok(id) => (
-                crate::fleet::management::public_name(orch, &id),
-                id == crate::fleet::desktop_executor(),
+                cairn_fleet::management::public_name(orch, &id),
+                id == cairn_fleet::handle::desktop_executor(),
                 crate::operator_requests::fenced_command::executor_floor(orch, &id).map(|_| ()),
             ),
             Err(error) => (executor.to_string(), false, Err(error)),

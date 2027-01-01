@@ -1,17 +1,17 @@
-use crate::fleet::*;
+use cairn_fleet::handle::*;
 
 use cairn_common::identity::PrincipalRef;
 
 use cairn_common::executor_protocol::{ResidencyHolder, ResidentNotice, ResidentProcessKind};
 
-use super::rollout::{NoticeKind, OwnerNotice, Resident};
-use super::{management, rollout::SelfUpdateDrain, FleetConfig};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
+use cairn_fleet::rollout::{NoticeKind, OwnerNotice, Resident};
 use cairn_fleet::self_update::{
     apply_required_drains, holds_exact, notice_text, terminal_wait_cycling_result,
 };
+use cairn_fleet::{management, rollout::SelfUpdateDrain};
 
 pub fn advance(orch: &Orchestrator, now_unix_ms: u64) -> Result<(), String> {
     if !orch.fleet.drain_projection_initialized() {
@@ -329,9 +329,4 @@ fn persist_required(
     })?;
     *runtime.tokens.lock().unwrap() = next;
     Ok(())
-}
-
-#[doc(hidden)]
-pub fn recover_orphans(config: &mut FleetConfig, fleet: &super::Fleet) -> Result<(), String> {
-    cairn_fleet::self_update::recover_orphans(config, &fleet.self_update_runtime.boot_id)
 }

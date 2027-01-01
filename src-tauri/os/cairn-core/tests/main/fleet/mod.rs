@@ -1,8 +1,9 @@
 mod handoff_tests;
 mod tests;
 
-use cairn_core::internal::fleet::{republish_run_request_facts, Fleet};
+use cairn_core::internal::fleet::republish_run_request_facts;
 use cairn_fleet::runtime::FleetRuntime;
+use cairn_fleet::Fleet;
 use std::sync::Arc;
 
 fn open_test_fleet() -> Fleet {

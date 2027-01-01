@@ -484,5 +484,5 @@ pub fn terminal_machine_name(
         let session = session.lock().ok()?;
         session.lease.as_ref()?.fence.holder.clone()
     };
-    crate::fleet::residency::residency_machine_name(orch, &holder)
+    cairn_fleet::residency::residency_machine_name(orch, &holder)
 }

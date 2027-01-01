@@ -1,14 +1,12 @@
 use cairn_common::executor_protocol::StartStep;
-use cairn_core::internal::orchestrator::inference_records::{
-    GenerationRow, VerificationRow, STARTING, VERIFIED,
-};
+use cairn_fleet::models::records::{GenerationRow, VerificationRow, STARTING, VERIFIED};
 use cairn_inference::control::Phase;
 use serde::Serialize;
 
 use super::RunRow;
 use crate::inference_generate as generate;
 use crate::inference_overview::DownloadProgress;
-use cairn_core::internal::fleet::models::requests::{Request, RequestState, Wait};
+use cairn_fleet::models::requests::{Request, RequestState, Wait};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]

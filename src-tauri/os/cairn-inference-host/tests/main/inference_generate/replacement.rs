@@ -1,9 +1,9 @@
-use cairn_core::internal::orchestrator::inference_records::{
-    digest, insert_generation, surface_of, GenerationRow, RUNNING, STARTING,
-};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_fleet::models::records::{
+    digest, insert_generation, surface_of, GenerationRow, RUNNING, STARTING,
+};
 use cairn_inference::InferenceProfile;
 use cairn_inference_host::inference_generate::launch::AGENT_MODE;
 use std::collections::BTreeMap;

@@ -99,11 +99,11 @@ pub(crate) async fn section(orch: &Orchestrator, executor: &ExecutorInspection) 
     out.push_str(&match (listed, unfenced::current(orch, executor_id).await) {
         (true, Some(_)) => format!(
             "The operator lets agents' commands run here without a sandbox when they name this machine ({}).\n",
-            unfenced::SETTING
+            cairn_fleet::unfenced::SETTING
         ),
         (true, None) => format!(
             "This machine is listed in {}, but the entry has no effect: it can fence commands now, was enrolled again, or can't be listed.\n",
-            unfenced::SETTING
+            cairn_fleet::unfenced::SETTING
         ),
         (false, _) => "Nothing new starts here without a sandbox. These started before the operator's entry was removed and run until they end or someone stops them.\n".to_string(),
     });

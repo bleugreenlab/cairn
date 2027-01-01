@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::fleet::residency::{TERMINAL_HEARTBEAT_TIMEOUT_MS, TERMINAL_RECLAIM_GRACE_MS};
+use cairn_fleet::residency::{TERMINAL_HEARTBEAT_TIMEOUT_MS, TERMINAL_RECLAIM_GRACE_MS};
 
 static TERMINAL_OWNER_RECOVERY_STARTED: OnceLock<Instant> = OnceLock::new();
 static TERMINAL_OWNER_RECOVERY_STARTED_UNIX: OnceLock<i64> = OnceLock::new();

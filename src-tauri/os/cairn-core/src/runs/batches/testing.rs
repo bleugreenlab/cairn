@@ -1,8 +1,8 @@
-use crate::fleet::DrainProjectionFleetExt as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
 use std::sync::Arc;
 
 pub async fn env() -> Orchestrator {

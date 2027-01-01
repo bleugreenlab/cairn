@@ -2,9 +2,9 @@ use cairn_common::executor_protocol::{
     ResidencyFence, ResidencyOperation, ResidencyResult, ResidentProcessStatus, ResidentPtySize,
 };
 use cairn_core::execution::terminal_refs::TerminalOwner;
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 
 use super::finalize::settle_lost_terminal;
 use super::recovery::{
@@ -80,7 +80,7 @@ pub(super) async fn restart_terminal_process(
     )
     .await?;
     let terminal_uri = resource.to_uri();
-    let selector = match cairn_core::internal::fleet::residency::resident_selector_from_row(
+    let selector = match cairn_fleet::residency::resident_selector_from_row(
         row.executor_selector.as_deref(),
     ) {
         Ok(selector) => selector,

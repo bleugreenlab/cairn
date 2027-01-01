@@ -291,7 +291,7 @@ pub(super) async fn push_missing_output(output: &mut String, db: &LocalDb, job_i
 }
 
 pub(super) async fn push_placement_default(output: &mut String, db: &LocalDb, job_id: &str) {
-    use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
+    use cairn_fleet::placement_default::{load, DefaultOwner};
     let Ok(owner) = DefaultOwner::for_job(db, job_id).await else {
         return;
     };

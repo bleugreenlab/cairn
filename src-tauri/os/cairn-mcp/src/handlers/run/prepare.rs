@@ -383,7 +383,7 @@ pub(super) async fn prepare_and_run_batch(
     };
     let (node_default, default_clear_notice) = match (run_context.as_ref(), run_db.as_deref()) {
         (Some(ctx), Some(db)) if selector::default_applies(page_call, has_process, true) => {
-            cairn_core::internal::fleet::placement_default::for_job_work(db, &ctx.job_id).await
+            cairn_fleet::placement_default::for_job_work(db, &ctx.job_id).await
         }
         _ => (None, None),
     };
@@ -471,10 +471,8 @@ pub(super) async fn prepare_and_run_batch(
                 Some(note) => format!("{refusal}.\n\n{note}"),
                 None => format!("{refusal}."),
             };
-            let detail = cairn_core::internal::fleet::placement_default::with_default_suffix(
-                node_default.as_ref(),
-                detail,
-            );
+            let detail =
+                cairn_fleet::placement_default::with_default_suffix(node_default.as_ref(), detail);
             let failure = RunFailure::NotExecuted(detail);
             return failure_envelope(
                 selector::with_clear_notice(default_clear_notice.as_deref(), failure.text()),

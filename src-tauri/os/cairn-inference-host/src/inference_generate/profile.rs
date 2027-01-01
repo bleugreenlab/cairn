@@ -1,5 +1,5 @@
 use cairn_core::internal::inference_port::SavedProfile;
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records::{
     load_history, load_verification, runnable_surface, select_generations, surface_digest,
     GenerationRow, VerificationRow, VERIFIED,
 };
@@ -13,9 +13,9 @@ use serde_json::{json, Value};
 use super::summary::{self, DraftSummary};
 use crate::inference_wording::{bytes, duration};
 use cairn_core::execution::checkpoints::ConfirmError;
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::models::inventory::load_inventory;
 
 pub const PROFILE_ARTIFACT: &str = super::launch::PROFILE_ARTIFACT;
 

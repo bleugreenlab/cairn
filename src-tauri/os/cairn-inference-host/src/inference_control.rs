@@ -2,8 +2,8 @@ mod ledger;
 mod plan;
 mod probing;
 
-use cairn_core::internal::fleet::ModelsFleetExt as _;
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::handle::ModelsFleetExt as _;
+use cairn_fleet::models::records::{
     load_history, load_states, Gate, Heads, MachineReading, StateRow,
 };
 use cairn_fleet::models::settings::LoadRow;
@@ -22,12 +22,12 @@ use cairn_inference::render::{dedicated_rank_stop, rank_order};
 use cairn_inference::{Addresses, Deployment, DeploymentId, Inventory, MachineName};
 
 use crate::inference_generate::promotion::{self};
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::inference_keys;
 use cairn_core::internal::orchestrator::inference_route;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 use cairn_fleet::model_room::DeploymentReportReceived;
+use cairn_fleet::models::inventory::load_inventory;
 
 pub use ledger::start_progress;
 use ledger::{
@@ -774,7 +774,7 @@ pub async fn load_control_view(orch: &Orchestrator) -> Result<ControlView, Strin
 }
 
 pub fn spawn_deployment_control(orch: Orchestrator) {
-    cairn_core::internal::fleet::containment_gate::spawn_paired_linux_refresh(orch.clone());
+    cairn_fleet::containment::spawn_paired_linux_refresh(orch.fleet.clone(), orch.db.local.clone());
     cairn_common::task::spawn(async move {
         if let Err(error) = promotion::reconcile(&orch.db.local).await {
             log::warn!("inference: generated profiles could not be reconciled: {error}");

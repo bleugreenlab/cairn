@@ -1795,9 +1795,8 @@ async fn an_inputs_digest_makes_two_sided_changes_regenerate_though_the_rest_wou
 #[serial_test::serial(jj)]
 async fn a_fleet_batch_is_named_as_queued_then_running_while_it_holds_the_branch() {
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core::internal::fleet::{
-        CoreFleetExt as _, DispatchFleetExt as _, COLOCATED_EXECUTOR_ID,
-    };
+    use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+    use cairn_fleet::handle::{CoreFleetExt as _, DispatchFleetExt as _};
     let h = harness_or_skip!("regenerate-fleet-phase.db");
     diverge(&h, false);
     orchestrator::base_advance::preparation::testing::unbound_compute(&h.store);

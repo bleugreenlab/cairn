@@ -1,4 +1,4 @@
-use cairn_core::internal::fleet::models::testing::*;
+use cairn_fleet::models::testing::*;
 
 mod host {
     use std::collections::{BTreeMap, HashMap};
@@ -9,17 +9,16 @@ mod host {
     use cairn_inference::control::Phase;
 
     use super::pool;
-    use cairn_core::internal::fleet::models::requests::RequestState;
-    use cairn_core::internal::fleet::models::{
+    use cairn_core::internal::surface_testing::sparks_db;
+    use cairn_core_base::storage::LocalDb;
+    use cairn_fleet::models::records::testing::{phase, profile, FakeHeads, DSV4F, QWEN, SP1, SP2};
+    use cairn_fleet::models::records::Heads;
+    use cairn_fleet::models::requests::RequestState;
+    use cairn_fleet::models::{
         by_hand, deployment_use_with, pass, pin_inner, pin_with, preference_with, release_with,
         request_with, status_with, store, unload_with, view_with, DeploymentUse, Host,
         ModelPlacement, PinTarget,
     };
-    use cairn_core::internal::orchestrator::inference_records::testing::{
-        phase, profile, sparks_db, FakeHeads, DSV4F, QWEN, SP1, SP2,
-    };
-    use cairn_core::internal::orchestrator::inference_records::Heads;
-    use cairn_core_base::storage::LocalDb;
     use cairn_fleet::pools::Pool;
     use cairn_inference::DeploymentId;
 
@@ -38,7 +37,7 @@ mod host {
         fn heads(&self) -> &dyn Heads {
             &self.heads
         }
-        fn inference(&self) -> &dyn cairn_core::internal::inference_port::InferencePort {
+        fn inference(&self) -> &dyn cairn_fleet::models::DeploymentControl {
             &cairn_inference_host::InferenceHost
         }
         fn models(&self) -> &ModelPlacement {
@@ -81,11 +80,11 @@ mod host {
         use cairn_models::interface::{ModelScope, Models};
         use cairn_models::types::catalog::{ModelAvailability, ProviderModelCatalog, VerbKind};
 
-        use cairn_core::internal::orchestrator::inference::load_inventory;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
         use cairn_core_base::db::DbState;
         use cairn_core_base::services::testing::TestServicesBuilder;
         use cairn_core_base::storage::SearchIndex;
+        use cairn_fleet::models::inventory::load_inventory;
 
         cairn_common::scratch::testing::pin_private_root();
         let root = tempfile::tempdir().unwrap();
@@ -98,10 +97,8 @@ mod host {
              VALUES (?1, ?1, 0, 524000, 'healthy', 524000, ?2)",
             params![
                 DSV4F,
-                serde_json::to_string(
-                    &cairn_core::internal::orchestrator::inference_records::testing::split_timing()
-                )
-                .unwrap()
+                serde_json::to_string(&cairn_fleet::models::records::testing::split_timing())
+                    .unwrap()
             ],
         )
         .await
@@ -178,9 +175,7 @@ mod host {
             .await
             .unwrap();
             pass(&db, &host, now).await.unwrap();
-            let view = cairn_core::internal::fleet::models::view_with(&db, &host)
-                .await
-                .unwrap();
+            let view = cairn_fleet::models::view_with(&db, &host).await.unwrap();
             assert_eq!(
                 view.routes[DSV4F][&VerbKind::Complete],
                 DeploymentId::from(DSV4F)
@@ -280,8 +275,8 @@ mod host {
 
     #[tokio::test]
     async fn an_unpromoted_generated_profile_is_not_acquired_until_a_pass_promotes_it() {
-        use cairn_core::internal::orchestrator::inference::load_inventory;
-        use cairn_core::internal::orchestrator::inference_records::digest;
+        use cairn_fleet::models::inventory::load_inventory;
+        use cairn_fleet::models::records::digest;
         let db = sparks_db("models-unpromoted-generated").await;
         db.execute("INSERT INTO inference_generations
             (id,project_id,job_id,node_uri,model,pool,state,draft_profile,draft_written_at,started_at)
@@ -293,7 +288,7 @@ mod host {
         store::save_preference(
             &db,
             &SPARKS.into(),
-            &cairn_core::internal::fleet::models::Preference {
+            &cairn_fleet::models::Preference {
                 warm_model: Some(DSV4F.into()),
                 idle_override_secs: Some(0),
             },
@@ -345,9 +340,8 @@ mod host {
 
     #[tokio::test]
     async fn exact_profile_request_records_only_the_selected_deployment() {
-        use cairn_core::internal::orchestrator::inference::{
-            load_inventory, write_inventory, Authoring, Removals,
-        };
+        use cairn_core::internal::orchestrator::inference::{write_inventory, Authoring, Removals};
+        use cairn_fleet::models::inventory::load_inventory;
         let db = sparks_db("models-exact-profile").await;
         let mut inventory = load_inventory(&db).await.unwrap();
         let mut selected = inventory.profiles[&DSV4F.into()].clone();
@@ -370,7 +364,7 @@ mod host {
         let host = sparks();
         host.heads.attach(SP1, 110, 0);
         host.heads.attach(SP2, 110, 0);
-        let handle = cairn_core::internal::fleet::models::request_selection_with(
+        let handle = cairn_fleet::models::request_selection_with(
             &db,
             &host,
             (DSV4F, Some("selected"), None),
@@ -386,7 +380,7 @@ mod host {
         assert!(requests
             .iter()
             .all(|request| request.deployment.as_str() == "z-selected"));
-        assert!(cairn_core::internal::fleet::models::request_selection_with(
+        assert!(cairn_fleet::models::request_selection_with(
             &db,
             &host,
             (DSV4F, Some("missing"), None),
@@ -431,8 +425,7 @@ mod host {
         status_with(&db, &host, handle.id).await.unwrap();
         assert!(host.heads.starts().is_empty());
 
-        let past =
-            1_000 + (cairn_core::internal::fleet::models::room::DRAIN_BOUND_SECS as i64) * 1_000;
+        let past = 1_000 + (cairn_fleet::models::room::DRAIN_BOUND_SECS as i64) * 1_000;
         pass(&db, &host, past).await.unwrap();
         let preempted = host.heads.preempted.lock().unwrap().clone();
         assert_eq!(
@@ -848,7 +841,7 @@ mod host {
                 .unwrap_err()
                 .starts_with("there is no pool nope")
         );
-        let stored = cairn_core::internal::fleet::models::store::load_preferences(&db)
+        let stored = cairn_fleet::models::store::load_preferences(&db)
             .await
             .unwrap();
         assert_eq!(
@@ -914,10 +907,7 @@ mod host {
         assert_eq!(uses[&DeploymentId::from(DSV4F)], used(5_000));
         assert_eq!(uses[&DeploymentId::from("other")].last_used_at, Some(1_999));
         let view = view_with(&db, &host).await.unwrap();
-        assert_eq!(
-            view.requests.len(),
-            cairn_core::internal::fleet::models::ANSWERED_SHOWN
-        );
+        assert_eq!(view.requests.len(), cairn_fleet::models::ANSWERED_SHOWN);
         assert_eq!(view.requests.last().unwrap().request.at, 1_999);
         let status = status_with(&db, &host, handle.id).await.unwrap();
         assert_eq!(status.request.state, RequestState::Ready { at: 1_000 });
@@ -946,8 +936,7 @@ mod host {
         pass(&db, &host, 2_000).await.unwrap();
         status_with(&db, &host, handle.id).await.unwrap();
 
-        let past =
-            1_000 + (cairn_core::internal::fleet::models::room::DRAIN_BOUND_SECS as i64) * 1_000;
+        let past = 1_000 + (cairn_fleet::models::room::DRAIN_BOUND_SECS as i64) * 1_000;
         pass(&db, &host, past).await.unwrap();
         let mut preempted: Vec<String> = host
             .heads
@@ -1001,8 +990,7 @@ mod host {
         request_with(&db, &host, QWEN, None, "agent-1", None, 1_000)
             .await
             .unwrap();
-        let past =
-            1_000 + (cairn_core::internal::fleet::models::room::DRAIN_BOUND_SECS as i64) * 1_000;
+        let past = 1_000 + (cairn_fleet::models::room::DRAIN_BOUND_SECS as i64) * 1_000;
         pass(&db, &host, past).await.unwrap();
         let Phase::Failed { reason, .. } = phase(&db, QWEN).await else {
             panic!("the start is refused");

@@ -167,7 +167,7 @@ async fn startup_leaves_a_failed_workflow_to_restart() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_reruns_a_workflow_the_runner_took_down_with_it() {
-    use cairn_core::internal::fleet::ColocatedFleetExt as _;
+    use cairn_fleet::handle::ColocatedFleetExt as _;
     let (orch, db) = orchestrator().await;
     seed_live_workflow(&db).await;
     orch.fleet.begin_runner_shutdown();

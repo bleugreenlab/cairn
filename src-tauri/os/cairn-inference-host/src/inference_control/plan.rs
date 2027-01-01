@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::Heads;
+use cairn_fleet::models::records::Heads;
 use std::collections::BTreeMap;
 
 use cairn_common::executor_protocol::{

@@ -1,10 +1,10 @@
-use crate::orchestrator::inference_records;
 use cairn_attention::wakes::GateOwner;
 use cairn_common::authorization::{
     AuthorityAction, AuthorityAudience, AuthorityPlace, AuthorityPrincipal, AuthorityScope,
 };
 use cairn_common::identity::{AppearanceSnapshot, AppearanceTransport};
 use cairn_db::turso::params;
+use cairn_fleet::models::records as inference_records;
 
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};

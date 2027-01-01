@@ -1771,20 +1771,6 @@ pub fn append_tracked_modification_evidence(
     }
 }
 
-pub fn append_unsettled_check_batch_evidence(
-    output: &mut String,
-    evidence: Option<&cairn_common::executor_protocol::TrackedModificationEvidence>,
-) {
-    let Some(evidence) = evidence else { return };
-    output.push_str(&format!(
-        "\n\nThe check batch modified tracked paths; checkout cleanup was not verified: {}",
-        evidence.paths.join(", ")
-    ));
-    if let Some(failure) = &evidence.index_restore_failure {
-        output.push_str(&format!("\n{failure}"));
-    }
-}
-
 pub fn check_checkout_settlement(
     output: &mut String,
     exit_code: Option<i32>,

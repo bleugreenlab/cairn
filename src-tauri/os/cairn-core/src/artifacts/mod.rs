@@ -59,11 +59,7 @@ pub(crate) async fn resolve_written_at_commit(
     let repository = repository
         .filter(|path| !path.trim().is_empty())
         .ok_or_else(|| "Artifact job has a branch but no local project repository".to_string())?;
-    crate::fleet::residency::resolve_logical_commit(
-        orch,
-        std::path::Path::new(&repository),
-        &branch,
-    )
-    .await
-    .map(Some)
+    cairn_fleet::residency::resolve_logical_commit(orch, std::path::Path::new(&repository), &branch)
+        .await
+        .map(Some)
 }

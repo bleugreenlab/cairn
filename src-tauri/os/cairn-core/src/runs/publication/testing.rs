@@ -17,7 +17,7 @@ pub struct Straddle {
     pub repository: PathBuf,
     pub target: RunnerPublicationTarget,
     pub request: CellRequest,
-    pub delta: crate::fleet::MutationDelta,
+    pub delta: cairn_common::executor_protocol::MutationDelta,
     pub base: String,
     pub head: String,
 }
@@ -189,7 +189,7 @@ pub async fn straddle(
         git_common_dir: repository.join(".git"),
         branch: "feature".into(),
     };
-    let delta = crate::fleet::MutationDelta {
+    let delta = cairn_common::executor_protocol::MutationDelta {
         base_commit: base.clone(),
         delta_commit,
         upload_receipt: None,
@@ -255,7 +255,7 @@ pub async fn orchestrator_with_services(
         .fixture_compute_budgets()
         .jj_binary_path(&fx.jj_bin)
         .build();
-    crate::fleet::initialization::load_authoritative(&orch)
+    cairn_fleet::initialization::load_authoritative(&orch)
         .expect("resource-backed runner loads fleet admission settings");
     orch
 }
@@ -263,7 +263,7 @@ pub async fn orchestrator_with_services(
 pub fn own_delta<'a>(
     fx: &'a Straddle,
     request: &'a CellRequest,
-    delta: &'a crate::fleet::MutationDelta,
+    delta: &'a cairn_common::executor_protocol::MutationDelta,
     message: &'a str,
     slot: PreparedSlot,
 ) -> OwnDelta<'a> {
@@ -376,7 +376,7 @@ pub async fn held_publication_count(orch: &Orchestrator, status: &str) -> i64 {
 pub fn absorbing_delta(
     fx: &Straddle,
     files: &[(&str, &str)],
-) -> (CellRequest, crate::fleet::MutationDelta) {
+) -> (CellRequest, cairn_common::executor_protocol::MutationDelta) {
     // WHY: a checkout would disturb the colocated HEAD that jj owns.
     let path = fx.repository.as_path();
     let index = tempfile::tempdir().unwrap();
@@ -431,7 +431,7 @@ pub fn absorbing_delta(
         request_id: "request-next".into(),
         ..fx.request.clone()
     };
-    let delta = crate::fleet::MutationDelta {
+    let delta = cairn_common::executor_protocol::MutationDelta {
         base_commit: fx.base.clone(),
         delta_commit: commit,
         upload_receipt: None,
@@ -599,7 +599,7 @@ pub async fn publish_delta(
     orch: &Orchestrator,
     fx: &Straddle,
     request: &CellRequest,
-    delta: &crate::fleet::MutationDelta,
+    delta: &cairn_common::executor_protocol::MutationDelta,
     message: &str,
 ) -> Result<SlotPublication, SlotPublicationError> {
     publish_visible_slot_delta(orch, &fx.target, request, delta, message, None, None).await

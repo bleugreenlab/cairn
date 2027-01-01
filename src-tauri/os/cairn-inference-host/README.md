@@ -9,7 +9,7 @@ Operates local model deployments for the engine: it starts and stops them, verif
 - [`inference_overview`](src/inference_overview.rs) and [`inference_run`](src/inference_run.rs) serve the transport's inference commands; `cairn-resources` renders [`inference_view`](src/inference_view.rs) and calls the write operations directly. `cairn-mcp` asks [`scope`](src/inference_generate/scope.rs) what a generation's agent may do.
 - [`served_api`](src/served_api/mod.rs) lists, resolves and relays requests for the transport's served model API. Its clients and listener stay in the engine.
 
-The rows these modules write are read through the engine's [`inference_records`](../cairn-core/src/orchestrator/inference_records/mod.rs), which also holds the gate that decides whether a profile may start.
+The rows these modules write are read through the fleet crate's [`models::records`](../cairn-fleet/src/models/records/mod.rs), which also holds the gate that decides whether a profile may start.
 
 Private design reference: `docs/inference.md`.
 

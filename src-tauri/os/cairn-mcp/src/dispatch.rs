@@ -1915,9 +1915,9 @@ mod resident_callback_tests {
     use cairn_common::executor_protocol::ResidencyHolder;
     use cairn_core::internal::callback::dispatch_types::DispatchOutput;
     use cairn_core::internal::callback::types::McpCallbackRequest;
-    use cairn_core::internal::fleet::residency::resident_authority;
     use cairn_core::internal::fleet::residency::resident_callback_testing::*;
     use cairn_core::internal::orchestrator::Orchestrator;
+    use cairn_fleet::residency::resident_authority;
 
     async fn dispatched(orch: &Orchestrator, request: &McpCallbackRequest) -> DispatchOutput {
         super::dispatch_tool(orch, request).await.into_inner()

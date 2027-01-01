@@ -1,8 +1,8 @@
 use cairn_core::execution::checkpoints::ConfirmError;
 use cairn_core::internal::inference_port::{InferencePort, SavedProfile};
-use cairn_core::internal::orchestrator::inference_records::Heads;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::models::{records::Heads, DeploymentControl};
 use cairn_inference::control::Request;
 use cairn_inference::DeploymentId;
 use futures_util::future::BoxFuture;
@@ -80,6 +80,12 @@ impl InferencePort for InferenceHost {
         Box::pin(profile::after_confirm(orch, saved))
     }
 
+    fn control(&self) -> &dyn DeploymentControl {
+        self
+    }
+}
+
+impl DeploymentControl for InferenceHost {
     fn request<'a>(
         &'a self,
         db: &'a LocalDb,

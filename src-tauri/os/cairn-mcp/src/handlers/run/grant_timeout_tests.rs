@@ -3,7 +3,6 @@ use super::budget::CallDeadlines;
 use super::provisional::resolve_provisional_for_batch;
 use cairn_common::executor_protocol::{CellOutcome, CellRequest};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::fleet::{CoreFleetExt as _, DispatchFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::control::BindCommit;
 use cairn_core::internal::runs::batches::control::BindCommitProbe;
@@ -11,6 +10,7 @@ use cairn_core::internal::runs::batches::records::BatchResidence;
 use cairn_core::internal::runs::batches::types::ResolvedRunBatch;
 use cairn_core::internal::runs::batches::{detached, BatchControl, PersistedSettlement};
 use cairn_core::internal::runs::publication::testing::*;
+use cairn_fleet::handle::{CoreFleetExt as _, DispatchFleetExt as _};
 use uuid::Uuid;
 
 use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatch, ProcessSandboxMode};
@@ -554,7 +554,7 @@ async fn restart_after_landed_commit_before_restore_settles_lost(bench: &mut Ben
     .fixture_compute_budgets()
     .jj_binary_path(bench.fx.jj_bin())
     .build();
-    cairn_core::internal::fleet::initialization::load_authoritative(&restarted)
+    cairn_fleet::initialization::load_authoritative(&restarted)
         .expect("restarted resource runner loads fleet admission settings");
     let _machine = restarted
         .fleet

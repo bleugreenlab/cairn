@@ -1,7 +1,4 @@
 use super::*;
-use cairn_core::internal::fleet::ListenerFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core::issues::crud as issue_crud;
 use cairn_core::models::{CommentSource, CreateComment, CreateIssue, CreateProject, IssueStatus};
@@ -11,6 +8,9 @@ use cairn_core_base::projects::crud as project_crud;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::services::RealClock;
 use cairn_core_base::storage::{LocalDb, PostScope, SearchIndex};
+use cairn_fleet::handle::ListenerFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::TestingFleetExt as _;
 use std::sync::Arc;
 
 pub(super) async fn seeded_orch() -> Orchestrator {
@@ -1402,7 +1402,7 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
         );
     }
 
-    use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
+    use cairn_fleet::placement_default::{load, DefaultOwner};
     for (target, job) in [
         (node.clone(), "job-stop"),
         (format!("{node}/task/sub"), "job-sub"),
@@ -3764,8 +3764,8 @@ async fn an_executor_role_patch_is_described_applied_and_validated() {
     .unwrap_or_else(|failure| panic!("{}", failure.error));
     assert_eq!(
         orch.fleet
-            .machine_role(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
-        cairn_core::internal::fleet::MachineRole::General,
+            .machine_role(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
+        cairn_config::fleet::MachineRole::General,
         "a dry run changes nothing"
     );
 
@@ -3780,8 +3780,8 @@ async fn an_executor_role_patch_is_described_applied_and_validated() {
     .expect_err("the inference-only role requires enrollment");
     assert_eq!(
         orch.fleet
-            .machine_role(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
-        cairn_core::internal::fleet::MachineRole::General
+            .machine_role(cairn_config::fleet::COLOCATED_EXECUTOR_ID),
+        cairn_config::fleet::MachineRole::General
     );
 
     dispatch_resource_change(

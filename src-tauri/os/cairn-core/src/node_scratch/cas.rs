@@ -18,8 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use super::owner::NodeScratch;
-use crate::fleet::CoreFleetInternal2 as _;
 use crate::orchestrator::Orchestrator;
+use cairn_fleet::handle::CoreFleetInternal2 as _;
 
 #[doc(hidden)]
 pub fn digest(bytes: &[u8]) -> String {

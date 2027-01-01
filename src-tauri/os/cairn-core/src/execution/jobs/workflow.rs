@@ -525,7 +525,7 @@ async fn respawn_workflow_run(
     owning: Arc<LocalDb>,
     row: &WorkflowRunRow,
 ) -> Result<bool, String> {
-    if row.workflow_id == crate::orchestrator::inference_records::RETIRED_WORKFLOW {
+    if row.workflow_id == cairn_fleet::models::records::RETIRED_WORKFLOW {
         return Err(format!(
             "workflow run {} is a retired profile generation and is not restarted; start a new generation from Settings > Inference",
             row.run_id

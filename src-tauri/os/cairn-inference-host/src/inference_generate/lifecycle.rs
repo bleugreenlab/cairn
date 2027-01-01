@@ -1,18 +1,19 @@
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_db::turso::params;
+use cairn_fleet::models::records::{
     digest, get_generation, list_generations, load_owned, load_verifications, select_generations,
     surface_of, GenerationRow, RUNNING, STARTING, VERIFIED,
 };
-use cairn_db::turso::params;
 use cairn_inference::{DeploymentId, InferenceProfileId};
 use serde_json::{json, Value};
 
 use super::launch::{reconcile_starting, settle_starting, AGENT_MODE, LAUNCH_FAILED};
 use super::promotion::{self};
 use cairn_core::internal::orchestrator::inference::{
-    load_inventory, now_ms, write_inventory_held, Authoring, Removals, INVENTORY,
+    now_ms, write_inventory_held, Authoring, Removals,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::models::inventory::{load_inventory, INVENTORY};
 
 pub const FAILED: &str = "failed";
 pub const CANCELLED: &str = "cancelled";
@@ -505,11 +506,7 @@ async fn open_for_job(orch: &Orchestrator, job_id: &str) -> Result<Option<Genera
     if job_id.is_empty() {
         return Ok(None);
     }
-    cairn_core::internal::orchestrator::inference_records::open_generation_for_job(
-        &orch.db.local,
-        job_id,
-    )
-    .await
+    cairn_fleet::models::records::open_generation_for_job(&orch.db.local, job_id).await
 }
 
 async fn starting_for_job(

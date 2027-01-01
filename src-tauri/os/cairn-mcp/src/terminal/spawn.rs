@@ -5,12 +5,12 @@ use cairn_common::executor_protocol::{
     RESIDENT_PROCESS_SHELL_COMMAND_FLAG,
 };
 use cairn_common::ids;
-use cairn_core::internal::fleet::{RelayAuthorityFleetExt as _, ResidencyRoutesFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::execution_outputs::emit_terminal_data;
 use cairn_core_base::services::{ensure_submitted_line, OutputRing, PtySession};
 use cairn_core_base::storage::{DbResult, LocalDb};
 use cairn_db::turso::params;
+use cairn_fleet::handle::{RelayAuthorityFleetExt as _, ResidencyRoutesFleetExt as _};
 use cairn_uri::CairnResource;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -272,7 +272,7 @@ pub(super) async fn install_terminal_event_handler(
                     ExitDisposition::LeaveAlone => return,
                     ExitDisposition::Recover => {
                         let notice = executor_lost_notice(
-                            cairn_core::internal::fleet::residency::residency_machine_name(
+                            cairn_fleet::residency::residency_machine_name(
                                 &event_orch,
                                 &event.holder,
                             )
@@ -515,7 +515,7 @@ pub(super) async fn spawn_terminal_session(
         target.branch.as_deref(),
         &session_id,
     );
-    let (env, relay) = match cairn_core::internal::fleet::residency::route_resident_callbacks(
+    let (env, relay) = match cairn_fleet::residency::route_resident_callbacks(
         orch,
         &fence.holder,
         &session_id,

@@ -1,9 +1,9 @@
 use cairn_checks::status::settlement::HeadTurn;
 use cairn_core::internal::agent_process::process::RunHandle;
-use cairn_core::internal::fleet::{ListenerFleetExt as _, QueueTestingFleetExt as _};
 use cairn_core::internal::orchestrator::{self, Orchestrator};
 use cairn_core::messages::{delivery::*, queued::DeliveryUrgency};
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::handle::{ListenerFleetExt as _, QueueTestingFleetExt as _};
 
 #[test]
 fn a_failing_launch_waits_longer_each_time_unless_new_input_arrives() {

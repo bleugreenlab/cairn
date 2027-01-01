@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records::{
     list_generations, open_generation_for_job, reported_hardware, runnable_surface, surface_digest,
     GenerationRow, StatedHardware, RUNNING, STARTING,
 };
@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::inference_models::{weight_sources, Hub};
-use cairn_core::internal::orchestrator::inference::{load_inventory, Authoring, Removals};
+use cairn_core::internal::orchestrator::inference::{Authoring, Removals};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::models::inventory::load_inventory;
 use cairn_fleet::pools::Pool;
 
 pub mod scope;
@@ -289,7 +290,7 @@ pub fn starting_profile(
     projector: Option<&str>,
     hardware: &PoolHw,
 ) -> Result<InferenceProfile, String> {
-    let pins = cairn_core::internal::orchestrator::inference_pins::current();
+    let pins = cairn_inference::engine_pins::current();
     let templates = pins.templates();
     let template = templates.iter().find(|t| t.id == template).ok_or_else(|| {
         format!(
@@ -416,9 +417,7 @@ pub async fn write_generated(
     caller_job: &str,
     payload: &Value,
 ) -> Result<(String, Value), String> {
-    let held = cairn_core::internal::orchestrator::inference::INVENTORY
-        .lock()
-        .await;
+    let held = cairn_fleet::models::inventory::INVENTORY.lock().await;
     let mut generation = open_generation_for_job(db, caller_job)
         .await?
         .ok_or("only the agent of an open profile generation writes a generated profile; start one from Settings > Inference")?;
@@ -429,7 +428,7 @@ pub async fn write_generated(
         return Err("only the generation's exact bound node writes its draft".into());
     }
     if let Some(draft) = &generation.draft_profile {
-        if cairn_core::internal::orchestrator::inference_records::load_verifications(db)
+        if cairn_fleet::models::records::load_verifications(db)
             .await?
             .iter()
             .any(|row| row.profile == *draft && row.outcome == "running")
@@ -598,7 +597,7 @@ async fn write_generated_held(
         .await?;
     let surface = runnable_surface(&profile).unwrap_or(Value::Null);
     let digest = surface_digest(&surface);
-    let full_digest = cairn_core::internal::orchestrator::inference_records::digest(&profile);
+    let full_digest = cairn_fleet::models::records::digest(&profile);
     let revision = generation.draft_revision + 1;
     let at = cairn_core::internal::orchestrator::inference::now_ms();
     let (generation_id, profile_id, old_revision, attempts) = (
@@ -772,9 +771,7 @@ pub async fn owned_draft_surface(
     let Some(draft) = generation.draft_profile.as_deref() else {
         return Ok(None);
     };
-    let _held = cairn_core::internal::orchestrator::inference::INVENTORY
-        .lock()
-        .await;
+    let _held = cairn_fleet::models::inventory::INVENTORY.lock().await;
     let owner = db
         .query_opt(
             "SELECT generation_id FROM inference_generated_profiles WHERE profile_id = ?1",

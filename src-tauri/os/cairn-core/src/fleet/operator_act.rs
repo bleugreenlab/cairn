@@ -1,4 +1,3 @@
-use crate::fleet::*;
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, CellRequest, ExecutorSelector, PlacementMobility,
     PlacementWorkClass, ProcessBatch, ProcessBatchExecution, ProcessBatchItem, ProcessEnvironment,
@@ -6,11 +5,13 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use cairn_common::wire_vocabulary::CellPriority;
+use cairn_fleet::handle::*;
 
-use super::{output_guard, Fleet, RunnerCallbackContext, RunnerContextEntry};
 use crate::operator_requests::fenced_command::{credential_floor_envelope, OperatorAct};
 use crate::orchestrator::Orchestrator;
+use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
 use cairn_fleet::unix_time_ms;
+use cairn_fleet::{output_guard, Fleet, RequestIdentity};
 
 fn operator_act_request(act: &OperatorAct) -> CellRequest {
     let frozen = act.act();
@@ -217,7 +218,11 @@ pub trait OperatorActFleetExt {
     fn operator_act_standing(
         &self,
         attempt_id: &str,
-    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)>;
+    ) -> Option<(
+        cairn_fleet::operator_adoptions::OperatorActStanding,
+        String,
+        RequestIdentity,
+    )>;
     fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value>;
 }
 
@@ -225,7 +230,11 @@ impl OperatorActFleetExt for Fleet {
     fn operator_act_standing(
         &self,
         attempt_id: &str,
-    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)> {
+    ) -> Option<(
+        cairn_fleet::operator_adoptions::OperatorActStanding,
+        String,
+        RequestIdentity,
+    )> {
         self.as_ref()
             .operator_act_standing(attempt_id, |id| self.unplaced_account(id))
     }

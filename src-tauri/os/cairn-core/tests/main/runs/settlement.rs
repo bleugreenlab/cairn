@@ -1,8 +1,8 @@
 mod refusal_under_default_tests {
     use cairn_common::executor_protocol::CellOutcome;
     use cairn_common::executor_protocol::ExecutorSelector;
-    use cairn_core::internal::fleet::placement_default::PlacementDefault;
     use cairn_core::runs::batches::settlement::*;
+    use cairn_fleet::placement_default::PlacementDefault;
 
     #[test]
     fn a_drained_default_refuses_with_the_drain_and_the_way_out() {

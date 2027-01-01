@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::VerificationRow;
+use cairn_fleet::models::records::VerificationRow;
 use cairn_fleet::models::settings::LoadRow;
 use std::fmt::Write as _;
 
@@ -6,10 +6,10 @@ use cairn_common::query::QueryParam;
 use cairn_inference::{Engine, InferenceProfile, MachineName, MemoryPerMachine, Requirements};
 use cairn_inference_host::inference_wording::{duration, startup_phrase};
 
-use cairn_core::internal::fleet::models::requests::RequestState;
-use cairn_core::internal::fleet::models::store::ANSWERED_KEPT_MS;
-use cairn_core::internal::fleet::models::{ModelsView, PoolView, ResidentView};
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_fleet::models::requests::RequestState;
+use cairn_fleet::models::store::ANSWERED_KEPT_MS;
+use cairn_fleet::models::{ModelsView, PoolView, ResidentView};
 use cairn_inference::control::{gib, Phase as DeploymentPhase};
 use cairn_inference::{unknown_address, Addresses, Deployment, DeploymentId};
 use cairn_inference_host::inference_view::InferenceView;
@@ -634,7 +634,7 @@ fn need_line(
     deployment: &Deployment,
     loads: Option<&Vec<LoadRow>>,
 ) -> String {
-    use cairn_core::internal::orchestrator::inference_records::need_of;
+    use cairn_fleet::models::records::need_of;
     use cairn_inference::fit::DeploymentNeedBasis;
     const RESERVES: &str = "placement reserves this on each machine, and a start goes once each has this much free, draining only the checks that cover a shortfall";
     let need = need_of(

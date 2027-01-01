@@ -1,5 +1,5 @@
 use cairn_common::executor_protocol::ExecutorSelector;
-use cairn_core::internal::fleet::placement_default::PlacementDefault;
+use cairn_fleet::placement_default::PlacementDefault;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SelectorSource {

@@ -1,11 +1,9 @@
 use cairn_core_base::storage::LocalDb;
-use cairn_inference::control::Request;
-use cairn_inference::DeploymentId;
 use futures_util::future::BoxFuture;
 
 use crate::execution::checkpoints::ConfirmError;
-use crate::orchestrator::inference_records::{GenerationRow, Heads};
 use crate::orchestrator::Orchestrator;
+use cairn_fleet::models::records::GenerationRow;
 
 pub trait InferencePort: Send + Sync {
     fn start_control(&self, orch: &Orchestrator);
@@ -42,35 +40,7 @@ pub trait InferencePort: Send + Sync {
         orch: &'a Orchestrator,
         saved: &'a SavedProfile,
     ) -> BoxFuture<'a, ()>;
-    fn request<'a>(
-        &'a self,
-        db: &'a LocalDb,
-        heads: &'a dyn Heads,
-        id: &'a str,
-        request: Request,
-        now_ms: i64,
-    ) -> BoxFuture<'a, Result<String, String>>;
-    fn launch<'a>(
-        &'a self,
-        db: &'a LocalDb,
-        heads: &'a dyn Heads,
-        id: &'a DeploymentId,
-        now_ms: i64,
-    ) -> BoxFuture<'a, Result<(), String>>;
-    fn note_waiting<'a>(
-        &'a self,
-        db: &'a LocalDb,
-        id: &'a DeploymentId,
-        on: String,
-        now_ms: i64,
-    ) -> BoxFuture<'a, Result<(), String>>;
-    fn refuse<'a>(
-        &'a self,
-        db: &'a LocalDb,
-        id: &'a DeploymentId,
-        reason: String,
-        now_ms: i64,
-    ) -> BoxFuture<'a, Result<(), String>>;
+    fn control(&self) -> &dyn cairn_fleet::models::DeploymentControl;
 }
 
 #[derive(Debug, Clone, PartialEq)]

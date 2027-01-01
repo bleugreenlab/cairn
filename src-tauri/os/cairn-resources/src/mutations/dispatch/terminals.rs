@@ -91,7 +91,7 @@ pub(super) async fn dispatch(
             };
             let own_selector = match payload.get("executor") {
                 Some(value) => Some(
-                    cairn_core::internal::fleet::residency::parse_resident_selector(value)
+                    cairn_fleet::residency::parse_resident_selector(value)
                         .map_err(|error| build_failure(index, item, error))?,
                 ),
                 None => None,
@@ -107,8 +107,8 @@ pub(super) async fn dispatch(
                         ..
                     },
                 ) => {
-                    cairn_core::internal::fleet::placement_default::for_job_resource(
-                        orch, project, *number, *exec_seq, node_id, None,
+                    cairn_fleet::placement_default::for_job_resource(
+                        &orch.db, project, *number, *exec_seq, node_id, None,
                     )
                     .await
                 }
@@ -123,8 +123,8 @@ pub(super) async fn dispatch(
                         ..
                     },
                 ) => {
-                    cairn_core::internal::fleet::placement_default::for_job_resource(
-                        orch,
+                    cairn_fleet::placement_default::for_job_resource(
+                        &orch.db,
                         project,
                         *number,
                         *exec_seq,
@@ -136,10 +136,7 @@ pub(super) async fn dispatch(
                 _ => None,
             };
             let (selector, node_default) =
-                cairn_core::internal::fleet::placement_default::resident_selector(
-                    own_selector,
-                    || job_default,
-                );
+                cairn_fleet::placement_default::resident_selector(own_selector, || job_default);
             if wake.is_some()
                 && matches!(resource, CairnResource::ProjectTerminal { .. })
                 && request.run_id.is_none()
@@ -169,7 +166,7 @@ pub(super) async fn dispatch(
                     "Would start terminal {slug}{placement}{source}{policy}: {command}{wake_suffix}"
                 )
             } else {
-                cairn_core::internal::fleet::placement_default::resident_outcome(
+                cairn_fleet::placement_default::resident_outcome(
                     node_default.as_ref(),
                     terminal::create_terminal_from_resource(
                         orch,

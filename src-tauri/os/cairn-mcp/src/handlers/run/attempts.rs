@@ -166,7 +166,7 @@ async fn place_and_run_attempts(
                             &request_id,
                             &environment.job_id,
                             placement.capacity_wait_budget,
-                            cairn_core::internal::fleet::residency::acquire_job_residency(
+                            cairn_fleet::residency::acquire_job_residency(
                                 orch,
                                 &environment.db,
                                 &environment.job_id,

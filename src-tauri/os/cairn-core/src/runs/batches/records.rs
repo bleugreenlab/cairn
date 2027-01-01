@@ -1,6 +1,6 @@
 use crate::callback::types::McpCallbackRequest;
-use crate::fleet::CellRequest;
 use crate::orchestrator::Orchestrator;
+use cairn_common::executor_protocol::CellRequest;
 use cairn_core_base::merge_requests::snapshot::short_commit;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -51,7 +51,7 @@ pub struct PlacedOn {
 
 impl PlacedOn {
     pub(crate) fn colocated(&self) -> bool {
-        self.executor_id == crate::fleet::COLOCATED_EXECUTOR_ID
+        self.executor_id == cairn_config::fleet::COLOCATED_EXECUTOR_ID
     }
 }
 
@@ -121,7 +121,7 @@ pub struct PersistedSettlement {
     pub placed_on: Option<PlacedOn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
-    pub unfenced: Option<crate::fleet::unfenced::UnfencedMachine>,
+    pub unfenced: Option<cairn_fleet::unfenced::UnfencedMachine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_cancel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,7 +321,7 @@ pub struct RunBatchSettlement {
     pub marker_escape: Option<String>,
     pub node_scratch: Option<crate::node_scratch::NodeScratch>,
     pub scratch_affinity: Option<String>,
-    pub node_default: Option<crate::fleet::placement_default::PlacementDefault>,
+    pub node_default: Option<cairn_fleet::placement_default::PlacementDefault>,
     pub default_clear_notice: Option<String>,
     pub machine_notes: Vec<(usize, String)>,
     pub prior_publication: Option<PriorPublication>,

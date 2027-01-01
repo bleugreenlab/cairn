@@ -222,7 +222,7 @@ pub(super) async fn settle_joined_batch(
             Some(note) => format!("{detail}\n\n{note}"),
             None => detail,
         };
-        let detail = cairn_core::internal::fleet::placement_default::with_default_suffix(
+        let detail = cairn_fleet::placement_default::with_default_suffix(
             settlement.node_default.as_ref(),
             detail,
         );

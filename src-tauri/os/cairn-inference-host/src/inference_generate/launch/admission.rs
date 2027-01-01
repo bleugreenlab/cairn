@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::{GenerationRow, RUNNING, STARTING};
+use cairn_fleet::models::records::{GenerationRow, RUNNING, STARTING};
 
 use cairn_db::turso::params;
 

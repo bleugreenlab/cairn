@@ -2,14 +2,13 @@ use cairn_common::executor_protocol::{
     DeploymentOperation, DeploymentPhaseReport, EngineMemoryReading, StartProgress,
 };
 use cairn_common::wire_vocabulary::Measurement;
-use cairn_core::internal::orchestrator::inference::load_inventory;
-use cairn_core::internal::orchestrator::inference_records::testing::*;
-use cairn_core::internal::orchestrator::inference_records::{
-    load_history, load_states, need_of, MachineReading,
-};
+use cairn_core::internal::surface_testing::sparks_db;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_fleet::model_room::DeploymentReportReceived;
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::records::testing::*;
+use cairn_fleet::models::records::{load_history, load_states, need_of, MachineReading};
 use cairn_fleet::models::settings::{FootprintSource, LoadRow};
 use cairn_inference::control::{AllocationWatch, FailureCause, Phase, Request, START_TIMEOUT_SECS};
 use cairn_inference::fit::DeploymentNeedBasis;

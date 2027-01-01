@@ -30,16 +30,16 @@ use cairn_core::execution::checks::manual::{resolve_check_contract_at_commit, Ch
 use cairn_core::execution::checks::requests::planned::{Context, Snapshot, WriteLanePhase};
 use cairn_core::execution::checks::requests::testing::put_payload;
 use cairn_core::execution::selection::{CheckPlan, CheckScope};
-use cairn_core::internal::fleet::{
-    ColocatedFleetExt as _, CoreFleetExt2 as _, DispatchFleetExt as _, DispatchFleetInternal as _,
-    HealthFleetExt as _, TestingFleetExt as _,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::batches::adopted::{adopt, Adoption};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{check_lane_adoptions as claims, LocalDb, RowExt, SearchIndex};
 use cairn_db::storage::check_transports;
+use cairn_fleet::handle::{
+    ColocatedFleetExt as _, CoreFleetExt2 as _, DispatchFleetExt as _, DispatchFleetInternal as _,
+    HealthFleetExt as _, TestingFleetExt as _,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -540,8 +540,9 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
             .0
             .remove(0)
             .unwrap();
-        result.publication =
-            Some(cairn_core::internal::fleet::PublicationCoordination::for_request(identity));
+        result.publication = Some(cairn_fleet::handle::PublicationCoordination::for_request(
+            identity,
+        ));
         let coordinate = cairn_core::execution::cache::SealedCheckCoordinate::new(
             "final-commit",
             physical_plan.governing_revision.clone(),
@@ -1516,9 +1517,9 @@ pub(super) fn batch_item(
     name: &str,
     input: &str,
     stream: &str,
-) -> cairn_checks::run::batch::PureVerdictBatchItem {
+) -> cairn_fleet::check_declaration::PureVerdictBatchItem {
     use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
-    cairn_checks::run::batch::PureVerdictBatchItem {
+    cairn_fleet::check_declaration::PureVerdictBatchItem {
         manual_request_id: None,
         result_identity: cairn_domain::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
@@ -2535,7 +2536,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     for item in items.iter_mut() {
         let parked = item.as_mut().expect("the remote item outcome is usable");
         parked.publication = Some(
-            cairn_core::internal::fleet::PublicationCoordination::for_request(key.clone())
+            cairn_fleet::handle::PublicationCoordination::for_request(key.clone())
                 .with_consumer_guard(guard.clone()),
         );
     }
@@ -2878,7 +2879,7 @@ pub(super) async fn next_submission_frame(
     frames: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
     identity: &(String, String),
     boundary: &str,
-    submission: &mut tokio::task::JoinHandle<cairn_core::internal::fleet::CoalescedDelivery>,
+    submission: &mut tokio::task::JoinHandle<cairn_fleet::handle::CoalescedDelivery>,
 ) -> ExecutorMessage {
     let received = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         tokio::select! {

@@ -231,13 +231,13 @@ async fn notice_mutation_attributes_operator_and_thread_and_rejects_unverified()
         .await
         .is_err());
 
-    cairn_core::internal::fleet::management::mutate_fleet(&env.orch, |fleet| {
+    cairn_fleet::management::mutate_fleet(&env.orch, |fleet| {
         fleet.remote_executors.insert(
             "remote-stable".into(),
-            cairn_core::internal::fleet::RemoteExecutorConfig {
+            cairn_config::fleet::RemoteExecutorConfig {
                 host: "notice-host.invalid".into(),
                 ssh_user: "test".into(),
-                platform: cairn_core::internal::fleet::RemotePlatform::LinuxX86_64,
+                platform: cairn_config::fleet::RemotePlatform::LinuxX86_64,
                 binary_path: "/tmp/cairn-exec".into(),
                 cairn_home: "/tmp/cairn-exec-home".into(),
                 executor_id: "remote-stable".into(),

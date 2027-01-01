@@ -1,8 +1,8 @@
 use cairn_checks::main_cadence::backstop::*;
 use cairn_checks::main_cadence::{arm_all_current, now_ms, Trigger};
-use cairn_core::internal::fleet::ColocatedFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::handle::ColocatedFleetExt as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

@@ -169,7 +169,7 @@ pub fn split_write_check_batch_outcome(
                                 .as_ref()
                                 .is_some_and(|settlement| settlement.cleanup_failure.is_some())
                             {
-                                crate::failure::append_unsettled_check_batch_evidence(
+                                cairn_fleet::check_declaration::append_unsettled_check_batch_evidence(
                                     &mut output,
                                     tracked_modifications.as_ref(),
                                 );

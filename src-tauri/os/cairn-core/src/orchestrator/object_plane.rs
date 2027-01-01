@@ -4,7 +4,7 @@ use cairn_core_base::object_plane::{PendingObjectRoute, REPLICATION_REQUEST_PREF
 pub(crate) mod grant_signer;
 
 pub(super) struct ObjectRouteIssuer<'a> {
-    pub fleet: &'a crate::fleet::Fleet,
+    pub fleet: &'a cairn_fleet::Fleet,
     pub plane: &'a cairn_core_base::object_plane::ObjectPlaneState,
     pub signer: &'a grant_signer::GrantSigner,
     pub principal: &'a dyn Fn() -> cairn_common::identity::PrincipalRef,

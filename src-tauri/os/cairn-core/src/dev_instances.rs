@@ -1,4 +1,4 @@
-use crate::fleet::ResidencyRoutesFleetExt as _;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -367,7 +367,7 @@ pub async fn sweep_terminal_issue_instances(
                 continue;
             }
             let holder = fence.holder.clone();
-            match crate::fleet::residency::release(orch, &fence).await {
+            match cairn_fleet::residency::release(orch, &fence).await {
                 Ok(()) => released += 1,
                 Err(diagnostic) => failures.push(format!("{holder:?}: {diagnostic}")),
             }
@@ -431,7 +431,7 @@ pub(crate) async fn release_issue_instances(
     let mut failures = Vec::new();
     for fence in fences {
         let holder = fence.holder.clone();
-        if let Err(diagnostic) = crate::fleet::residency::release(orch, &fence).await {
+        if let Err(diagnostic) = cairn_fleet::residency::release(orch, &fence).await {
             failures.push(format!("{holder:?}: {diagnostic}"));
         }
     }
@@ -1057,7 +1057,7 @@ pub async fn run_launch_session(
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    if let Err(diagnostic) = crate::fleet::residency::refuse_runner_credentials(&orch, &overrides) {
+    if let Err(diagnostic) = cairn_fleet::residency::refuse_runner_credentials(&orch, &overrides) {
         fail(
             &events,
             DevInstanceLaunchFailure::InvalidRequest { diagnostic },
@@ -1103,7 +1103,7 @@ pub async fn run_launch_session(
                         reclaim_grace_ms: RECLAIM_GRACE_MS,
                     },
                     priority: CellPriority::AgentInteractive,
-                    wait_horizon_unix_ms: crate::fleet::default_wait_horizon_unix_ms(
+                    wait_horizon_unix_ms: cairn_fleet::purpose::default_wait_horizon_unix_ms(
                         &crate::config::settings::load_fleet(&orch.config_dir),
                     ),
                     waiting_since_unix_ms: unix_time_ms(),
@@ -1171,14 +1171,14 @@ pub async fn run_launch_session(
     });
     let _ = events.send(DevInstanceLaunchEvent::Acquired { executor });
     if let Err(diagnostic) =
-        crate::fleet::residency::refresh(&orch, &fence, &resolution.commit_id).await
+        cairn_fleet::residency::refresh(&orch, &fence, &resolution.commit_id).await
     {
         fail(
             &events,
             DevInstanceLaunchFailure::LeaseUnavailable { diagnostic },
         );
         if acquired_new {
-            let _ = crate::fleet::residency::release(&orch, &fence).await;
+            let _ = cairn_fleet::residency::release(&orch, &fence).await;
         }
         return;
     }
@@ -1281,7 +1281,7 @@ pub async fn run_launch_session(
     };
     let Some(process_generation) = process_generation else {
         if acquired_new {
-            let _ = crate::fleet::residency::release(&orch, &fence).await;
+            let _ = cairn_fleet::residency::release(&orch, &fence).await;
         }
         forwarder.close();
         return;
@@ -1300,7 +1300,7 @@ pub async fn run_launch_session(
                     Some(DevInstanceLaunchControl::ConnectionClosing) | None
                 );
                 if let Err(diagnostic) =
-                    crate::fleet::residency::stop(&orch, &fence, PROCESS_KEY).await
+                    cairn_fleet::residency::stop(&orch, &fence, PROCESS_KEY).await
                 {
                     fail(&events, DevInstanceLaunchFailure::LeaseLost { diagnostic });
                 }
@@ -1321,9 +1321,9 @@ pub async fn run_launch_session(
                 break;
             }
             _ = renew.tick() => {
-                if let Err(diagnostic) = crate::fleet::residency::renew(&orch, &fence).await {
+                if let Err(diagnostic) = cairn_fleet::residency::renew(&orch, &fence).await {
                     fail(&events, DevInstanceLaunchFailure::LeaseLost { diagnostic });
-                    let _ = crate::fleet::residency::stop(&orch, &fence, PROCESS_KEY).await;
+                    let _ = cairn_fleet::residency::stop(&orch, &fence, PROCESS_KEY).await;
                     break;
                 }
             }
@@ -1361,7 +1361,7 @@ pub async fn run_launch_session(
     }
     forwarder.close();
     let _ = events.send(DevInstanceLaunchEvent::Releasing);
-    match crate::fleet::residency::release(&orch, &fence).await {
+    match cairn_fleet::residency::release(&orch, &fence).await {
         Ok(()) => {
             let _ = events.send(DevInstanceLaunchEvent::Released);
         }

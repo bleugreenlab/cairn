@@ -8,8 +8,6 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core::internal::dev_instances::*;
-use cairn_core::internal::fleet::HealthFleetExt as _;
-use cairn_core::internal::fleet::ListenerFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
@@ -17,6 +15,8 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::services::RealGitClient;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
+use cairn_fleet::handle::HealthFleetExt as _;
+use cairn_fleet::handle::ListenerFleetExt as _;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -453,7 +453,7 @@ fn attach_cells(
     let generation = orch
         .fleet
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello::current(advertisement),
+            cairn_fleet::enrollment::ExecutorHello::current(advertisement),
             sender,
             false,
         )
@@ -882,7 +882,7 @@ fn dev_instance_placement_is_transferable() {
         wait_horizon_unix_ms: 1,
         waiting_since_unix_ms: 0,
     };
-    let request = cairn_core::internal::fleet::residency_placement_request_for_test(&acquisition);
+    let request = cairn_fleet::handle::residency_placement_request_for_test(&acquisition);
     assert_eq!(request.pinned_executor_id, None);
     assert!(matches!(
         request.repository,

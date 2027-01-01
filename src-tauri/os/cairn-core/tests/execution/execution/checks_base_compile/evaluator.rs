@@ -380,8 +380,8 @@ note: function defined here
         use cairn_core::execution::cache::{InfraScopes, SealedCheckCoordinate};
         use cairn_core::execution::checks::branch_advance::submit_turn_end_check_with_compile_gate;
         use cairn_core::execution::selection::{CheckPlan, CheckScope};
-        use cairn_core::internal::fleet::{CoreFleetExt, DispatchFleetExt, TestingFleetExt};
         use cairn_core_base::storage::RowExt;
+        use cairn_fleet::handle::{CoreFleetExt, DispatchFleetExt, TestingFleetExt};
         use std::sync::{Arc, Mutex};
 
         let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
@@ -1229,7 +1229,7 @@ note: function defined here
             "input-rust-tests",
         )];
         let scopes = head_infra_scopes(1, "j", &head);
-        let shared = cairn_core::internal::fleet::PublicationCoordination::for_request((
+        let shared = cairn_fleet::handle::PublicationCoordination::for_request((
             "shared-request".into(),
             "shared-attempt".into(),
         ));

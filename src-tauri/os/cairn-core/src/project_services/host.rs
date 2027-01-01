@@ -27,7 +27,7 @@ impl LeaseLaunchHost for Orchestrator {
     }
 
     fn refuse_runner_credentials(&self, env: &[(String, String)]) -> Result<(), String> {
-        residency::refuse_runner_credentials(self, env)
+        cairn_fleet::residency::refuse_runner_credentials(self, env)
     }
 
     fn register_relay(

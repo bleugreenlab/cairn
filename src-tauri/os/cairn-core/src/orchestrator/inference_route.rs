@@ -1,4 +1,4 @@
-use crate::orchestrator::inference_records::deployment_phases;
+use cairn_fleet::models::records::deployment_phases;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,13 +16,13 @@ use cairn_inference::{
 use cairn_models::types::catalog::VerbKind;
 use cairn_models::wire::withdrawal::Withdrawal;
 
-use super::inference::load_inventory;
 use super::inference_keys::{self, Keyed as _};
 use super::Orchestrator;
-use crate::fleet::models::requests::RequestState;
-use crate::fleet::models::settings::Ms;
-use crate::fleet::models::{self, RequestHandle};
 use cairn_core_base::storage::run_db_blocking;
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::requests::RequestState;
+use cairn_fleet::models::settings::Ms;
+use cairn_fleet::models::{self, RequestHandle};
 use cairn_fleet::pools::PoolKey;
 
 const MEASURE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -156,7 +156,7 @@ async fn healthy_now(orch: &Orchestrator) -> Result<BTreeSet<DeploymentId>, Stri
 pub async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, String> {
     let mut inventory = served_inventory(orch).await?;
     let records = load_inventory(&orch.db.local).await?;
-    let unpromoted = crate::orchestrator::inference_records::Gate::load(&orch.db.local)
+    let unpromoted = cairn_fleet::models::records::Gate::load(&orch.db.local)
         .await?
         .unpromoted_profiles(&records);
     inventory
@@ -711,7 +711,8 @@ async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestrator::inference_records::testing::{sparks_db, DSV4F};
+    use crate::surface_testing::sparks_db;
+    use cairn_fleet::models::records::testing::DSV4F;
 
     #[tokio::test]
     async fn a_route_is_refused_while_its_key_cannot_be_read() {

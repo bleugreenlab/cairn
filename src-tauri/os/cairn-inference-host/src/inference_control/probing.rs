@@ -1,5 +1,5 @@
-use cairn_core::internal::orchestrator::inference_records::requires_attributed_footprint;
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records::requires_attributed_footprint;
+use cairn_fleet::models::records::{
     load_history, load_states, need_of, Heads, MachineReading, StateRow,
 };
 use cairn_fleet::models::settings::{FootprintSource, LoadRow};
@@ -13,10 +13,10 @@ use super::{
     apply, head_health, new_command_id, record_footprint, request, Matching, PROBE_INTERVAL_MS,
     PROBE_PREFIX, SETTLE_MS,
 };
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::inference_keys;
 use cairn_core_base::storage::LocalDb;
 use cairn_fleet::model_room::Attributed;
+use cairn_fleet::models::inventory::load_inventory;
 
 #[derive(Debug, Default)]
 #[doc(hidden)]

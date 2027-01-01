@@ -14,13 +14,11 @@ use cairn_core::execution::checks::requests::{
     withdraw_requests_of_ended_tasks, CheckRequestAnswer, CheckRequestInput, CheckRequestRow,
     Coordinate, RequestDriver, RequestWatch, DRIVERS,
 };
-use cairn_core::internal::fleet::{
-    ColocatedFleetExt as _, CoreFleetExt as _, DispatchFleetExt as _,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::check_declaration::RequestedSelection;
 use cairn_fleet::execution_lifetime::{CancelCause, PlacementStop};
+use cairn_fleet::handle::{ColocatedFleetExt as _, CoreFleetExt as _, DispatchFleetExt as _};
 use std::sync::Arc;
 
 pub(super) async fn row_fixture() -> (tempfile::TempDir, Orchestrator) {
@@ -2118,7 +2116,7 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
             macro_rules! claim {
                 () => {{
                     orch.fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim {
                             entry_id: entry_id.clone(),
@@ -2183,7 +2181,7 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
                 None => claim!(),
             };
             orch.fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -2472,7 +2470,7 @@ fn filed_request_restart_before_grant_for(
 
         if end == RunnerEnd::PlacementStopFirst {
             first.fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 first_generation,
                 ExecutorMessage::Claim { entry_id: offered },
             );
@@ -2511,7 +2509,7 @@ fn filed_request_restart_before_grant_for(
         }
         if end == RunnerEnd::StopWhileGranted {
             first.fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 first_generation,
                 ExecutorMessage::Claim { entry_id: offered },
             );
@@ -2584,7 +2582,7 @@ fn filed_request_restart_before_grant_for(
                 }
             };
             fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Claim { entry_id },
             );
@@ -2601,7 +2599,7 @@ fn filed_request_restart_before_grant_for(
             };
             let outcome = passed_batch(&request, &batch.items[0].header, generation);
             fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -2939,7 +2937,7 @@ fn submitted_request_across_resolution(target: FiledTarget, at: LaneAt) {
             macro_rules! claim {
                 ($entry_id:expr) => {
                     orch.fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim {
                             entry_id: $entry_id.clone(),
@@ -3108,7 +3106,7 @@ fn submitted_request_across_resolution(target: FiledTarget, at: LaneAt) {
                     }
                 };
                 orch.fleet.handle_executor_message(
-                    cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                    cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                     generation,
                     ExecutorMessage::Result {
                         request_id: request.request_id.clone(),
@@ -3957,7 +3955,7 @@ fn newer_own_head_filing_withdraws_an_unclaimed_offer() {
             );
 
             orch.fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Claim {
                     entry_id: entry_id.clone(),

@@ -3,10 +3,10 @@ use cairn_common::executor_protocol::{
     ResidentProcessEventKind, ResidentProcessStatus, ResidentPtySize,
 };
 use cairn_core::execution::terminal_refs::TerminalOwner;
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use cairn_uri::CairnResource;
 
 use super::fake_executor_tests::{attach_fake_terminal_executor, FakeTerminalStart};

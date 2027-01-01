@@ -9,12 +9,12 @@ use cairn_checks::run::runner::{run_planned_checks_with_board, CheckRunCommit};
 use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, RepositoryLocator};
 use cairn_core::execution::cache::InfraScopes;
 use cairn_core::execution::checks::manual::{resolve_check_contract_at_commit, CheckRunTarget};
-use cairn_core::internal::fleet::{
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::{check_lane_adoptions as claims, LocalDb, RowExt};
+use cairn_fleet::handle::{
     ColocatedFleetExt as _, DispatchFleetExt as _, DispatchFleetInternal as _, HealthFleetExt as _,
     TestingFleetExt as _,
 };
-use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::{check_lane_adoptions as claims, LocalDb, RowExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -796,7 +796,7 @@ async fn a_check_pinned_to_an_unknown_name_is_a_configuration_error_once_the_lis
 async fn next_physical_frame(
     orch: &Orchestrator,
     frames: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutorMessage>,
-    submitting: &mut tokio::task::JoinHandle<cairn_core::internal::fleet::CoalescedDelivery>,
+    submitting: &mut tokio::task::JoinHandle<cairn_fleet::handle::CoalescedDelivery>,
     stage: &str,
 ) -> ExecutorMessage {
     super::adoption_tests::next_submission_frame(

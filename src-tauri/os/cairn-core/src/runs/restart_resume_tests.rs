@@ -1,12 +1,12 @@
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use crate::agent_process::orphan::RecordingProcessTable;
 use crate::agent_process::process::RunHandle;
-use crate::fleet::DrainProjectionFleetExt as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{migrated_test_db, LocalDb, SearchIndex};
 use cairn_db::turso::params;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
 use std::sync::{Arc, Mutex};
 
 // WHY: Seeded rows must predate boot so the wall-clock rows written by a launch

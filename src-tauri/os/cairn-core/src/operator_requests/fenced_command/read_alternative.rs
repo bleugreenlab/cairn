@@ -234,7 +234,7 @@ pub fn reply_line(request: &OperatorRequest) -> Option<String> {
 }
 
 pub(crate) async fn for_act(orch: &Orchestrator, act: &FencedCommandAct) -> Option<String> {
-    if act.declaration.is_some() || act.executor_id != crate::fleet::desktop_executor() {
+    if act.declaration.is_some() || act.executor_id != cairn_fleet::handle::desktop_executor() {
         return None;
     }
     let (project_key, repository) = project_scope(orch, &act.project_id).await?;
@@ -266,9 +266,9 @@ pub async fn serve_filing(
     else {
         return None;
     };
-    let desktop = crate::fleet::desktop_executor();
+    let desktop = cairn_fleet::handle::desktop_executor();
     if let Some(reference) = target.executor.as_deref() {
-        if crate::fleet::management::resolve_executor_reference(orch, reference).ok()? != desktop {
+        if cairn_fleet::management::resolve_executor_reference(orch, reference).ok()? != desktop {
             return None;
         }
     }

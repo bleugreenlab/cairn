@@ -1,7 +1,7 @@
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_db::turso::params;
+use cairn_fleet::models::records::{
     get_generation, load_verification, load_verifications, GenerationRow, VerificationRow,
 };
-use cairn_db::turso::params;
 
 use super::lifecycle;
 use crate::inference_wording::startup_phrase;

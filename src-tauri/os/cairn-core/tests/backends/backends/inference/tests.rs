@@ -11,10 +11,10 @@ use serde_json::json;
 
 use cairn_core::internal::backends::inference::*;
 use cairn_core::internal::backends::CompletionRequest;
-use cairn_core::internal::fleet::models::RequestHandle;
 use cairn_core::internal::orchestrator::embed::testing::Scripted;
 use cairn_core::internal::orchestrator::inference_route;
 use cairn_core::internal::orchestrator::inference_route::{Asked, Route};
+use cairn_fleet::models::RequestHandle;
 use cairn_inference::ServedModel;
 use cairn_models::embed::local_server_limits;
 use cairn_models::interface::decide::DecisionRoute;
@@ -454,12 +454,10 @@ fn a_model_whose_profiles_serve_nothing_carried_here_serves_nothing() {
 
 fn availability_view(
     phase: Option<cairn_inference::control::Phase>,
-) -> cairn_core::internal::fleet::models::ModelsView {
-    use cairn_core::internal::fleet::models::rules::Why;
-    use cairn_core::internal::fleet::models::settings::{EffectiveSettings, MeasuredLoad};
-    use cairn_core::internal::fleet::models::{
-        DeploymentPlacement, ModelsView, PoolView, ResidentView,
-    };
+) -> cairn_fleet::models::ModelsView {
+    use cairn_fleet::models::rules::Why;
+    use cairn_fleet::models::settings::{EffectiveSettings, MeasuredLoad};
+    use cairn_fleet::models::{DeploymentPlacement, ModelsView, PoolView, ResidentView};
     let key = cairn_fleet::pools::PoolKey::from("sparks");
     let residents = phase
         .into_iter()

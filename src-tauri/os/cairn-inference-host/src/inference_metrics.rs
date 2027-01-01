@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::deployment_phases;
+use cairn_fleet::models::records::deployment_phases;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -9,9 +9,9 @@ use cairn_inference::{Addresses, DeploymentId};
 
 use cairn_common::executor_protocol::DeploymentApiKey;
 
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::inference_keys::{self, Keyed as _};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::models::inventory::load_inventory;
 
 pub const SCRAPE_EVERY: Duration = Duration::from_secs(10);
 pub const KEPT_MS: u64 = 10 * 60_000;

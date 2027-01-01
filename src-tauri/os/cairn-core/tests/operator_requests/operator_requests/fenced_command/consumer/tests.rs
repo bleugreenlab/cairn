@@ -5,11 +5,11 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::requests::{ExecutorFloorWitness, FencedCommandAct};
 use cairn_common::requests::{FencedCommandAcceptance, FencedCommandReport, RequestAttemptOutcome};
-use cairn_core::internal::fleet::CoreFleetExt2 as _;
 use cairn_core::internal::fleet::OperatorActFleetExt as _;
 use cairn_core::operator_requests::fenced_command::consumer::*;
 use cairn_core::operator_requests::fenced_command::OperatorAct;
 use cairn_core::operator_requests::registry::ConsumerReport;
+use cairn_fleet::handle::CoreFleetExt2 as _;
 use serde_json::json;
 use std::sync::Mutex;
 use std::time::Duration;

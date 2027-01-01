@@ -2092,7 +2092,7 @@ async fn withdraw_adopted(
                     identity.0,
                     attempt + 1
                 );
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY).await;
             }
         }
     }
@@ -2118,7 +2118,7 @@ async fn deliver_adopted(
                     row.id,
                     attempt + 1
                 );
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY).await;
             }
         }
     }
@@ -2694,7 +2694,7 @@ fn withdraw_lane(orch: &Orchestrator, request_id: &str, cause: CancelCause) {
     }
     if matches!(
         orch.fleet.cancel_request_with_cause(request_id, cause),
-        crate::fleet::CancelOutcome::Unknown
+        cairn_fleet::coalescing::CancelOutcome::Unknown
     ) {
         orch.fleet.cancel_reported_attempts(request_id);
     }
@@ -3857,10 +3857,10 @@ pub mod testing {
     }
 
     pub fn passed_batch(
-        request: &crate::fleet::CellRequest,
+        request: &cairn_common::executor_protocol::CellRequest,
         header: &str,
         generation: u64,
-    ) -> crate::fleet::CellOutcome {
+    ) -> cairn_common::executor_protocol::CellOutcome {
         let item = cairn_common::executor_protocol::ProcessBatchItemOutcome {
             teardown: None,
             header: header.into(),
@@ -3894,7 +3894,7 @@ pub mod testing {
             build_job_processes: None,
             operator_environment: None,
         };
-        crate::fleet::CellOutcome::Completed {
+        cairn_common::executor_protocol::CellOutcome::Completed {
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
             exit_code: Some(0),
@@ -3905,7 +3905,7 @@ pub mod testing {
                 commands_exited_at_unix_ms: None,
                 warmth: None,
                 load_context: None,
-                executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
+                executor_id: cairn_config::fleet::COLOCATED_EXECUTOR_ID.into(),
                 executor_device_id: "local-device".into(),
                 executor_connection_generation: generation,
                 cell_id: "cell".into(),

@@ -591,7 +591,7 @@ fn verify_row_for_drain(row: &HeldRow, prepared: &PreparedBranch) -> Result<(), 
     }
     crate::runs::publication::verify_available_delta(
         &row.repository_path,
-        &crate::fleet::MutationDelta {
+        &cairn_common::executor_protocol::MutationDelta {
             base_commit: row.base_commit.clone(),
             delta_commit: row.delta_commit.clone(),
             upload_receipt: None,

@@ -50,7 +50,7 @@ pub struct ReplSession {
     pub project_id: Option<String>,
     pub generation: i64,
     pub fence: ResidencyFence,
-    pub(crate) landing: crate::fleet::residency::ResidentLanding,
+    pub(crate) landing: cairn_fleet::residency::ResidentLanding,
     pub managed_branch: Option<(std::path::PathBuf, String)>,
     pub process_key: String,
     pub process_generation: u64,
@@ -73,7 +73,7 @@ impl ReplSession {
         project_id: Option<String>,
         generation: i64,
         fence: ResidencyFence,
-        landing: crate::fleet::residency::ResidentLanding,
+        landing: cairn_fleet::residency::ResidentLanding,
         managed_branch: Option<(std::path::PathBuf, String)>,
         process_key: String,
         process_generation: u64,
@@ -103,7 +103,7 @@ impl ReplSession {
         }
     }
 
-    pub fn landing(&self) -> &crate::fleet::residency::ResidentLanding {
+    pub fn landing(&self) -> &cairn_fleet::residency::ResidentLanding {
         &self.landing
     }
 
@@ -113,7 +113,7 @@ impl ReplSession {
 
     pub async fn stop_and_release(&self, orch: &Orchestrator) {
         self.alive.store(false, Ordering::Release);
-        let _ = crate::fleet::residency::stop(orch, &self.fence, &self.process_key).await;
+        let _ = cairn_fleet::residency::stop(orch, &self.fence, &self.process_key).await;
     }
 
     pub fn is_alive(&self) -> bool {

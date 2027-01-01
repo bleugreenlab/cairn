@@ -217,7 +217,7 @@ pub async fn write_artifact_change(
     // WHY: the profile turn is held from rendering through binding, so the write never
     // lands beside a confirmation.
     let _profile_turn = if output_name == inference_profile::PROFILE_ARTIFACT {
-        Some(cairn_core::internal::orchestrator::inference_records::profile_turn().await)
+        Some(cairn_fleet::models::records::profile_turn().await)
     } else {
         None
     };

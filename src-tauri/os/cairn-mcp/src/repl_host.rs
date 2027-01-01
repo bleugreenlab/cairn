@@ -130,7 +130,7 @@ pub async fn open_repl(
     let _lifecycle = lifecycle.lock().await;
 
     if let Some(running) = orch.repl_state.get(job_id, slug) {
-        let machine = cairn_core::internal::fleet::residency::verify_resident_landing(
+        let machine = cairn_fleet::residency::verify_resident_landing(
             orch,
             running.holder(),
             selector,
@@ -145,7 +145,7 @@ pub async fn open_repl(
         return Ok(ReplOpen {
             info: info_for(orch, job_id, slug).await?,
             kind: ReplOpenKind::AlreadyRunning,
-            placement: cairn_core::internal::fleet::residency::ResidentLanding {
+            placement: cairn_fleet::residency::ResidentLanding {
                 machine,
                 rehomed_from: None,
                 unfenced: running.landing().unfenced.clone(),

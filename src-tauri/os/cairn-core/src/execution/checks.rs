@@ -46,7 +46,6 @@ pub use write_wave::{run_write_checks_after_seal, WriteCheckTarget};
 use write_wave::{run_write_checks_after_seal_inner, WriteChecksInFlightGuard};
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
-use crate::fleet::{CellPriority, CellRequest, MutationPolicy};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::types::CheckStatusPayload;
 use crate::runs::branch::{CapturedRevision, TypedRevision};
@@ -86,6 +85,8 @@ use cairn_checks::selection::{
     effective_verdict_environment_hash, manual_check_plan, CheckPlan, CheckScope,
 };
 use cairn_checks::write_wave::{lanes::*, plan::*, waiting::*, wording::*};
+use cairn_common::executor_protocol::{CellRequest, MutationPolicy};
+use cairn_common::wire_vocabulary::CellPriority;
 use cairn_config::project_settings::{CheckCommand, ChecksContract};
 use cairn_core_base::jj::logical_changed_files;
 use cairn_core_base::run_context::RunContext;

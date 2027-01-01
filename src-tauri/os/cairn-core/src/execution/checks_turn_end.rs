@@ -14,7 +14,6 @@ use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
 };
 use crate::execution::selection::{plan_checks, CheckPlan};
-use crate::fleet::CellPriority;
 use crate::orchestrator::{
     attention_push, Orchestrator, TurnEndCancel, TurnEndCancelReason, TurnEndSlot, TurnEndSuccessor,
 };
@@ -30,6 +29,7 @@ use cairn_checks::selection::{
     resolve_check_timeout_ms, turn_end_plans, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
 };
 use cairn_checks::status::wake::CancelledLane;
+use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core_base::jj::{
     logical_changed_files, logical_tree_hash, tree_entries, GraphFileChange,
 };
@@ -3517,8 +3517,8 @@ pub(crate) async fn review_infra_scopes(
             commit_sha: commit,
             repository,
             workspace_policy,
-            mutation_policy: crate::fleet::MutationPolicy::PureVerdict,
-            work_class: crate::fleet::PlacementWorkClass::ReviewChecks,
+            mutation_policy: cairn_common::executor_protocol::MutationPolicy::PureVerdict,
+            work_class: cairn_common::executor_protocol::PlacementWorkClass::ReviewChecks,
         },
         questions,
     )

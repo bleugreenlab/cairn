@@ -1,8 +1,8 @@
 use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
-use crate::fleet::PlacementStall;
-use crate::fleet::SelectionFleetInternal as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::handle::PlacementStall;
+use cairn_fleet::handle::SelectionFleetInternal as _;
 use std::sync::Arc;
 
 pub(crate) const CHILD_AFTER_MS: i64 = NOT_PLACED_BOUND_MS;

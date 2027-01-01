@@ -26,9 +26,6 @@ use super::progress::read_node_progress;
 use super::rebase::read_node_rebase;
 use super::symbols::{read_node_symbols, read_project_symbols};
 use cairn_common::read::BodyFormat;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
-use cairn_core::internal::fleet::SelectionFleetExt as _;
 use cairn_core::internal::resource_support::affordance::affordance_for_kind;
 use cairn_core::internal::resource_support::affordance::affordance_from_spec;
 use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
@@ -44,6 +41,9 @@ use cairn_core::internal::resource_support::sql_values::{
 use cairn_core::internal::resource_support::values::RenderedResource;
 use cairn_core_base::storage::{AdHoc, AdHocRead, LocalDb, SLOW_AD_HOC_READ};
 use cairn_core_base::text_content::{readable_text, ReadableText};
+use cairn_fleet::handle::DispatchFleetExt as _;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
+use cairn_fleet::handle::SelectionFleetExt as _;
 
 use super::actions::{read_action, read_actions_collection};
 use super::agents::{read_agent, read_agents_collection};
@@ -5143,7 +5143,7 @@ async fn executors_fleet_page(
             let executors = orch.inspect_executors(captured_at);
             let warming_up = orch.fleet_warming_up(executors.len(), captured_at);
             let enrolled = orch.fleet.unattached_enrolled_remotes();
-            let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+            let publishers = cairn_fleet::publishers::fleet_publishers(
                 executors.iter().map(|executor| &executor.health),
                 &enrolled,
                 &orch.fleet.publisher_hosts(),
@@ -5315,8 +5315,8 @@ async fn executor_page(
                     return Err("Executor view=inference-containment renders Markdown and does not accept request.".into());
                 }
                 let edge = cairn_common::executor_protocol::EdgeId::ExecutorInferenceRead;
-                return cairn_core::internal::fleet::containment_gate::executor_edge_refused(
-                    orch, &name, edge,
+                return cairn_fleet::containment::executor_edge_refused(
+                    &orch.fleet, &orch.db.local, &name, edge,
                 ).await.map(|witness| format!(
                         "# Inference containment: {name}\n\nExecutorInferenceRead: Refused\n\nMeasured at: {} (Unix milliseconds)\n\nWitness scope: `{}`",
                         witness.measured_at_unix_ms, witness.fingerprint,
@@ -5352,7 +5352,7 @@ async fn executor_page(
             let captured_at = cairn_fleet::unix_time_ms();
             let executors = orch.inspect_executors(captured_at);
             let enrolled = orch.fleet.unattached_enrolled_remotes();
-            let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+            let publishers = cairn_fleet::publishers::fleet_publishers(
                 executors.iter().map(|executor| &executor.health),
                 &enrolled,
                 &orch.fleet.publisher_hosts(),
@@ -5662,7 +5662,7 @@ async fn executor_page(
 }
 
 fn node_operation(orch: &Orchestrator, name: &str, captured_at: u64) -> String {
-    use cairn_core::internal::fleet::management::OperationKind;
+    use cairn_fleet::management::OperationKind;
     crate::executors::render_node_operation(
         orch.fleet
             .management()

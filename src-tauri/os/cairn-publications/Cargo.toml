@@ -26,6 +26,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "t
 uuid = { version = "1.0", features = ["v4"] }
 
 [dev-dependencies]
+cairn-config = { path = "../cairn-config" }
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
 cairn-common = { path = "../cairn-common", features = ["test-utils"] }
 cairn-core = { path = "../cairn-core", features = ["test-utils"] }

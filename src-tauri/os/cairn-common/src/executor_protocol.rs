@@ -12352,6 +12352,11 @@ pub struct LearnedResourceEstimate {
 /// offer is answered with the `Lost` reply every executor already handles, and
 /// the interval only decides when the runner asks, so no message changes.
 ///
+/// The runner's dispatch, residency, machine selection, health, listener and
+/// relay-authority code compiles from the fleet crate below its engine. It fills
+/// the same request fields from the same facts and reads the same reports, so an
+/// older executor is asked for exactly what it was before.
+///
 /// The runner reads more shapes of an agent's Cargo command when it prices the
 /// batch and learns from the peak the executor already reports. Both happen in
 /// the runner, and no message or field changes, so an older executor receives and

@@ -60,7 +60,7 @@ pub enum RemoteExecutorTeardownStatus {
 pub struct RemoteExecutorTeardown {
     pub target: RemoteExecutorTarget,
     pub status: RemoteExecutorTeardownStatus,
-    pub left_on_host: crate::fleet::management::LeftOnHost,
+    pub left_on_host: cairn_fleet::management::LeftOnHost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -388,7 +388,7 @@ async fn terminal_spawn_without_a_run_behind_it_is_unfenced_but_floored() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fenced_terminal_never_starts_on_a_machine_that_cannot_fence_it() {
-    use cairn_core::internal::fleet::CoreFleetInternal2 as _;
+    use cairn_fleet::handle::CoreFleetInternal2 as _;
     for (fence, starts) in [
         (Fence::Ask, false),
         (Fence::Deny, false),

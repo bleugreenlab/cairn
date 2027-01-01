@@ -272,7 +272,7 @@ pub(crate) fn executor_floor(
         .ok_or_else(|| {
             format!(
                 "fenced_command is unavailable: executor {} is not connected, so its credential floor has no current measurement",
-                crate::fleet::management::public_name(orch, executor_id)
+                cairn_fleet::management::public_name(orch, executor_id)
             )
         })?;
     floor_of(&machine)
@@ -621,8 +621,8 @@ pub(crate) async fn freeze(
         FilingTarget::Raw(target) => target,
     };
     let floor = match target.executor.as_deref() {
-        Some(reference) => crate::fleet::management::resolve_executor_reference(orch, reference),
-        None => crate::fleet::default_operator_executor(&orch.fleet),
+        Some(reference) => cairn_fleet::management::resolve_executor_reference(orch, reference),
+        None => cairn_fleet::handle::default_operator_executor(&orch.fleet),
     }
     .and_then(|executor_id| executor_floor(orch, &executor_id));
     let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
@@ -656,7 +656,7 @@ pub(super) async fn check_filing_scratch(
     {
         return Err("the filing node's scratch is outside the command's project scope".into());
     }
-    let name = crate::fleet::management::public_name(orch, &act.executor_id);
+    let name = cairn_fleet::management::public_name(orch, &act.executor_id);
     let availability = orch
         .fleet
         .probe_exact_scratch(&act.executor_id, &act.device_id, &scratch.id)

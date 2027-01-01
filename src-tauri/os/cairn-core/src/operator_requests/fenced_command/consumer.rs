@@ -1080,7 +1080,7 @@ async fn resolve_scratch(
 pub struct CommandRun {
     pub observed: Observed,
     pub request: CellRequest,
-    pub delta: Option<crate::fleet::MutationDelta>,
+    pub delta: Option<cairn_common::executor_protocol::MutationDelta>,
 }
 
 impl CommandRun {
@@ -1947,14 +1947,17 @@ impl ActRunner for FleetAct {
         if self.orch.fleet.runner_stopping_since().is_some() {
             return;
         }
-        if let (true, crate::fleet::OperatorActRecovery::Gone { detail, output }) = (
+        if let (
+            true,
+            cairn_fleet::operator_adoptions::OperatorActRecovery::Gone { detail, output },
+        ) = (
             report.document.get("notRunReason").is_none(),
             self.orch
                 .fleet
                 .operator_act_recovery(&self.attempt_id, &self.accepted.act.executor_id),
         ) {
             let name =
-                crate::fleet::management::public_name(&self.orch, &self.accepted.act.executor_id);
+                cairn_fleet::management::public_name(&self.orch, &self.accepted.act.executor_id);
             report = inconclusive_report(&self.accepted, &name, &self.attempt_id, detail, output);
         }
         match settle_raw_report(&self.orch, &self.context, report).await {
@@ -2058,7 +2061,7 @@ async fn recover_wait(
         OperatorWaitReplayOutcome::Sent => Ok(true),
         OperatorWaitReplayOutcome::NotSent => Ok(false),
         OperatorWaitReplayOutcome::ChangedAndCancelled => {
-            let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
+            let name = cairn_fleet::management::public_name(orch, &accepted.act.executor_id);
             let report = report_for(
                 Observed::NotRun("the original grant could not be reconstructed; the executor confirmed it was cancelled before startup".into()),
                 accepted,
@@ -2090,7 +2093,7 @@ async fn recover_lands(
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let branch = cairn_core_base::jj::request_branch(attempt_id);
     let head = cairn_core_base::jj::bookmark_commit_checked(&jj, &tip.store, &branch)?;
-    let name = crate::fleet::management::public_name(orch, &act.executor_id);
+    let name = cairn_fleet::management::public_name(orch, &act.executor_id);
     if let Some(commit) = declared::adopted_commit(
         &tip.store,
         &declared.defined_by_commit,
@@ -2224,12 +2227,12 @@ impl FencedCommandConsumer {
                         None => return Ok(()),
                     }
                 } else {
-                    use crate::fleet::OperatorActRecovery;
-                    let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
+                    use cairn_fleet::operator_adoptions::OperatorActRecovery;
+                    let name = cairn_fleet::management::public_name(orch, &accepted.act.executor_id);
                     match orch.fleet.operator_act_recovery(&attempt_id, &accepted.act.executor_id) {
                         OperatorActRecovery::RunnerStopping => return Ok(()),
                         OperatorActRecovery::Pending => {
-                            if accepted.act.executor_id != crate::fleet::desktop_executor()
+                            if accepted.act.executor_id != cairn_fleet::handle::desktop_executor()
                             {
                                 return Ok(());
                             }
@@ -2413,7 +2416,10 @@ impl RequestConsumer for FencedCommandConsumer {
                         && matches!(
                             orch.fleet
                                 .operator_act_recovery(&acceptance.attempt_id, &act.executor_id),
-                            crate::fleet::OperatorActRecovery::Finished { rerun: Some(_), .. }
+                            cairn_fleet::operator_adoptions::OperatorActRecovery::Finished {
+                                rerun: Some(_),
+                                ..
+                            }
                         ))
             }
             Some(first) => {
@@ -2482,7 +2488,7 @@ impl RequestConsumer for FencedCommandConsumer {
             });
             return Ok(());
         }
-        let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
+        let name = cairn_fleet::management::public_name(orch, &accepted.act.executor_id);
         let prepared = async {
             let issue = super::super::resolution::filing_issue(
                 orch,

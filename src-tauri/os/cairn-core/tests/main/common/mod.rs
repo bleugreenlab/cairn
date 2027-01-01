@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use cairn_core::internal::fleet::{DispatchFleetExt as _, ListenerFleetExt as _};
+use cairn_fleet::handle::{DispatchFleetExt as _, ListenerFleetExt as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -44,7 +44,7 @@ pub use runner::*;
 // WHY: a fleet refuses placement until its settings load, and the load writes
 // `settings.yaml`, so fixtures that place work opt in after seeding settings.
 pub fn load_fleet_settings(orch: &Orchestrator) {
-    cairn_core::internal::fleet::initialization::load_authoritative(orch)
+    cairn_fleet::initialization::load_authoritative(orch)
         .expect("load the fixture's authoritative fleet settings");
 }
 
@@ -846,9 +846,9 @@ pub fn drop_link(orch: &Orchestrator, executor_id: &str) -> u64 {
         let next = orch
             .fleet
             .attach_advertised_executor(
-                cairn_core::internal::fleet::ExecutorHello {
+                cairn_fleet::enrollment::ExecutorHello {
                     warm_roots: link.warm_roots.whole(&Arc::new(link.pool.warm_roots())),
-                    ..cairn_core::internal::fleet::ExecutorHello::simulated(hello)
+                    ..cairn_fleet::enrollment::ExecutorHello::simulated(hello)
                 },
                 link.tx.clone(),
                 link.colocated,
@@ -1021,9 +1021,9 @@ fn attach_executor(
     let warm_roots = Arc::new(cairn_exec::warm_roots::WarmRootTracker::default());
     let attached_generation = core_pool
         .attach_advertised_executor(
-            cairn_core::internal::fleet::ExecutorHello {
+            cairn_fleet::enrollment::ExecutorHello {
                 warm_roots: warm_roots.whole(&Arc::new(executor_pool.warm_roots())),
-                ..cairn_core::internal::fleet::ExecutorHello::simulated(hello)
+                ..cairn_fleet::enrollment::ExecutorHello::simulated(hello)
             },
             tx,
             colocated,

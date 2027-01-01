@@ -516,7 +516,7 @@ async fn persisted_terminal_selector(db: &LocalDb, slug: &str) -> Option<Executo
         .await
         .unwrap()
         .flatten();
-    cairn_core::internal::fleet::residency::resident_selector_from_row(column.as_deref()).unwrap()
+    cairn_fleet::residency::resident_selector_from_row(column.as_deref()).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -538,7 +538,7 @@ async fn a_terminal_keeps_the_executor_it_was_created_with_across_a_restart() {
     let (executor, _releases, _ops, _start_process) =
         attach_fake_terminal_executor_with_cell(&orch, cell, FakeTerminalStart::StaysRunning);
     orch.fleet.hydrate_machine_roles([(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID.into(),
         cairn_common::executor_protocol::MachineRole::ExplicitOnly,
     )]);
     let selector = ExecutorSelector {

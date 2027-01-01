@@ -24,7 +24,7 @@ cairn-inference = { path = "../cairn-inference" }
 cairn-models-types = { path = "../cairn-models-types" }
 cairn-uri = { path = "../cairn-uri" }
 futures-util = "0.3"
-tokio = { version = "1", features = ["sync", "rt", "time", "macros", "io-util"] }
+tokio = { version = "1", features = ["sync", "rt", "time", "macros", "io-util", "process"] }
 log = "0.4"
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v7"] }
@@ -40,6 +40,8 @@ cairn-vcs = { path = "../cairn-vcs" }
 chrono = "0.4"
 
 cairn-platform = { path = "../cairn-platform" }
+cairn-sandbox = { path = "../cairn-sandbox" }
+hostname = "0.4"
 
 thiserror = "2"
 

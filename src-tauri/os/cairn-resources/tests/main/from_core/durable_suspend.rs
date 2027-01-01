@@ -1,9 +1,6 @@
 use cairn_common::executor_protocol::CellOutcome;
 use cairn_common::executor_protocol::ExecutorMessage;
 use cairn_common::executor_protocol::ReauthorizedTransfer;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::PersistedSettlement;
 use cairn_core::internal::runs::durable_suspend::testing::*;
@@ -12,6 +9,9 @@ use cairn_core::messages::delivery::{nudge_job_for_urgency, NudgeOutcome};
 use cairn_core::messages::queued::DeliveryUrgency;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_db::turso::params;
+use cairn_fleet::handle::DispatchFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::TestingFleetExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 

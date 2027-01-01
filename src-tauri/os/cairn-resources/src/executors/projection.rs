@@ -12,7 +12,7 @@ use cairn_common::executor_protocol::{
     UpdateReport, EXECUTOR_PROTOCOL_VERSION,
 };
 use cairn_common::wire_vocabulary::Measurement;
-use cairn_core::internal::fleet::management::EnrollmentOperation;
+use cairn_fleet::management::EnrollmentOperation;
 
 pub(crate) const EXECUTOR_SCHEMA: &str = "cairn.executor.v1";
 pub(crate) const FLEET_SCHEMA: &str = "cairn.executors.v1";

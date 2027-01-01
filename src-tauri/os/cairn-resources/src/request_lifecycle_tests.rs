@@ -1,9 +1,9 @@
 use super::*;
-use cairn_core::internal::fleet::HealthFleetExt as _;
-use cairn_core::internal::fleet::ListenerFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::QueueTestingFleetExt as _;
 use cairn_core::internal::runs::batches::ledger::{self, testing as seed, Description, End};
+use cairn_fleet::handle::HealthFleetExt as _;
+use cairn_fleet::handle::ListenerFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::QueueTestingFleetExt as _;
 
 const REQUEST: &str = "472b219b-3852-4a74-867a-df41db86dfa2";
 
@@ -394,7 +394,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         live.begin_settling_for_test();
         cairn_core::internal::runs::batches::detached::note_publishing(
             REQUEST,
-            &cairn_core::internal::fleet::ObservedPublication {
+            &cairn_fleet::runtime::ObservedPublication {
                 attempt_id: "attempt-1".into(),
                 delta_bytes: Some(1_000_000),
                 since_ms: 2_900_000,

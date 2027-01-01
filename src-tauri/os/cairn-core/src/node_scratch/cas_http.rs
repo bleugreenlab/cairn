@@ -25,8 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::plane::{authenticate, authorized_scratch, now_ms, refuse, Refusal};
 use super::{cas, owner};
-use crate::fleet::CoreFleetInternal2 as _;
 use crate::orchestrator::Orchestrator;
+use cairn_fleet::handle::CoreFleetInternal2 as _;
 
 const MAX_ENTRIES: usize = 1_000_000;
 const BASIC_JSON_LIMIT: usize = 64 * 1024;

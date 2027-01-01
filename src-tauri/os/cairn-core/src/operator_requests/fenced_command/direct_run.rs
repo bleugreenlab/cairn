@@ -84,9 +84,9 @@ pub async fn plan(
     }
     let executor_id = match target.executor.as_deref() {
         Some(reference) => {
-            crate::fleet::management::resolve_executor_reference(orch, reference).ok()?
+            cairn_fleet::management::resolve_executor_reference(orch, reference).ok()?
         }
-        None => crate::fleet::default_operator_executor(&orch.fleet).ok()?,
+        None => cairn_fleet::handle::default_operator_executor(&orch.fleet).ok()?,
     };
     let cwd = match normalize_cwd(target.cwd.as_deref()) {
         Ok(cwd) => cwd,
@@ -104,7 +104,7 @@ pub async fn plan(
         Err(error) => return Some(Err(error)),
     };
     posture.label()?;
-    let executor = crate::fleet::management::public_name(orch, &executor_id);
+    let executor = cairn_fleet::management::public_name(orch, &executor_id);
 
     let mut nested = request.clone();
     nested.tool = "run".into();

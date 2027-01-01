@@ -6,9 +6,9 @@ use cairn_inference::verify::{self, ChatSample, DecideSample, EmbedSample};
 use cairn_inference::{DeploymentId, InferenceProfile, Network};
 
 use super::{Act, Failure, Pending};
-use cairn_core::internal::fleet::models::{self, PinTarget};
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::inference_keys::Keyed as _;
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::{self, PinTarget};
 use cairn_fleet::pools::PoolKey;
 
 fn request_failed(what: &str, error: reqwest::Error) -> Failure {

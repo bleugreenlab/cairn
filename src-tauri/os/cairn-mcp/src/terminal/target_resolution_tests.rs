@@ -299,16 +299,14 @@ async fn every_surface_of_a_job_declares_the_same_execution_home() {
     .await
     .unwrap();
 
-    let from_run = cairn_core::internal::fleet::residency::job_residency_request(
-        &db, "job-7", "commit-a", 9_000, 1_000,
-    )
-    .await
-    .unwrap();
-    let from_terminal = cairn_core::internal::fleet::residency::job_residency_request(
-        &db, "job-7", "commit-b", 5_000, 2_000,
-    )
-    .await
-    .unwrap();
+    let from_run =
+        cairn_fleet::residency::job_residency_request(&db, "job-7", "commit-a", 9_000, 1_000)
+            .await
+            .unwrap();
+    let from_terminal =
+        cairn_fleet::residency::job_residency_request(&db, "job-7", "commit-b", 5_000, 2_000)
+            .await
+            .unwrap();
 
     assert_eq!(
         from_run.holder, from_terminal.holder,

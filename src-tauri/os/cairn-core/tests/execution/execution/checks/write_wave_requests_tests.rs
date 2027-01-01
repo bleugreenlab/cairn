@@ -8,7 +8,6 @@ use cairn_core::execution::checks::write_wave::{
     run_write_checks_after_seal_inner, WriteChecksInFlightGuard,
 };
 use cairn_core::execution::checks::{requests, write_wave};
-use cairn_core::internal::fleet::{CoreFleetExt as _, DispatchFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::branch::BranchResolution;
 use cairn_core_base::db::DbState;
@@ -17,6 +16,7 @@ use cairn_core_base::run_context::RunContext;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, RowExt as _, SearchIndex};
 use cairn_db::storage::check_transports;
+use cairn_fleet::handle::{CoreFleetExt as _, DispatchFleetExt as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -168,7 +168,7 @@ fn answered(
             executor_protocol_version: None,
             warmth: None,
             load_context: None,
-            executor_id: cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
+            executor_id: cairn_config::fleet::COLOCATED_EXECUTOR_ID.into(),
             executor_device_id: "local-device".into(),
             executor_connection_generation: generation,
             cell_id: "cell".into(),
@@ -228,7 +228,7 @@ fn connect_machine(
     cairn_common::task::spawn(async move {
         let answer = |request: &CellRequest, outcome: CellOutcome| {
             fleet.handle_executor_message(
-                cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                 generation,
                 ExecutorMessage::Result {
                     request_id: request.request_id.clone(),
@@ -242,7 +242,7 @@ fn connect_machine(
             match executor.recv().await {
                 Some(ExecutorMessage::Offer { entry_id, .. }) => {
                     fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -1212,7 +1212,7 @@ fn answer_fixers(
             match message {
                 ExecutorMessage::Offer { entry_id, .. } => {
                     fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Claim { entry_id },
                     );
@@ -1230,7 +1230,7 @@ fn answer_fixers(
                         delta(&request, generation),
                     );
                     fleet.handle_executor_message(
-                        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                         generation,
                         ExecutorMessage::Result {
                             request_id: request.request_id.clone(),
@@ -1330,7 +1330,7 @@ async fn a_fold_whose_upload_receipt_is_spent_is_refused_once_and_the_wave_finis
                     repository: request.repository.identity(),
                     request_id: request.request_id.clone(),
                     attempt_id: request.attempt_id.clone(),
-                    executor_id: cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into(),
+                    executor_id: cairn_config::fleet::COLOCATED_EXECUTOR_ID.into(),
                     connection_generation: generation,
                 },
                 base_commit: request.base_commit.clone(),

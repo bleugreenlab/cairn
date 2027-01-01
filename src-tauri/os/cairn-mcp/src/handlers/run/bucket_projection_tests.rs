@@ -8,13 +8,13 @@ use cairn_common::buckets::BucketPath;
 use cairn_common::executor_protocol::{CellOutcome, CellRequest};
 use cairn_common::executor_protocol::{ExecutorMessage, PeerFeature};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::fleet::{CoreFleetExt as _, CoreFleetExt2 as _, DispatchFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::inline_child::InlineChild;
 use cairn_core::internal::runs::publication::testing::{
     orchestrator, seed_publisher_agent, straddle, Straddle,
 };
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{CoreFleetExt as _, CoreFleetExt2 as _, DispatchFleetExt as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -155,7 +155,7 @@ async fn bucket_owner() -> (Straddle, Orchestrator) {
     .jj_binary_path(fx.jj_bin())
     .bucket_store(Some(Arc::new(store)))
     .build();
-    cairn_core::internal::fleet::initialization::load_authoritative(&orch).unwrap();
+    cairn_fleet::initialization::load_authoritative(&orch).unwrap();
     orch.db
         .local
         .execute_script(

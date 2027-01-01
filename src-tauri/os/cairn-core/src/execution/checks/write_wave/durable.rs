@@ -51,7 +51,7 @@ where
             Ok(value) => return value,
             Err(error) => {
                 log::error!("write-wave retains {context}, retrying: {error}");
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY).await;
             }
         }
     }

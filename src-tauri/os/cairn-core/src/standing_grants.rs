@@ -114,7 +114,7 @@ pub async fn cite(orch: &Orchestrator, run_id: &str, labels: &[String]) -> Resul
                 format!(
                     "`{}` on {}",
                     row.label,
-                    crate::fleet::management::public_name(orch, &row.widening.executor.executor_id)
+                    cairn_fleet::management::public_name(orch, &row.widening.executor.executor_id)
                 )
             })
             .collect();
@@ -290,7 +290,7 @@ pub fn summarize(orch: &Orchestrator, rows: &[ReachGrantRow]) -> Vec<HeldLabel> 
                 project_id,
                 holder: holder.into(),
                 holder_key: row.holder_key.clone(),
-                machine: crate::fleet::management::public_name(
+                machine: cairn_fleet::management::public_name(
                     orch,
                     &row.widening.executor.executor_id,
                 ),

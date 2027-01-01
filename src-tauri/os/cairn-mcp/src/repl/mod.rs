@@ -268,8 +268,7 @@ pub async fn spawn_session(
     )
     .await?;
     let fleet_config = cairn_core::config::settings::load_fleet(&orch.config_dir);
-    let wait_horizon_unix_ms =
-        cairn_core::internal::fleet::default_wait_horizon_unix_ms(&fleet_config);
+    let wait_horizon_unix_ms = cairn_fleet::purpose::default_wait_horizon_unix_ms(&fleet_config);
     let surface = format!("REPL `{slug}`");
     let fenced = process.sandbox_mode.applies_fence();
     let checkout_kind = match managed_branch {
@@ -293,7 +292,7 @@ pub async fn spawn_session(
     )
     .await;
     let fenced_spawn = fenced && allowed.is_none();
-    let rehomed_from = cairn_core::internal::fleet::residency::place_for_resident_process(
+    let rehomed_from = cairn_fleet::residency::place_for_resident_process(
         orch,
         &orch.db.local,
         &holder,
@@ -305,13 +304,13 @@ pub async fn spawn_session(
     .await?;
     let fence = match managed_branch.as_deref() {
         Some(branch) => {
-            let tip = cairn_core::internal::fleet::residency::resolve_logical_commit(
+            let tip = cairn_fleet::residency::resolve_logical_commit(
                 orch,
                 std::path::Path::new(&repo_path),
                 branch,
             )
             .await?;
-            let fence = cairn_core::internal::fleet::residency::acquire_job_residency(
+            let fence = cairn_fleet::residency::acquire_job_residency(
                 orch,
                 &orch.db.local,
                 job_id,
@@ -331,46 +330,39 @@ pub async fn spawn_session(
                     refusal.diagnostic
                 )
             })?;
-            cairn_core::internal::fleet::residency::refresh(orch, &fence, &tip).await?;
+            cairn_fleet::residency::refresh(orch, &fence, &tip).await?;
             fence
         }
         None => {
-            let owner_ref =
-                cairn_core::internal::fleet::residency::job_residence(&orch.db.local, job_id)
-                    .await
-                    .ok()
-                    .map(|residence| residence.owner_ref);
-            let mut request =
-                cairn_core::internal::fleet::residency::live_checkout_residency_request(
-                    job_id,
-                    project_id,
-                    &repo_path,
-                    owner_ref,
-                    wait_horizon_unix_ms,
-                )
-                .await?;
+            let owner_ref = cairn_fleet::residency::job_residence(&orch.db.local, job_id)
+                .await
+                .ok()
+                .map(|residence| residence.owner_ref);
+            let mut request = cairn_fleet::residency::live_checkout_residency_request(
+                job_id,
+                project_id,
+                &repo_path,
+                owner_ref,
+                wait_horizon_unix_ms,
+            )
+            .await?;
             request.executor = selector.cloned();
             request.explicit_executor_name = selector.and_then(|value| value.name.clone());
-            let fence =
-                cairn_core::internal::fleet::residency::acquire(orch, request, fenced_spawn)
-                    .await
-                    .map_err(|refusal| {
-                        format!(
-                            "Could not start {surface}: {}. Nothing was started.",
-                            refusal.diagnostic
-                        )
-                    })?;
-            let _ = cairn_core::internal::fleet::residency::renew(orch, &fence).await;
+            let fence = cairn_fleet::residency::acquire(orch, request, fenced_spawn)
+                .await
+                .map_err(|refusal| {
+                    format!(
+                        "Could not start {surface}: {}. Nothing was started.",
+                        refusal.diagnostic
+                    )
+                })?;
+            let _ = cairn_fleet::residency::renew(orch, &fence).await;
             fence
         }
     };
 
-    let machine = cairn_core::internal::fleet::residency::verify_resident_landing(
-        orch,
-        &fence.holder,
-        selector,
-        &surface,
-    )?;
+    let machine =
+        cairn_fleet::residency::verify_resident_landing(orch, &fence.holder, selector, &surface)?;
     let unfenced = cairn_core::internal::fleet::unfenced::on_landing(
         orch,
         fenced,
@@ -384,14 +376,14 @@ pub async fn spawn_session(
         process.sandbox_policy = None;
     }
     let unfenced_executor_id = unfenced.as_ref().map(|machine| machine.executor_id.clone());
-    let landing = cairn_core::internal::fleet::residency::ResidentLanding {
+    let landing = cairn_fleet::residency::ResidentLanding {
         machine,
         rehomed_from,
         unfenced,
     };
 
     let key = format!("repl:{slug}");
-    match cairn_core::internal::fleet::residency::route_resident_callbacks(
+    match cairn_fleet::residency::route_resident_callbacks(
         orch,
         &fence.holder,
         &key,
@@ -399,12 +391,12 @@ pub async fn spawn_session(
         run_context.map(|ctx| ctx.run_id.as_str()),
         std::mem::take(&mut process.env),
     ) {
-        Ok(cairn_core::internal::fleet::residency::RoutedResidentEnv { env, relay }) => {
+        Ok(cairn_fleet::residency::RoutedResidentEnv { env, relay }) => {
             process.env = env;
             process.relay = Some(relay);
         }
         Err(error) => {
-            let _ = cairn_core::internal::fleet::residency::release(orch, &fence).await;
+            let _ = cairn_fleet::residency::release(orch, &fence).await;
             return Err(format!(
                 "Could not start {surface}: {error}. Nothing was started."
             ));
@@ -441,11 +433,11 @@ pub async fn spawn_session(
         )
         .await;
     let ResidencyResult::State { cell } = started else {
-        let _ = cairn_core::internal::fleet::residency::release(orch, &fence).await;
+        let _ = cairn_fleet::residency::release(orch, &fence).await;
         return Err(format!("failed to start REPL: {started:?}"));
     };
     let Some(generation) = cell.occupancy.processes.get(&key).map(|p| p.generation) else {
-        let _ = cairn_core::internal::fleet::residency::stop(orch, &fence, &key).await;
+        let _ = cairn_fleet::residency::stop(orch, &fence, &key).await;
         return Err("REPL start returned no process generation".to_string());
     };
     started_generation.store(generation, Ordering::Release);
@@ -454,14 +446,14 @@ pub async fn spawn_session(
         match store::begin(&orch.db.local, job_id, project_ref, slug, interpreter, deps).await {
             Ok(record) => record,
             Err(error) => {
-                let _ = cairn_core::internal::fleet::residency::stop(orch, &fence, &key).await;
+                let _ = cairn_fleet::residency::stop(orch, &fence, &key).await;
                 return Err(format!("failed to record REPL '{slug}': {error}"));
             }
         };
     if let Err(error) =
         store::mark_unfenced(&orch.db.local, &record.id, unfenced_executor_id.as_deref()).await
     {
-        let _ = cairn_core::internal::fleet::residency::stop(orch, &fence, &key).await;
+        let _ = cairn_fleet::residency::stop(orch, &fence, &key).await;
         return Err(format!("failed to record REPL '{slug}': {error}"));
     }
     let start_seq = store::next_seq(&orch.db.local, &record.id)
@@ -497,10 +489,7 @@ pub async fn spawn_session(
             if !s.is_alive() {
                 break;
             }
-            if cairn_core::internal::fleet::residency::renew(&ro, &rf)
-                .await
-                .is_err()
-            {
+            if cairn_fleet::residency::renew(&ro, &rf).await.is_err() {
                 s.mark_dead();
                 break;
             }

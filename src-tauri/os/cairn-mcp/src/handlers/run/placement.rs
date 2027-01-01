@@ -4,7 +4,6 @@ use super::capture;
 use super::serve::settle_joined_batch;
 use cairn_common::executor_protocol::{CellRequest, ExecutorSelector, MutationPolicy, PinBasis};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::control::{Background, BatchFacts};
 use cairn_core::internal::runs::batches::output::run_envelope;
@@ -17,6 +16,7 @@ use cairn_core::internal::runs::batches::settlement::{
 };
 use cairn_core::internal::runs::batches::types::ResolvedRunBatch;
 use cairn_core::internal::runs::batches::{occupancy, BatchControl};
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use cairn_fleet::placement_record::WaitHorizon;
 use cairn_platform::stack::off_frame;
 use uuid::Uuid;

@@ -1,6 +1,6 @@
 use super::records::BatchResidence;
-use crate::fleet::CellOutcome;
 use crate::orchestrator::Orchestrator;
+use cairn_common::executor_protocol::CellOutcome;
 use cairn_common::executor_protocol::{ExecutorSelector, HomeShortfall, PinBasis};
 
 #[derive(Default)]
@@ -411,7 +411,7 @@ fn ran_on_text(
 ) -> String {
     let platform = os.map(|os| format!(" ({os})")).unwrap_or_default();
     let source = match node_default {
-        true => format!(" {}", crate::fleet::placement_default::NODE_DEFAULT_LABEL),
+        true => format!(" {}", cairn_fleet::placement_default::NODE_DEFAULT_LABEL),
         false => String::new(),
     };
     match detached_from.filter(|home| *home != name) {
@@ -460,7 +460,7 @@ async fn resident_processes(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Vec<String> {
-    crate::fleet::residency::job_live_processes(orch, db, job_id, true).await
+    cairn_fleet::residency::job_live_processes(orch, db, job_id, true).await
 }
 
 fn split_tree_refusal(selector: &ExecutorSelector, home: &HomeFacts) -> String {

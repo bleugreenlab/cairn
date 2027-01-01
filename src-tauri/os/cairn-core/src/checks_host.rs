@@ -12,7 +12,7 @@ use cairn_checks::lint_baseline::InTreeContract;
 use cairn_checks::main_cadence::restart_streaks::RestartStamp;
 use cairn_checks::main_cadence::{cadence_owner, CadenceSlots};
 use cairn_checks::outcome::CheckOutcome;
-use cairn_checks::run::batch::{CoalescedDelivery, PureVerdictBatchItem};
+use cairn_checks::run::batch::CoalescedDelivery;
 use cairn_common::executor_protocol::{
     CellRequest, ExecutorSelector, ProcessBatchItem, ProjectPlacementRequirements,
     WorkspaceCheckConfig,
@@ -26,6 +26,7 @@ use cairn_core_base::services::Services;
 use cairn_core_base::storage::check_lane_adoptions::Claim;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_domain::CheckResultIdentity;
+use cairn_fleet::check_declaration::PureVerdictBatchItem;
 use cairn_fleet::eligibility::PlacementScope;
 use cairn_fleet::execution_lifetime::{ExecutedRequest, PlacementStop};
 use cairn_fleet::occupancy::MachineOccupancy;
@@ -35,9 +36,6 @@ use crate::execution::checks::manual::capture_of;
 use crate::execution::checks::requests;
 use crate::execution::checks::CheckRunTarget;
 use crate::execution::main_incidents_store;
-use crate::fleet::{
-    DispatchFleetInternal as _, RequirementsFleetInternal as _, SelectionFleetInternal as _,
-};
 use crate::messages::reporters::MAIN_CADENCE;
 use crate::orchestrator::Orchestrator;
 use cairn_checks::run::batch::{CheckAdoptionRecordingPlan, CheckConsumer, CheckProducer};
@@ -47,6 +45,9 @@ use cairn_checks::run::execute::{
 use cairn_checks::run::result::ManualConfiguredCheckResult;
 use cairn_checks::run::snapshot::CheckContractSnapshot;
 use cairn_core_base::project_source_context::ProjectSourceContext;
+use cairn_fleet::handle::{
+    DispatchFleetInternal as _, RequirementsFleetInternal as _, SelectionFleetInternal as _,
+};
 
 impl Orchestrator {
     pub fn checks_host(&self) -> Host {

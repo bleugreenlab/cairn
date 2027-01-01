@@ -3488,8 +3488,8 @@ mod claude_and_owned_completion {
         use cairn_common::security::StderrTail;
         use cairn_core::internal::backends::claude::ClaudeBackend;
         use cairn_core::internal::backends::workflow::{finalize_workflow_run, ScriptExit};
-        use cairn_core::internal::fleet::ColocatedFleetExt as _;
         use cairn_core::internal::orchestrator::lifecycle::runner_stop::RUNNER_STOP_WAIT;
+        use cairn_fleet::handle::ColocatedFleetExt as _;
         use cairn_session::backends::claude::StderrWatch;
         use std::time::{Duration, Instant};
 

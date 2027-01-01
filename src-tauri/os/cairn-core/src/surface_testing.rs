@@ -15,7 +15,6 @@ use crate::inference_port::{InferencePort, SavedProfile};
 use crate::merge_requests::port::{PrOpened, PrPort};
 use crate::models::{ActionRun, PrCache};
 use crate::models::{BranchTarget, Continuity};
-use crate::orchestrator::inference_records::Heads;
 use crate::orchestrator::Orchestrator;
 use crate::publication_port::{PublicationPort, StartRequest};
 use crate::resource_support::testing::ResourceTripwire;
@@ -36,6 +35,7 @@ use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::requests::SettlementOutcome;
+use cairn_fleet::models::{records::Heads, DeploymentControl};
 use cairn_inference::control::Request;
 use cairn_inference::DeploymentId;
 
@@ -270,6 +270,12 @@ impl InferencePort for InferenceTripwire {
         Box::pin(async {})
     }
 
+    fn control(&self) -> &dyn DeploymentControl {
+        self
+    }
+}
+
+impl DeploymentControl for InferenceTripwire {
     fn request<'a>(
         &'a self,
         _: &'a LocalDb,
@@ -604,6 +610,11 @@ impl PrPort for OutsideResolutionReads {
             .push((project_id.to_string(), branch.to_string()));
         Box::pin(async {})
     }
+}
+
+pub async fn sparks_db(name: &str) -> cairn_core_base::storage::LocalDb {
+    crate::security::secret_store::open_for_test();
+    cairn_fleet::models::records::testing::seeded_sparks_db(name).await
 }
 
 #[cfg(test)]

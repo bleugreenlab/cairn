@@ -9,8 +9,8 @@ use serde::Serialize;
 
 use crate::inference_generate::{self as generate, FitAnswer};
 use crate::inference_models::Hub;
-use cairn_core::internal::orchestrator::inference::load_inventory;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::models::inventory::load_inventory;
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -60,7 +60,7 @@ pub(crate) fn preferred<'a>(
     files: &RepoFiles,
     hardware: &PoolHw,
 ) -> Option<&'a FitAnswer> {
-    let pins = cairn_core::internal::orchestrator::inference_pins::current();
+    let pins = cairn_inference::engine_pins::current();
     let serving = fit::templates_for(pins.templates(), hardware).unwrap_or_default();
     answers
         .iter()

@@ -3,8 +3,8 @@ mod ledger;
 mod live;
 mod measurement;
 
-use cairn_core::internal::orchestrator::inference_records;
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records as inference_records;
+use cairn_fleet::models::records::{
     load_states, load_verification, load_verifications, Gate, VerificationRow,
 };
 use std::future::Future;
@@ -19,11 +19,10 @@ use cairn_inference::{
     Inventory, MachineName, Network, ProfileOrigin, RecordSource, Server,
 };
 
-use cairn_core::internal::fleet::models::store::load_pins;
-use cairn_core::internal::orchestrator::inference::{
-    load_inventory, write_inventory, Authoring, Removals,
-};
+use cairn_core::internal::orchestrator::inference::{write_inventory, Authoring, Removals};
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::store::load_pins;
 use cairn_fleet::pools::{Pool, PoolKey};
 
 pub use claims::begin;
@@ -564,7 +563,7 @@ pub async fn may_cancel(db: &LocalDb, row: &VerificationRow, actor: &str) -> Res
         return Ok(true);
     }
     if let Some(generation) = row.generation_id.as_deref() {
-        if cairn_core::internal::orchestrator::inference_records::get_generation(db, generation)
+        if cairn_fleet::models::records::get_generation(db, generation)
             .await?
             .is_some_and(|generation| generation.node_uri == actor)
         {

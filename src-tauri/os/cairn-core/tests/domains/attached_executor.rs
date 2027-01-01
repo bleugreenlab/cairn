@@ -2,12 +2,12 @@ use cairn_common::executor_protocol::{ExecutorMessage, ResidencyRuntimeConfig};
 
 use cairn_core_base::db::DbState;
 
-use cairn_core::internal::fleet::{DispatchFleetExt, ListenerFleetExt};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_exec::blocking::offload;
 use cairn_exec::{ExecutorRuntime, Fleet as ExecutorPool};
+use cairn_fleet::handle::{DispatchFleetExt, ListenerFleetExt};
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -46,7 +46,7 @@ pub async fn unattached_orchestrator() -> (Orchestrator, tempfile::TempDir) {
     (orch, config)
 }
 pub async fn attach_executor_runtime(orch: &Orchestrator, home: PathBuf) -> u64 {
-    const EXECUTOR_ID: &str = cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;
+    const EXECUTOR_ID: &str = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
     let fleet = orch.fleet.clone();
     let generation = Arc::new(AtomicU64::new(0));
     let (snapshot_fleet, snapshot_generation) = (fleet.clone(), generation.clone());

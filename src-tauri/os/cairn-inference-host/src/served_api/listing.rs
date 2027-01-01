@@ -6,8 +6,8 @@ use cairn_models::interface::Catalog;
 use cairn_models::types::catalog::{Modalities, Modality};
 use serde_json::{json, Value};
 
-use cairn_core::internal::fleet::models::DeploymentUse;
 use cairn_core::internal::orchestrator::served_api::{relays_to, LOCAL_PROVIDER};
+use cairn_fleet::models::DeploymentUse;
 
 pub fn compose(
     served: &[ServedModel],

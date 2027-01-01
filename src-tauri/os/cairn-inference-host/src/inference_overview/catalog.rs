@@ -12,8 +12,8 @@ use super::{
     ModelFacts, ModelProfile, ProfileFit, RunningConfig, RunningDetail, RunningModel, RunningState,
     UnloadIdle,
 };
-use cairn_core::internal::fleet::models::settings::SettingOrigin;
-use cairn_core::internal::fleet::models::PoolView;
+use cairn_fleet::models::settings::SettingOrigin;
+use cairn_fleet::models::PoolView;
 
 impl Sources<'_> {
     pub(super) fn model_blocked(&self, group: &ModelGroup<'_>) -> Option<String> {

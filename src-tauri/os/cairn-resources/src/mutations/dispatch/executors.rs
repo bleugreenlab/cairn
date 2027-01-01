@@ -1,11 +1,12 @@
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::fleet::management;
-use cairn_core::internal::fleet::management::node::{self, NodeAuthority, NodeOptions};
-#[cfg(test)]
-use cairn_core::internal::fleet::ListenerFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+#[cfg(test)]
+use cairn_fleet::handle::ListenerFleetExt as _;
+use cairn_fleet::management;
+use cairn_fleet::management::node::{self, NodeAuthority};
+use cairn_fleet::node_provision::NodeOptions;
 use cairn_uri::CairnResource;
 
 // WHY: host, identity, paths, tunnel and project membership have no safe reconnect
@@ -928,7 +929,7 @@ mod rename_tests {
             &self,
             _: &str,
             _: bool,
-            _: &management::RemovalApplication,
+            _: &cairn_config::drain::RemovalApplication,
         ) -> Result<RemoteExecutorMutationResult, String> {
             unreachable!("rename must not remove a machine")
         }
@@ -966,7 +967,7 @@ mod rename_tests {
             _: &str,
             _: &NodeOptions,
             _: bool,
-        ) -> Result<node::NodeCheck, String> {
+        ) -> Result<cairn_fleet::node_provision::NodeCheck, String> {
             unreachable!("rename must not check a node")
         }
 
@@ -1500,7 +1501,7 @@ mod node_profile_door_tests {
             &self,
             _: &str,
             _: bool,
-            _: &management::RemovalApplication,
+            _: &cairn_config::drain::RemovalApplication,
         ) -> Result<RemoteExecutorMutationResult, String> {
             unreachable!("a node patch must not remove")
         }
@@ -1512,12 +1513,12 @@ mod node_profile_door_tests {
             _: &str,
             options: &NodeOptions,
             as_root: bool,
-        ) -> Result<node::NodeCheck, String> {
+        ) -> Result<cairn_fleet::node_provision::NodeCheck, String> {
             self.0
                 .lock()
                 .unwrap()
                 .push(format!("check root={as_root} admin={:?}", options.admin));
-            Ok(node::NodeCheck {
+            Ok(cairn_fleet::node_provision::NodeCheck {
                 settled: false,
                 changes: vec!["create the command account".into()],
                 route_refusal: None,
@@ -1766,7 +1767,7 @@ mod enrollment_door_tests {
             &self,
             _: &str,
             _: bool,
-            _: &management::RemovalApplication,
+            _: &cairn_config::drain::RemovalApplication,
         ) -> Result<RemoteExecutorMutationResult, String> {
             unreachable!("an enrollment must not remove")
         }
@@ -1778,7 +1779,7 @@ mod enrollment_door_tests {
             _: &str,
             _: &NodeOptions,
             _: bool,
-        ) -> Result<node::NodeCheck, String> {
+        ) -> Result<cairn_fleet::node_provision::NodeCheck, String> {
             unreachable!("an enrollment must not check a node")
         }
         async fn provision_node(

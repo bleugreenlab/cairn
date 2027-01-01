@@ -1,8 +1,8 @@
-use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::runs::batches::detached::testing::*;
 use cairn_core::runs::batches::detached::*;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::TestingFleetExt as _;
 use cairn_workflow::advancement::recompute::INLINE_CAPTURE;
 
 #[tokio::test(flavor = "current_thread")]

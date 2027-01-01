@@ -1,9 +1,7 @@
 use cairn_common::executor_protocol::StartStep;
-use cairn_core::internal::fleet::models;
-use cairn_core::internal::fleet::models::requests::RequestState;
-use cairn_core::internal::orchestrator::inference_records::{
-    GenerationRow, VerificationRow, RUNNING, VERIFIED,
-};
+use cairn_fleet::models;
+use cairn_fleet::models::records::{GenerationRow, VerificationRow, RUNNING, VERIFIED};
+use cairn_fleet::models::requests::RequestState;
 use cairn_fleet::pools::PoolKey;
 use cairn_inference::control::Phase;
 use cairn_inference::DeploymentId;

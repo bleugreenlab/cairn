@@ -11,7 +11,7 @@ use cairn_common::executor_protocol::{
     StorageWithheld, StorageWithheldReason,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
-use cairn_core::internal::fleet::LeasesFleetExt as _;
+use cairn_fleet::handle::LeasesFleetExt as _;
 use cairn_fleet::rollout_runtime::{duration_ms, hold_remaining};
 
 pub(crate) fn render_lease_line(
@@ -103,7 +103,7 @@ pub(crate) fn render_lease_json(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     name: &str,
 ) -> Result<String, String> {
-    let (executor_id, _) = cairn_core::internal::fleet::leases::machine_of(orch, name)?;
+    let (executor_id, _) = cairn_fleet::management::machine_of(orch, name)?;
     let value = match orch.fleet.active_lease(&executor_id) {
         None => serde_json::json!({ "leased": false }),
         Some(view) => {
@@ -148,9 +148,8 @@ pub(crate) async fn render_lease(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     name: &str,
 ) -> Result<String, String> {
-    use cairn_core::internal::fleet::leases;
     use std::fmt::Write as _;
-    let (executor_id, machine) = leases::machine_of(orch, name)?;
+    let (executor_id, machine) = cairn_fleet::management::machine_of(orch, name)?;
     let mut out = format!("# Machine lease on {machine}\n\n");
     let Some(view) = orch.fleet.active_lease(&executor_id) else {
         let _ = writeln!(
@@ -265,7 +264,7 @@ pub(crate) async fn render_lease(
         clock(lease.expires_at_ms),
         cairn_common::executor_protocol::describe_remaining(view.expires_at_ms())
     );
-    let still = leases::unquiet(orch, &view).await?;
+    let still = cairn_core::internal::fleet::leases::unquiet(orch, &view).await?;
     if still.is_empty() {
         out.push_str("- other work in flight: none\n");
     } else {
@@ -274,7 +273,7 @@ pub(crate) async fn render_lease(
             let _ = writeln!(out, "  - {line}");
         }
     }
-    if let Ok(models) = cairn_core::internal::fleet::models::view(orch).await {
+    if let Ok(models) = cairn_fleet::models::view(orch).await {
         let evicted: Vec<String> = models
             .departures
             .iter()
@@ -282,7 +281,7 @@ pub(crate) async fn render_lease(
                 departure.at >= lease.acquired_at_ms
                     && matches!(
                         &departure.why,
-                        cairn_core::internal::fleet::models::Left::MachineLeased { machines }
+                        cairn_fleet::models::Left::MachineLeased { machines }
                             if machines.iter().any(|m| m == &machine)
                     )
             })
@@ -314,7 +313,7 @@ pub(crate) use attribution::running_attributions;
 use attribution::RunningAttributions;
 
 pub(crate) fn render_blocked_questions(
-    blocked: &[cairn_core::internal::fleet::BlockedQuestion],
+    blocked: &[cairn_fleet::purpose::BlockedQuestion],
     journal_error: Option<&str>,
 ) -> String {
     if blocked.is_empty() && journal_error.is_none() {
@@ -488,7 +487,7 @@ use cairn_common::executor_protocol::ProjectCapability;
 use cairn_common::executor_protocol::{
     DiskWriteArm, ExecutorRuntimePolicy, HostHealth, Interconnect, StallGauge,
 };
-use cairn_core::internal::fleet::management::{EnrollmentCleanup, EnrollmentOperation};
+use cairn_fleet::management::{EnrollmentCleanup, EnrollmentOperation};
 use cairn_fleet::pools::{derive_pools, FAST_LINK_FLOOR_GBPS};
 
 fn runner_restart_section(exit: Option<&AbnormalExit>, captured_at_unix_ms: u64) -> String {
@@ -2067,8 +2066,8 @@ fn render_planning_memory(budget: Option<u64>) -> String {
             "advertised {} bytes ({}); single-request ceiling {} bytes ({}) = 75% of advertised budget",
             budget,
             bytes(budget),
-            cairn_core::internal::fleet::memory_reservation_cap(budget),
-            bytes(cairn_core::internal::fleet::memory_reservation_cap(budget)),
+            cairn_common::executor_protocol::memory_reservation_cap(budget),
+            bytes(cairn_common::executor_protocol::memory_reservation_cap(budget)),
         ),
         None => "unreported advertised budget; planning ceiling unknown".into(),
     };
@@ -2082,7 +2081,7 @@ pub(crate) fn render_executor(executor: &ExecutorInspection) -> String {
     render_executor_with_kills(
         executor,
         None,
-        &cairn_core::internal::fleet::Fleet::default(),
+        &cairn_fleet::Fleet::default(),
         &[],
         &RunningAttributions::default(),
     )
@@ -2141,7 +2140,7 @@ pub(crate) struct ProjectRustPin {
 pub(crate) fn render_executor_with_kills(
     executor: &ExecutorInspection,
     recorded_kills: Option<&RecordedKills>,
-    fleet: &cairn_core::internal::fleet::Fleet,
+    fleet: &cairn_fleet::Fleet,
     rust_pins: &[ProjectRustPin],
     attributions: &RunningAttributions,
 ) -> String {
@@ -5089,10 +5088,10 @@ pub(crate) fn render_queued_account(
             age(executor
                 .captured_at_unix_ms
                 .saturating_sub(decline.at_unix_ms)),
-            cairn_checks::render::describe_decline(decline)
+            cairn_fleet::placement_account::describe_decline(decline)
         )),
         None => match placement.as_ref().and_then(|account| {
-            cairn_checks::render::describe_machine_standing(account, &executor.name)
+            cairn_fleet::placement_account::describe_machine_standing(account, &executor.name)
         }) {
             Some(standing) => out.push_str(&format!(
                 "- {} has not refused it; where it stands here: {standing}\n",
@@ -5103,10 +5102,14 @@ pub(crate) fn render_queued_account(
     }
     out.push_str(&format!(
         "- What holds it: {}\n",
-        cairn_checks::render::describe_queued_hold(declines, placement.as_ref(), turn.as_ref())
-            .unwrap_or_else(|| {
-                "nothing yet: no machine has refused it and no placement pass has run".into()
-            })
+        cairn_fleet::placement_account::describe_queued_hold(
+            declines,
+            placement.as_ref(),
+            turn.as_ref()
+        )
+        .unwrap_or_else(|| {
+            "nothing yet: no machine has refused it and no placement pass has run".into()
+        })
     ));
     out
 }
@@ -7012,7 +7015,7 @@ pub(crate) async fn recorded_suite_kills(
     use cairn_core_base::storage::RowExt;
 
     let [executor_class, os, arch, toolchain_fingerprint] =
-        cairn_core::internal::fleet::evidence_context(executor);
+        cairn_fleet::health_snapshot::evidence_context(executor);
     let since = now_unix_ms.saturating_sub(RECORDED_KILLS_WINDOW_MS);
     let rows = db
         .query_all(
@@ -7675,7 +7678,7 @@ fn render_running_now(
     occupancy: &cairn_common::executor_protocol::FleetSnapshot,
     gap: Option<cairn_common::wire_vocabulary::MeasurementGap>,
     now: u64,
-    fleet: &cairn_core::internal::fleet::Fleet,
+    fleet: &cairn_fleet::Fleet,
 ) -> String {
     render_running_now_with_attribution(occupancy, gap, now, fleet, &RunningAttributions::default())
 }
@@ -7684,7 +7687,7 @@ fn render_running_now_with_attribution(
     occupancy: &cairn_common::executor_protocol::FleetSnapshot,
     gap: Option<cairn_common::wire_vocabulary::MeasurementGap>,
     now: u64,
-    fleet: &cairn_core::internal::fleet::Fleet,
+    fleet: &cairn_fleet::Fleet,
     attributions: &RunningAttributions,
 ) -> String {
     let residents: Vec<_> = occupancy
@@ -9887,14 +9890,14 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod blocked_question_tests {
     use super::render_blocked_questions;
-    use cairn_core::internal::fleet::purpose::{
+    use cairn_fleet::purpose::PurposeKey;
+    use cairn_fleet::purpose::{
         Confirmation, DebtPlacement, DebtRowState, ItemPhase, PurposeDebtRow, RetirementCause,
     };
-    use cairn_fleet::purpose::PurposeKey;
 
     #[test]
     fn blocked_questions_name_unplaced_and_reloaded_debts() {
-        let fleet = cairn_core::internal::fleet::Fleet::default();
+        let fleet = cairn_fleet::Fleet::<()>::default();
         let unplaced = PurposeKey::main_cadence("p", "rust-tests", "linux");
         fleet.admit_purpose_for_test(&unplaced, &("queued".into(), "q".into()), 10);
         fleet.admit_purpose_for_test(&unplaced, &("newer".into(), "n".into()), 20);
@@ -11478,7 +11481,7 @@ pub(crate) mod tests {
         let hosts =
             std::collections::HashMap::from([("cairn-publish".to_string(), "fedora".to_string())]);
         let listing = |attached: &[ExecutorInspection], enrolled: &[EnrolledRemote]| {
-            let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+            let publishers = cairn_fleet::publishers::fleet_publishers(
                 attached.iter().map(|executor| &executor.health),
                 enrolled,
                 &hosts,
@@ -11566,7 +11569,7 @@ pub(crate) mod tests {
             ("cairn-publish".to_string(), "fedora".to_string()),
             ("cairn-release".to_string(), "fedora".to_string()),
         ]);
-        let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+        let publishers = cairn_fleet::publishers::fleet_publishers(
             attached.iter().map(|executor| &executor.health),
             &[],
             &hosts,
@@ -11633,7 +11636,7 @@ pub(crate) mod tests {
             "cairn-release".to_string(),
             "cairn-publish".to_string(),
         )]);
-        let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+        let publishers = cairn_fleet::publishers::fleet_publishers(
             attached.iter().map(|executor| &executor.health),
             &[],
             &hosts,
@@ -12843,7 +12846,7 @@ pub(crate) mod tests {
         const NOW: u64 = 30 * 24 * HOUR;
         let db = cairn_core_base::storage::migrated_test_db("executors_recorded_kills.db").await;
         let executor = inspection("bbs", false);
-        let here = cairn_core::internal::fleet::evidence_context(&executor);
+        let here = cairn_fleet::health_snapshot::evidence_context(&executor);
         let unit = r#"{"pid":7,"victimResidentBytes":17500000000,"killedAtUnixMs":1,"boundBytes":49660000000,"cause":"executorCgroup"}"#;
         let unknown = r#"{"pid":8,"victimResidentBytes":null,"killedAtUnixMs":2,"boundBytes":null,"cause":"unknown"}"#;
         let other_class = "other-device:other-executor".to_string();
@@ -13674,7 +13677,7 @@ mod running_now_tests {
         let rendered = super::render_executor_with_kills(
             &executor,
             None,
-            &cairn_core::internal::fleet::Fleet::default(),
+            &cairn_fleet::Fleet::default(),
             &[],
             &attributions,
         );
@@ -13705,7 +13708,7 @@ mod running_now_tests {
             &snapshot,
             None,
             60_000,
-            &cairn_core::internal::fleet::Fleet::default(),
+            &cairn_fleet::Fleet::default(),
             &attributions,
         );
         assert!(!rendered
@@ -13759,12 +13762,7 @@ mod running_now_tests {
             }],
             ..FleetSnapshot::default()
         };
-        let rendered = render_running_now(
-            &snapshot,
-            None,
-            60_000,
-            &cairn_core::internal::fleet::Fleet::default(),
-        );
+        let rendered = render_running_now(&snapshot, None, 60_000, &cairn_fleet::Fleet::default());
         assert!(
             rendered.contains(
                 "- slot-7: `bun run check:rust` (request e891a0ee): finishing: node scratch write-back for "
@@ -13797,12 +13795,7 @@ mod running_now_tests {
             windows_quiet_tree: None,
             scheduling: None,
         });
-        let rendered = render_running_now(
-            &snapshot,
-            None,
-            60_000,
-            &cairn_core::internal::fleet::Fleet::default(),
-        );
+        let rendered = render_running_now(&snapshot, None, 60_000, &cairn_fleet::Fleet::default());
         assert!(
             rendered.contains(
                 "- computer.cairn.rebuild, pid 4242 (adopted, not a cell): `rebuild build: bun run tauri build --bundles app` [releaseBuild] (attempt attempt-9, started"

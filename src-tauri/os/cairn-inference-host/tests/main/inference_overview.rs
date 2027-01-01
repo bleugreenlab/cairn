@@ -1,13 +1,13 @@
 use cairn_common::executor_protocol::{StartProgress, StartStep};
 use cairn_common::wire_vocabulary::Measurement;
-use cairn_core::internal::fleet::models::requests::{Request, RequestState};
-use cairn_core::internal::fleet::models::rules::{Pin, Why};
-use cairn_core::internal::fleet::models::settings::{EffectiveSettings, MeasuredLoad};
-use cairn_core::internal::fleet::models::{DeploymentPlacement, RequestView, ResidentView};
-use cairn_core::internal::fleet::models::{ModelsView, PoolView};
 use cairn_core::internal::orchestrator::inference::Refusal;
-use cairn_core::internal::orchestrator::inference_records::VerificationRow;
+use cairn_fleet::models::records::VerificationRow;
+use cairn_fleet::models::requests::{Request, RequestState};
+use cairn_fleet::models::rules::{Pin, Why};
 use cairn_fleet::models::settings::LoadRow;
+use cairn_fleet::models::settings::{EffectiveSettings, MeasuredLoad};
+use cairn_fleet::models::{DeploymentPlacement, RequestView, ResidentView};
+use cairn_fleet::models::{ModelsView, PoolView};
 use cairn_fleet::pools::PoolKey;
 use cairn_fleet::pools::PoolMember;
 use cairn_inference::control::Phase;
@@ -1098,7 +1098,7 @@ fn a_profile_edited_since_it_was_verified_says_so_and_loads_by_verifying_first()
         });
     world.models.deployments.push(placed(VERIFY, EMBED, SPARKS));
     let mut passed = verification(GGUF, SPARKS, "passed");
-    passed.profile_digest = cairn_core::internal::orchestrator::inference_records::digest(
+    passed.profile_digest = cairn_fleet::models::records::digest(
         &world.inventory.profiles[&InferenceProfileId::from(GGUF)],
     );
     let observe = |world: &mut World, rows: Vec<VerificationRow>| {

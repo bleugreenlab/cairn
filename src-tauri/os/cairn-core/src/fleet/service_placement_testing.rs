@@ -1,9 +1,9 @@
-use crate::fleet::*;
 use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::{
     ExecutorSelector, OwnerDeathPolicy, ResidencyFence, ResidencyFootprint,
     ResidentProcessEventKind, ResidentProcessStatus, ResidentProcessStream,
 };
+use cairn_fleet::handle::*;
 use cairn_fleet::service_placement::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -206,7 +206,7 @@ pub(crate) mod tests {
         let (lease, mut watch) = placed_watch(&orch).await;
         let discarded = lease.fence_for_test();
 
-        super::super::residency::release(&orch, &discarded)
+        cairn_fleet::residency::release(&orch, &discarded)
             .await
             .expect("the placed residency must release");
         lease.mark_executor_offline_for_test();
@@ -267,7 +267,7 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn a_lease_parked_on_its_named_machine_reports_the_loss_once_past_the_grace() {
-        const LOCAL: &str = super::super::COLOCATED_EXECUTOR_ID;
+        const LOCAL: &str = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
         let (orch, _config, link) = attached_orchestrator_with_link().await;
         let lease = acquire_service_lease(
             orch.residency_ports().clone(),
@@ -293,8 +293,10 @@ pub(crate) mod tests {
             tokio::time::timeout(quiet, lost.changed()).await.is_err(),
             "a machine inside the grace is only away"
         );
-        orch.fleet
-            .stage_link_absent(LOCAL, super::super::ENVIRONMENT_LEASE_GRACE_MS + 1);
+        orch.fleet.stage_link_absent(
+            LOCAL,
+            cairn_fleet::eligibility::ENVIRONMENT_LEASE_GRACE_MS + 1,
+        );
         tokio::time::timeout(Duration::from_secs(5), lost.changed())
             .await
             .expect("a machine past the grace is reported while recovery waits")
@@ -314,7 +316,7 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn an_unnamed_lease_on_a_lost_machine_reports_the_loss_and_recovers_home() {
-        const LOCAL: &str = super::super::COLOCATED_EXECUTOR_ID;
+        const LOCAL: &str = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
         let (orch, _config) = attached_orchestrator().await;
         let lease = acquire_service_lease(
             orch.residency_ports().clone(),
@@ -351,15 +353,17 @@ pub(crate) mod tests {
                     .expect("the placed route");
                 routes.insert(
                     ("pi1".to_string(), holder.storage_key()),
-                    super::super::ResidencyRoute {
+                    cairn_fleet::residency_store::ResidencyRoute {
                         executor_id: "pi1".into(),
                         ..route
                     },
                 );
             })
             .unwrap();
-        orch.fleet
-            .stage_link_absent("pi1", super::super::ENVIRONMENT_LEASE_GRACE_MS + 1);
+        orch.fleet.stage_link_absent(
+            "pi1",
+            cairn_fleet::eligibility::ENVIRONMENT_LEASE_GRACE_MS + 1,
+        );
         lease.mark_executor_offline_for_test();
 
         lease
@@ -410,7 +414,7 @@ pub(crate) mod tests {
 
         assert!(
             orch.fleet
-                .disconnect_advertised_executor(super::super::COLOCATED_EXECUTOR_ID, link),
+                .disconnect_advertised_executor(cairn_config::fleet::COLOCATED_EXECUTOR_ID, link),
             "the test link must be disconnectable at the generation it attached with"
         );
         lease.mark_executor_offline_for_test();
@@ -457,7 +461,7 @@ pub(crate) mod tests {
         (orch, config, link)
     }
     pub async fn attach_executor_runtime(orch: &Orchestrator, home: PathBuf) -> u64 {
-        const EXECUTOR_ID: &str = super::super::COLOCATED_EXECUTOR_ID;
+        const EXECUTOR_ID: &str = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
         let fleet = orch.fleet.clone();
         let generation = Arc::new(AtomicU64::new(0));
         let (snapshot_fleet, snapshot_generation) = (fleet.clone(), generation.clone());

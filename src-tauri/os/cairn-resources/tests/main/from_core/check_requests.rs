@@ -1,12 +1,12 @@
 use cairn_core::internal::execution::checks::requests::testing::*;
 use cairn_core::internal::execution::checks::requests::*;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::AssignmentsFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::CoreFleetExt as _;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::AssignmentsFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_fleet::handle::CoreFleetExt as _;
+use cairn_fleet::handle::DispatchFleetExt as _;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_and_settle_store_the_requesters_queue_activity() {
@@ -206,7 +206,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
                     }
                 };
                 fleet.handle_executor_message(
-                    cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                    cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                     generation,
                     ExecutorMessage::Claim { entry_id },
                 );
@@ -223,7 +223,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
                 };
                 let outcome = passed_batch(&request, &batch.items[0].header, generation);
                 fleet.handle_executor_message(
-                    cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                    cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                     generation,
                     ExecutorMessage::Result {
                         request_id: request.request_id.clone(),
@@ -581,7 +581,7 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
             let (placed_tx, mut placed) = tokio::sync::mpsc::unbounded_channel();
             let executor = cairn_common::task::spawn(async move {
                 use cairn_common::executor_protocol::ExecutorMessage;
-                use cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;
+                use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
                 let mut deferred = std::collections::HashMap::new();
                 while let Some(message) = machine.recv().await {
                     match message {

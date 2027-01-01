@@ -35,7 +35,8 @@ use crate::lint_baseline::InTreeContract;
 use crate::main_cadence::restart_streaks::RestartStamp;
 use crate::main_cadence::{CadenceSlots, PassContext};
 use crate::outcome::CheckOutcome;
-use crate::run::batch::{CoalescedDelivery, PureVerdictBatchItem};
+use crate::run::batch::CoalescedDelivery;
+use cairn_fleet::check_declaration::PureVerdictBatchItem;
 
 // WHY: a trait object, never a type parameter. Generic cadence functions would be compiled again
 // inside cairn-core, whose compile memory this crate exists to keep down.

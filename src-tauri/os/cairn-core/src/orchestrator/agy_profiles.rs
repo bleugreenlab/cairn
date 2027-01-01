@@ -737,7 +737,7 @@ impl Orchestrator {
     }
 
     fn command_account(&self) -> CommandAccount {
-        use crate::fleet::CoreFleetInternal2;
+        use cairn_fleet::handle::CoreFleetInternal2;
 
         // WHY: the supervised executor runs as this process's account even while its link is down.
         if self.fleet.colocated_substrate().is_some() {

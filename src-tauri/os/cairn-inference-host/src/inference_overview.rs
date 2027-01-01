@@ -2,8 +2,8 @@ mod catalog;
 mod sources;
 mod views;
 
-use cairn_core::internal::orchestrator::inference_records;
-use cairn_core::internal::orchestrator::inference_records::VerificationRow;
+use cairn_fleet::models::records as inference_records;
+use cairn_fleet::models::records::VerificationRow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_inference::{
@@ -13,9 +13,9 @@ use cairn_inference::{
 use serde::Serialize;
 
 use crate::inference_control::{self};
-use cairn_core::internal::fleet::models::{self, PinTarget};
 use cairn_core::internal::orchestrator::inference::{Refusal, WriteError};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_fleet::models::{self, PinTarget};
 use cairn_fleet::pools::PoolKey;
 
 pub(crate) use sources::server_label;
@@ -51,21 +51,20 @@ async fn with_sources<T>(
         .collect();
     let engines = crate::inference_metrics::summaries();
     let measures = cairn_core::internal::orchestrator::inference_route::measures();
-    let records = cairn_core::internal::orchestrator::inference::load_inventory(db).await?;
+    let records = cairn_fleet::models::inventory::load_inventory(db).await?;
     let (verifications, stale) = current_verifications(
-        cairn_core::internal::orchestrator::inference_records::load_verifications(db).await?,
+        cairn_fleet::models::records::load_verifications(db).await?,
         &records,
     );
-    let gate = cairn_core::internal::orchestrator::inference_records::Gate::load(db).await?;
+    let gate = cairn_fleet::models::records::Gate::load(db).await?;
     let unpromoted = gate.unpromoted_profiles(&records);
     let regenerable = gate.regenerable_profiles(&records);
-    let pins = cairn_core::internal::orchestrator::inference_pins::current();
-    let candidates: BTreeSet<String> =
-        cairn_core::internal::orchestrator::inference_records::load_moves(db)
-            .await?
-            .into_iter()
-            .map(|m| m.candidate)
-            .collect();
+    let pins = cairn_inference::engine_pins::current();
+    let candidates: BTreeSet<String> = cairn_fleet::models::records::load_moves(db)
+        .await?
+        .into_iter()
+        .map(|m| m.candidate)
+        .collect();
     let reverify: BTreeMap<String, crate::inference_reverify::ReverifyOffer> = records
         .profiles
         .values()

@@ -57,7 +57,7 @@ pub(super) async fn dispatch(
                 .and_then(|payload| payload.get("executor"))
             {
                 Some(value) => Some(
-                    cairn_core::internal::fleet::residency::parse_resident_selector(value)
+                    cairn_fleet::residency::parse_resident_selector(value)
                         .map_err(|error| build_failure(index, item, error))?,
                 ),
                 None => None,
@@ -164,14 +164,11 @@ async fn create_repl(
         Some(_) => None,
         None => {
             let db = orch.db.for_project(project).await;
-            cairn_core::internal::fleet::placement_default::for_job(&db, &ctx.job_id).await
+            cairn_fleet::placement_default::for_job(&db, &ctx.job_id).await
         }
     };
     let (selector, node_default) =
-        cairn_core::internal::fleet::placement_default::resident_selector(
-            selector.cloned(),
-            || job_default,
-        );
+        cairn_fleet::placement_default::resident_selector(selector.cloned(), || job_default);
     let opened = cairn_mcp::repl_host::open_repl(
         orch,
         &ctx.job_id,
@@ -185,7 +182,7 @@ async fn create_repl(
     )
     .await
     .map(|opened| opened.summary());
-    cairn_core::internal::fleet::placement_default::resident_outcome(node_default.as_ref(), opened)
+    cairn_fleet::placement_default::resident_outcome(node_default.as_ref(), opened)
 }
 
 async fn delete_repl(

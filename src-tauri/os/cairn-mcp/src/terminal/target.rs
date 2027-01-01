@@ -3,13 +3,13 @@ use cairn_common::executor_protocol::{
     ResidencyResult,
 };
 use cairn_core::execution::terminal_refs::TerminalOwner;
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::batches::sandbox_policy::{
     decide_resident_confinement, ConfinementDecision, RunCheckout,
 };
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use cairn_uri::CairnResource;
 
 use super::recovery::RestartPolicy;
@@ -152,7 +152,7 @@ pub(super) async fn materialize_terminal_lease(
 ) -> Result<
     (
         TerminalResourceTarget,
-        cairn_core::internal::fleet::residency::ResidentLanding,
+        cairn_fleet::residency::ResidentLanding,
     ),
     String,
 > {
@@ -174,7 +174,7 @@ pub(super) async fn materialize_terminal_lease(
     .await;
     let fenced_spawn = fenced && allowed.is_none();
     let surface = format!("terminal `{}`", target.slug);
-    let rehomed_from = cairn_core::internal::fleet::residency::place_for_resident_process(
+    let rehomed_from = cairn_fleet::residency::place_for_resident_process(
         orch,
         &orch.db.local,
         &holder,
@@ -190,13 +190,11 @@ pub(super) async fn materialize_terminal_lease(
     // commit, so the live tip is captured first for the refresh gate.
     let resolved_tip = request.initial_base_commit.clone();
     let job_terminal = target.branch.is_some();
-    let result =
-        cairn_core::internal::fleet::residency::acquire_terminal_home(orch, request, fenced_spawn)
-            .await;
+    let result = cairn_fleet::residency::acquire_terminal_home(orch, request, fenced_spawn).await;
     let ResidencyResult::State { cell } = result else {
         log::warn!("terminal lease acquisition refused: {result:?}");
         return Err(
-            match cairn_core::internal::fleet::residency::acquisition_refusal_text(&result) {
+            match cairn_fleet::residency::acquisition_refusal_text(&result) {
                 Some(reason) => {
                     format!("Could not start {surface}: {reason}. Nothing was started.")
                 }
@@ -220,12 +218,8 @@ pub(super) async fn materialize_terminal_lease(
     };
     // WHY: acquisition can rejoin an environment on another machine; a mismatch
     // releases nothing, because the job's environment may be in use.
-    let machine = cairn_core::internal::fleet::residency::verify_resident_landing(
-        orch,
-        &fence.holder,
-        selector,
-        &surface,
-    )?;
+    let machine =
+        cairn_fleet::residency::verify_resident_landing(orch, &fence.holder, selector, &surface)?;
     let unfenced = cairn_core::internal::fleet::unfenced::on_landing(
         orch,
         fenced,
@@ -242,7 +236,7 @@ pub(super) async fn materialize_terminal_lease(
     target.lease = Some(fence);
     Ok((
         target,
-        cairn_core::internal::fleet::residency::ResidentLanding {
+        cairn_fleet::residency::ResidentLanding {
             machine,
             rehomed_from,
             unfenced,
@@ -357,11 +351,10 @@ pub(super) async fn terminal_residency_acquisition(
     target: &TerminalResourceTarget,
 ) -> Result<ResidencyAcquireRequest, String> {
     let fleet_config = cairn_core::config::settings::load_fleet(&orch.config_dir);
-    let wait_horizon_unix_ms =
-        cairn_core::internal::fleet::default_wait_horizon_unix_ms(&fleet_config);
+    let wait_horizon_unix_ms = cairn_fleet::purpose::default_wait_horizon_unix_ms(&fleet_config);
     if let (Some(job_id), Some(branch)) = (target.job_id.as_deref(), target.branch.as_deref()) {
         let base_commit = resolve_terminal_branch_tip(orch, &target.repo_path, branch).await?;
-        return cairn_core::internal::fleet::residency::job_residency_request(
+        return cairn_fleet::residency::job_residency_request(
             &orch.db.local,
             job_id,
             &base_commit,
@@ -374,7 +367,7 @@ pub(super) async fn terminal_residency_acquisition(
         .job_id
         .clone()
         .unwrap_or_else(|| target.project_id.clone());
-    cairn_core::internal::fleet::residency::live_checkout_residency_request(
+    cairn_fleet::residency::live_checkout_residency_request(
         &owner_id,
         &target.project_id,
         &target.repo_path,

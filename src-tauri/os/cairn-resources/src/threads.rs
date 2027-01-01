@@ -247,9 +247,9 @@ pub(super) async fn read_thread(
             if let Some(definition) = definition {
                 out.push_str(&format!("Definition: {definition}\n\n"));
             }
-            let owner = cairn_core::internal::fleet::placement_default::DefaultOwner::Thread(id.clone());
+            let owner = cairn_fleet::placement_default::DefaultOwner::Thread(id.clone());
             if let Ok(Some(default)) =
-                cairn_core::internal::fleet::placement_default::load_conn(conn, &owner).await
+                cairn_fleet::placement_default::load_conn(conn, &owner).await
             {
                 out.push_str(&format!("{}\n\n", default.line()));
             }

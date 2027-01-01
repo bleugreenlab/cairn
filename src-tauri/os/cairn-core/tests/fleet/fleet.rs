@@ -13,7 +13,14 @@ pub(crate) mod residency;
 pub(crate) mod self_update;
 pub(crate) mod tests;
 
+pub(crate) use cairn_config::fleet::{
+    FleetConfig, MachineRole, RemoteExecutorConfig, RemoteExecutorDeclaration, RemotePlatform,
+    COLOCATED_EXECUTOR_ID,
+};
 pub(crate) use cairn_core::internal::fleet::*;
+pub(crate) use cairn_fleet::enrollment::*;
+pub(crate) use cairn_fleet::handle::*;
+pub(crate) use cairn_fleet::Fleet;
 
 type CoalescedCellOutcome = coalescing::CoalescedCellOutcome<()>;
 type EntryDropGuard<'a> = cairn_fleet::execution_lifetime::EntryDropGuard<'a, ()>;
@@ -59,7 +66,7 @@ use cairn_fleet::{
     coalescing, host_memory, output_guard, queue, repair, resource_profiles, rollout, unix_time_ms,
     RequestIdentity,
 };
-use coalescing::{CoalescedWaitError, CoalescingKey, PlacementDemand};
+use coalescing::{CancelOutcome, CoalescedWaitError, CoalescingKey, PlacementDemand};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;

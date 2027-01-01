@@ -1,6 +1,6 @@
-use crate::fleet::*;
 use crate::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_common::executor_protocol::{ProcessBatch, ProcessBatchExecution, ProcessSandboxMode};
+use cairn_fleet::handle::*;
 use cairn_fleet::host::DeclaredCheckPolicy;
 
 #[doc(hidden)]
@@ -107,7 +107,7 @@ pub fn serialize_process_batch(
 }
 
 pub async fn submit_run_batch(
-    fleet: &super::Fleet,
+    fleet: &cairn_fleet::Fleet,
     host: &dyn cairn_fleet::host::FleetHost,
     request: cairn_common::executor_protocol::CellRequest,
     batch: ResolvedRunBatch,

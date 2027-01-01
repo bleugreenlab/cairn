@@ -3,12 +3,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::fleet::Fleet;
 use crate::pressure::load_admission::{host_cpu_admission, LoadAdmission, PostponedLine};
 use cairn_core_base::storage::{
     integrity_sweep_due, integrity_sweep_since_last, run_integrity_sweep, DbResult,
     IntegritySweepOutcome, LocalDb,
 };
+use cairn_fleet::Fleet;
 
 pub(crate) const SWEEP_CPU_CHECK: Duration = Duration::from_secs(5 * 60);
 

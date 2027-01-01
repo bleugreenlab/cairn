@@ -254,7 +254,7 @@ async fn admissible(orch: &Orchestrator, mac: &RecoveringMac) -> Result<(), Stri
             mac.display_name()
         ));
     }
-    let executors = crate::fleet::executor_hosts::executor_hosts(orch).await?;
+    let executors = cairn_fleet::executor_hosts::executor_hosts(orch).await?;
     mac.intent(now()).refuse_executor_host(&executors)
 }
 

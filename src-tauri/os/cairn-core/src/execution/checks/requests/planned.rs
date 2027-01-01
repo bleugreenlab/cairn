@@ -203,7 +203,7 @@ pub struct Returned {
     #[serde(default)]
     pub results: CheckGroupResults,
     pub identity: Option<(String, String)>,
-    pub delta: Option<crate::fleet::MutationDelta>,
+    pub delta: Option<cairn_common::executor_protocol::MutationDelta>,
 }
 
 impl Returned {
@@ -237,7 +237,7 @@ impl Returned {
         if let Some(identity) = &self.identity {
             for result in results.values_mut().filter_map(|r| r.as_mut().ok()) {
                 let publication = result.publication.take().unwrap_or_else(|| {
-                    crate::fleet::PublicationCoordination::for_request(identity.clone())
+                    cairn_fleet::handle::PublicationCoordination::for_request(identity.clone())
                 });
                 result.publication = Some(publication.delivered_by_durable_request());
             }
@@ -314,7 +314,9 @@ impl Context {
         {
             for result in outcome.results.values_mut().filter_map(|r| r.as_mut().ok()) {
                 result.publication = Some(
-                    crate::fleet::PublicationCoordination::already_published(observation.clone()),
+                    cairn_fleet::handle::PublicationCoordination::already_published(
+                        observation.clone(),
+                    ),
                 );
             }
         }
@@ -1061,7 +1063,7 @@ pub(super) async fn drive_admitted(
                 } else {
                     log::warn!(
                         "write request {id}: {error}; durable custody retained for retry every {:?}",
-                        crate::fleet::RETAINED_RESULT_RETRY
+                        cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY
                     );
                     let _=db.execute("UPDATE check_requests SET waiting_to_learn=?2 WHERE id=?1 AND state IN ('accepted','queued','granted','running')",
                         (id.to_string(),error.clone())).await;
@@ -1071,7 +1073,7 @@ pub(super) async fn drive_admitted(
                 if orch.fleet.runner_stopping_since().is_some() {
                     return;
                 }
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY).await;
             }
         }
     }

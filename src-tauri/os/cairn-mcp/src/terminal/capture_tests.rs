@@ -2,11 +2,11 @@ use cairn_common::executor_protocol::{
     ExecutorMessage, ResidencyFence, ResidentProcessEvent, ResidentProcessEventKind,
     ResidentProcessStatus,
 };
-use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::execution_outputs::{announce_in_terminal, emit_terminal_data};
 use cairn_core_base::services::OutputRing;
 use cairn_core_base::storage::RowExt;
+use cairn_fleet::handle::DispatchFleetExt as _;
 use cairn_uri::CairnResource;
 use std::sync::{Arc, Mutex};
 

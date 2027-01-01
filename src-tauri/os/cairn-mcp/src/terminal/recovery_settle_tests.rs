@@ -3,10 +3,10 @@ use cairn_common::executor_protocol::{
     PersistentCellLifecycle, ResidencyFailureKind, ResidencyPhase, ResidencyResult,
     ResidentProcessStatus,
 };
-use cairn_core::internal::fleet::ListenerFleetExt as _;
 use cairn_core_base::execution_outputs::announce_in_terminal;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_fleet::handle::ListenerFleetExt as _;
 
 use super::fake_executor_tests::{
     cell_holding, pre_start_cell, recovery_state, resolved_wait, restart_the_runner,

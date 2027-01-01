@@ -12,10 +12,8 @@ use cairn_core::execution::checks::handoff::{
 use cairn_core::execution::checks::requests;
 use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
 use cairn_core::execution::checks::requests::{load_request, CheckRequestRow, FiledRequest};
-use cairn_core::internal::fleet::{
-    CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _,
-};
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{CoreFleetExt as _, DispatchFleetExt as _, ListenerFleetExt as _};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -574,10 +572,9 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
             .orch
             .fleet
             .attach_executor_with_toolchains(sender, &["bun"]);
-        f.orch.fleet.announce_room_for_test(
-            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
-            generation,
-        );
+        f.orch
+            .fleet
+            .announce_room_for_test(cairn_config::fleet::COLOCATED_EXECUTOR_ID, generation);
         let fleet = f.orch.fleet.clone();
         let runs = Arc::new(AtomicUsize::new(0));
         let offers = Arc::new(AtomicUsize::new(0));
@@ -589,7 +586,7 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
                     ExecutorMessage::Offer { entry_id, .. } => {
                         offered.fetch_add(1, Ordering::SeqCst);
                         fleet.handle_executor_message(
-                            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                            cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                             generation,
                             ExecutorMessage::Claim { entry_id },
                         );
@@ -602,7 +599,7 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
                         counted.fetch_add(1, Ordering::SeqCst);
                         let outcome = passed_batch(&request, &batch.items[0].header, generation);
                         fleet.handle_executor_message(
-                            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+                            cairn_config::fleet::COLOCATED_EXECUTOR_ID,
                             generation,
                             ExecutorMessage::Result {
                                 request_id: request.request_id.clone(),

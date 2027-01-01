@@ -10,12 +10,12 @@ mod trial;
 
 use cairn_common::executor_protocol::{GpuDevice, GpuMemory, GpuVendor, MachineMemory};
 use cairn_common::wire_vocabulary::MeasurementReading;
-use cairn_core::internal::orchestrator::inference::load_inventory;
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_fleet::models::inventory::load_inventory;
+use cairn_fleet::models::records::{
     get_generation, hardware_from, insert_generation, runnable_surface, surface_digest,
     GenerationRow, StatedHardware, GIB, RUNNING, VERIFIED,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_fleet::pools::Pool;
 use cairn_fleet::pools::PoolMember;
 use cairn_inference::fit::{Arch, HwMemory, MachineHw, PoolHw};
@@ -475,13 +475,11 @@ async fn a_replacement_claims_only_its_exact_target_at_the_first_accepted_write(
         ("new".into(), 1, target.inventory_revision + 1, None)
     );
     let inventory = load_inventory(&db).await.unwrap();
-    assert!(
-        cairn_core::internal::orchestrator::inference_records::Gate::load(&db)
-            .await
-            .unwrap()
-            .unpromoted_profiles(&inventory)
-            .contains("a")
-    );
+    assert!(cairn_fleet::models::records::Gate::load(&db)
+        .await
+        .unwrap()
+        .unpromoted_profiles(&inventory)
+        .contains("a"));
     assert!(
         matches!(&inventory.profiles[&InferenceProfileId::from("a")].origin,
         ProfileOrigin::Generated { run: Some(run), .. } if run == REPLACEMENT_HOME)
@@ -551,13 +549,11 @@ async fn a_replacement_refuses_edit_and_undo_even_if_bytes_and_clock_match_its_c
         .unwrap();
     assert_eq!(saved_body(&db).await, target.body);
     let inventory = load_inventory(&db).await.unwrap();
-    assert!(
-        cairn_core::internal::orchestrator::inference_records::Gate::load(&db)
-            .await
-            .unwrap()
-            .unpromoted_profiles(&inventory)
-            .contains("a")
-    );
+    assert!(cairn_fleet::models::records::Gate::load(&db)
+        .await
+        .unwrap()
+        .unpromoted_profiles(&inventory)
+        .contains("a"));
 }
 
 #[tokio::test]
@@ -637,9 +633,7 @@ async fn a_failed_draft_id_refuses_import_but_a_fresh_import_is_startable() {
     let deployment = serde_yaml::from_str(
         "{id: fresh, profile: a-new, machines: [bbs], head: bbs, apiPort: 8090, apiPath: /v1, healthPath: /v1/models}"
     ).unwrap();
-    let gate = cairn_core::internal::orchestrator::inference_records::Gate::load(&db)
-        .await
-        .unwrap();
+    let gate = cairn_fleet::models::records::Gate::load(&db).await.unwrap();
     assert!(gate.start_refusal(&inventory, &deployment).is_none());
 }
 
@@ -852,7 +846,7 @@ async fn a_fourth_and_fifth_accepted_candidate_are_each_a_new_revision() {
         let profile = &inventory.profiles[&InferenceProfileId::from("a")];
         assert_eq!(
             row.draft_digest.as_deref(),
-            Some(cairn_core::internal::orchestrator::inference_records::digest(profile).as_str())
+            Some(cairn_fleet::models::records::digest(profile).as_str())
         );
         let receipt = db
             .query_opt(

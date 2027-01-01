@@ -48,7 +48,15 @@ pub trait ResidencyHost: Send + Sync {
 }
 
 pub trait FleetHost: CallbackSink {
+    fn fleet(&self) -> &crate::Fleet<()>;
+
     fn residency(&self) -> &dyn ResidencyHost;
+
+    fn runner_callback_url(&self) -> String;
+
+    fn runner_secret(&self) -> Option<String>;
+
+    fn resident_repl_slugs(&self, job_id: &str) -> Vec<String>;
 
     fn retain_for_dispatch(&self) -> Box<dyn FleetHost>;
 

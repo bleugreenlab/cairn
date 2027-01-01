@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::{GenerationRow, VerificationRow};
+use cairn_fleet::models::records::{GenerationRow, VerificationRow};
 use std::collections::BTreeMap;
 
 use cairn_inference::control::FailureCause;

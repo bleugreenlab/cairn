@@ -73,9 +73,9 @@ fn gateway(orch: &Orchestrator) -> RmcpGateway {
 }
 
 fn advertise_support(orch: &Orchestrator, supported: bool) {
-    use cairn_core::internal::fleet::TestsFleetInternal;
+    use cairn_fleet::handle::TestsFleetInternal;
     orch.fleet.advertise_capabilities_for_test(
-        cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID,
+        cairn_config::fleet::COLOCATED_EXECUTOR_ID,
         |capabilities| capabilities.external_program_residents = supported,
     );
 }

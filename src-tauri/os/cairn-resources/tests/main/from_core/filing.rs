@@ -1,6 +1,6 @@
 use cairn_core::internal::execution::gates::sweep::testing::{env, execution, unplanned_fields};
 use cairn_core::internal::execution::placement::filing::FilingSnapshot;
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
+use cairn_fleet::handle::DrainProjectionFleetExt as _;
 use serde_json::json;
 
 #[tokio::test]
@@ -98,7 +98,7 @@ mod issue_filing_reply {
     use cairn_core::internal::execution::gates::sweep::testing::{
         env, unplanned_fields, Env, UNPLANNED,
     };
-    use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
+    use cairn_fleet::handle::DrainProjectionFleetExt as _;
     use serde_json::{json, Value};
 
     const TITLE: &str = "Sharpen the frobnicator's distinctive reply wording";

@@ -422,7 +422,7 @@ fn choose_executor(
         Ok(floor)
     };
     if let Some(reference) = named {
-        let executor_id = crate::fleet::management::resolve_executor_reference(orch, reference)?;
+        let executor_id = cairn_fleet::management::resolve_executor_reference(orch, reference)?;
         let machine = machines
             .iter()
             .find(|machine| machine.identity.executor_id == executor_id)
@@ -494,7 +494,10 @@ pub(crate) async fn freeze(
                 target.declared
             ));
         }
-        super::executor_floor(orch, &crate::fleet::default_operator_executor(&orch.fleet)?)?
+        super::executor_floor(
+            orch,
+            &cairn_fleet::handle::default_operator_executor(&orch.fleet)?,
+        )?
     } else {
         let toolchains = spec
             .executor

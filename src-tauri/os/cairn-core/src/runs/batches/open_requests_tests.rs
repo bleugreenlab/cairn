@@ -1,6 +1,6 @@
 use super::*;
-use crate::fleet::TestingFleetExt as _;
 use cairn_db::turso::params;
+use cairn_fleet::handle::TestingFleetExt as _;
 
 const RECEIVED: i64 = 1_000_000;
 // WHY: a starting runner prunes events past its retention, so the restart is a recent one.
@@ -216,7 +216,7 @@ async fn a_call_whose_batch_may_still_settle_stays_open() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_call_stays_open_until_the_local_executor_reports_without_it() {
-    let local = crate::fleet::COLOCATED_EXECUTOR_ID;
+    let local = cairn_config::fleet::COLOCATED_EXECUTOR_ID;
     let orch = restarted_env().await;
     for id in ["local", "local-cancelled", "local-held"] {
         received(&orch, id).await;

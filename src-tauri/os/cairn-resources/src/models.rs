@@ -276,7 +276,7 @@ fn availability(value: &ModelAvailability) -> String {
         if ms < 1_000 {
             format!("{ms} ms")
         } else {
-            cairn_core::internal::fleet::models::settings::duration_label(if round_up {
+            cairn_fleet::models::settings::duration_label(if round_up {
                 ms.div_ceil(1_000)
             } else {
                 ms / 1_000

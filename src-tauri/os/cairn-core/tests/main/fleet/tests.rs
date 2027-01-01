@@ -1,5 +1,4 @@
 use super::open_test_fleet;
-use cairn_checks::run::batch::PureVerdictBatchItem;
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, CellRequest, CellResidency, CellUnavailableReason,
     ClaimedAttemptAccount, CommandResourceIdentity, DeclineReason, ExecutorAdvertisement,
@@ -15,14 +14,10 @@ use cairn_common::executor_protocol::{
     LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority, Measurement};
-use cairn_core::internal::fleet::{
-    management, residency, serialize_process_batch, CancelOutcome, ColocatedFleetExt, CoreFleetExt,
-    CoreFleetInternal2, DispatchFleetExt, DispatchFleetInternal, DrainProjectionFleetExt,
-    ExecutorDisconnectOrigin, ExecutorHello, Fleet, FleetConfig, HealthFleetExt, HealthFleetExt2,
-    ListenerFleetExt, MachineRole, QueueTestingFleetExt, RemoteExecutorConfig, RemotePlatform,
-    ResidencyRoutesFleetExt, ResidencyRoutesFleetInternal, ResidencyRoutesFleetInternal2,
-    TestingFleetExt, COLOCATED_EXECUTOR_ID,
+use cairn_config::fleet::{
+    FleetConfig, MachineRole, RemoteExecutorConfig, RemotePlatform, COLOCATED_EXECUTOR_ID,
 };
+use cairn_core::internal::fleet::serialize_process_batch;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_core_base::db::DbState;
@@ -31,14 +26,24 @@ use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_fleet::callback_sink::{
     BatchLink, RunnerCallbackContext, RunnerContextEntry, RunnerContextExecutorBinding,
 };
+use cairn_fleet::check_declaration::PureVerdictBatchItem;
+use cairn_fleet::coalescing::CancelOutcome;
 use cairn_fleet::coalescing::CoalescedCellOutcome;
 use cairn_fleet::connection::{candidate_rejection, selected_executor, ExecutorConnectionState};
 use cairn_fleet::eligibility::{
     PlacementScope, ENVIRONMENT_LEASE_GRACE_MS, PROJECT_CONFIG_REFUSAL,
 };
+use cairn_fleet::enrollment::{ExecutorDisconnectOrigin, ExecutorHello};
 use cairn_fleet::execution_lifetime::{
     residency_core_failure, CancelCause, ExecutedRequest, PendingLifetimeResult, PlacementStop,
 };
+use cairn_fleet::handle::{
+    ColocatedFleetExt, CoreFleetExt, CoreFleetInternal2, DispatchFleetExt, DispatchFleetInternal,
+    DrainProjectionFleetExt, HealthFleetExt, HealthFleetExt2, ListenerFleetExt,
+    QueueTestingFleetExt, ResidencyRoutesFleetExt, ResidencyRoutesFleetInternal,
+    ResidencyRoutesFleetInternal2, TestingFleetExt,
+};
+use cairn_fleet::management;
 use cairn_fleet::placement_facts::judge_process_evidence;
 use cairn_fleet::placement_state::{
     CheckCandidateStatus, CheckDispatchDecline, CheckDispatchPhase, CheckPlacementAccount,
@@ -57,6 +62,7 @@ use cairn_fleet::testing::{
     materialization_read_cell, prerequisites, project_needs, provenance_request, result_identity,
     spillable_request, targeted_request, SETUP,
 };
+use cairn_fleet::Fleet;
 use cairn_fleet::{
     host_memory, output_guard, placement, purpose, queue, resident_relay, resource_profiles,
     unix_time_ms, RequestIdentity,
@@ -1672,8 +1678,9 @@ async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence(
         }
 
         let (placed, ()) = tokio::join!(
-            residency::acquire_service_residency(
-                orch.residency_ports(),
+            cairn_fleet::residency::acquire_service_residency(
+                &orch.fleet,
+                orch.residency_ports().as_ref(),
                 request.clone(),
                 true,
                 false
@@ -1709,7 +1716,7 @@ async fn a_fenced_workflow_or_repl_lands_on_a_machine_that_can_fence_it_or_is_re
             name: Some("a-bare".into()),
             ..Default::default()
         });
-        let refused = residency::acquire(&orch, named, true)
+        let refused = cairn_fleet::residency::acquire(&orch, named, true)
             .await
             .expect_err("the named machine can't fence it");
         for says in ["Landlock", "cairn://settings/unfencedExecutors"] {
@@ -1718,7 +1725,7 @@ async fn a_fenced_workflow_or_repl_lands_on_a_machine_that_can_fence_it_or_is_re
 
         let (generation, mut fencing) = residency_queue_attach(&orch.fleet, "b-fences");
         let (placed, ()) = tokio::join!(
-            residency::acquire(&orch, workflow.clone(), true),
+            cairn_fleet::residency::acquire(&orch, workflow.clone(), true),
             residency_queue_accepts(&orch.fleet, "b-fences", generation, &mut fencing)
         );
         assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
@@ -1744,8 +1751,9 @@ async fn a_fenced_service_no_machine_can_fence_is_refused_naming_landlock() {
         cannot_fence(&orch.fleet, COLOCATED_EXECUTOR_ID, MachineRole::General);
         let request = service_acquisition("thread:p:t-1:bugs");
 
-        let refused = residency::acquire_service_residency(
-            orch.residency_ports(),
+        let refused = cairn_fleet::residency::acquire_service_residency(
+            &orch.fleet,
+            orch.residency_ports().as_ref(),
             request.clone(),
             true,
             false,
@@ -1772,7 +1780,7 @@ async fn a_service_home_on_a_machine_that_cannot_fence_is_rebuilt_where_one_can(
         let (home_generation, mut home) = residency_queue_attach(&orch.fleet, "a-home");
         let request = service_acquisition("thread:p:t-1:bugs");
         let (placed, ()) = tokio::join!(
-            residency::acquire_service_residency(orch.residency_ports(), request.clone(), false, false),
+            cairn_fleet::residency::acquire_service_residency(&orch.fleet, orch.residency_ports().as_ref(), request.clone(), false, false),
             residency_queue_accepts(&orch.fleet, "a-home", home_generation, &mut home)
         );
         assert!(placed.is_ok());
@@ -1786,7 +1794,7 @@ async fn a_service_home_on_a_machine_that_cannot_fence_is_rebuilt_where_one_can(
             .is_some_and(|reason| reason.contains("Landlock")));
 
         let (placed, ()) = tokio::join!(
-            residency::acquire_service_residency(orch.residency_ports(), request.clone(), true, false),
+            cairn_fleet::residency::acquire_service_residency(&orch.fleet, orch.residency_ports().as_ref(), request.clone(), true, false),
             residency_queue_accepts(&orch.fleet, "b-general", general_generation, &mut general)
         );
         assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
@@ -1816,8 +1824,9 @@ async fn a_service_acquisition_leaves_its_drained_home() {
         let (home_generation, mut home) = residency_queue_attach(&orch.fleet, "a-home");
         let request = service_acquisition("thread:p:t-1:bugs");
         let (placed, ()) = tokio::join!(
-            residency::acquire_service_residency(
-                orch.residency_ports(),
+            cairn_fleet::residency::acquire_service_residency(
+                &orch.fleet,
+                orch.residency_ports().as_ref(),
                 request.clone(),
                 true,
                 false
@@ -1838,8 +1847,9 @@ async fn a_service_acquisition_leaves_its_drained_home() {
             "a drained home will not start the service, fenced or not"
         );
         let (placed, ()) = tokio::join!(
-            residency::acquire_service_residency(
-                orch.residency_ports(),
+            cairn_fleet::residency::acquire_service_residency(
+                &orch.fleet,
+                orch.residency_ports().as_ref(),
                 request.clone(),
                 true,
                 false
@@ -6704,7 +6714,8 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
             warmth: false,
         }),
     };
-    let held = cairn_checks::render::describe_queued_hold(&[], Some(&account), None).unwrap();
+    let held =
+        cairn_fleet::placement_account::describe_queued_hold(&[], Some(&account), None).unwrap();
     let names = account
         .machines
         .iter()
@@ -6712,7 +6723,7 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
         .chain(["kept-off".to_string()]);
     for name in names {
         assert!(held.contains(&name), "{name} in {held}");
-        let standing = cairn_checks::render::describe_machine_standing(&account, &name)
+        let standing = cairn_fleet::placement_account::describe_machine_standing(&account, &name)
             .unwrap_or_else(|| panic!("{name} has a standing"));
         assert!(!standing.is_empty(), "{name}");
     }
@@ -6721,7 +6732,7 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
         "{held}"
     );
     assert_eq!(
-        cairn_checks::render::describe_machine_standing(&account, "nowhere"),
+        cairn_fleet::placement_account::describe_machine_standing(&account, "nowhere"),
         None
     );
 }

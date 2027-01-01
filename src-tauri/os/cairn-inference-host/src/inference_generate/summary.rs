@@ -1,5 +1,5 @@
-use cairn_core::internal::orchestrator::inference_records::GenerationRow;
 use cairn_db::turso::params;
+use cairn_fleet::models::records::GenerationRow;
 use cairn_inference::{
     CitedSource, Engine, InferenceProfile, InferenceProfileId, Inventory, MemoryPerMachine,
     ProfileOrigin,

@@ -1,5 +1,5 @@
-use cairn_core::internal::orchestrator::inference_records::testing::{generation, owned};
-use cairn_core::internal::orchestrator::inference_records::{
+use cairn_fleet::models::records::testing::{generation, owned};
+use cairn_fleet::models::records::{
     backfill_rows, digest, refusals, surface_of, Admission, Binding, Gate, GenerationRow, Owned,
     VerificationRow, VERIFIED,
 };
@@ -202,7 +202,7 @@ fn a_regeneration_target_is_its_recorded_ended_owners_own_generated_draft() {
     assert!(why.contains("generated for chat/Model"), "{why}");
 
     let mut starting = ended;
-    starting.state = cairn_core::internal::orchestrator::inference_records::STARTING.into();
+    starting.state = cairn_fleet::models::records::STARTING.into();
     let launching = gate(std::slice::from_ref(&row), vec![starting], Vec::new());
     assert!(launching.replacement_refusal(&edited).is_some());
 }

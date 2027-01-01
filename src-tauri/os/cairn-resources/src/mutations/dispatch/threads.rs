@@ -1379,21 +1379,17 @@ pub(super) async fn dispatch(
                     }
                     let placement_default = match payload.get("executor") {
                         Some(value) => Some(
-                            cairn_core::internal::fleet::placement_default::prepare_patch(
-                                orch, request, value,
-                            )
-                            .await
-                            .map_err(|e| build_failure(index, item, e))?,
+                            cairn_fleet::placement_default::prepare_patch(&orch.db, request, value)
+                                .await
+                                .map_err(|e| build_failure(index, item, e))?,
                         ),
                         None => None,
                     };
                     let placement_owner =
-                        cairn_core::internal::fleet::placement_default::DefaultOwner::Thread(
-                            thread.id.clone(),
-                        );
+                        cairn_fleet::placement_default::DefaultOwner::Thread(thread.id.clone());
                     if payload.len() == 1 {
                         if let Some(prepared) = placement_default {
-                            return cairn_core::internal::fleet::placement_default::commit_patch(
+                            return cairn_fleet::placement_default::commit_patch(
                                 &db,
                                 &placement_owner,
                                 prepared,
@@ -1524,15 +1520,14 @@ pub(super) async fn dispatch(
                     };
                     match placement_default {
                         Some(prepared) => {
-                            let line =
-                                cairn_core::internal::fleet::placement_default::commit_patch(
-                                    &db,
-                                    &placement_owner,
-                                    prepared,
-                                    dry_run,
-                                )
-                                .await
-                                .map_err(|e| build_failure(index, item, e))?;
+                            let line = cairn_fleet::placement_default::commit_patch(
+                                &db,
+                                &placement_owner,
+                                prepared,
+                                dry_run,
+                            )
+                            .await
+                            .map_err(|e| build_failure(index, item, e))?;
                             format!("{patched}. {line}")
                         }
                         None => patched,

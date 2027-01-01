@@ -1,4 +1,4 @@
-use crate::fleet::*;
+use cairn_fleet::handle::*;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -172,7 +172,7 @@ impl LiftDrainConsumer {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
-        super::management::mutate_fleet(orch, |_| Ok(()))?;
+        cairn_fleet::management::mutate_fleet(orch, |_| Ok(()))?;
         let config = cairn_config::settings::read_fleet_strict(&orch.config_dir)?;
         let attempt_id = &context.acceptance().attempt_id;
         if !config.drains.lift_receipts().contains_key(attempt_id) {
@@ -345,9 +345,9 @@ impl RequestConsumer for LiftDrainConsumer {
         let Some(CairnResource::Executor { name }) = parse_uri(uri) else {
             return Err("lift_drain requires a canonical public executor URI".into());
         };
-        let executor_id = super::management::resolve_executor_reference(orch, &name)?;
+        let executor_id = cairn_fleet::management::resolve_executor_reference(orch, &name)?;
         let canonical = CairnResource::Executor {
-            name: super::management::public_name(orch, &executor_id),
+            name: cairn_fleet::management::public_name(orch, &executor_id),
         }
         .to_uri();
         if canonical != uri {
@@ -383,7 +383,7 @@ impl RequestConsumer for LiftDrainConsumer {
         context.recheck_for(orch, &acceptance).await?;
         let drain = frozen_drain(&acceptance)?.clone();
         let intended = application(context, &acceptance, &drain);
-        if let Err(error) = super::management::mutate_fleet(orch, |config| {
+        if let Err(error) = cairn_fleet::management::mutate_fleet(orch, |config| {
             config.drains.apply_lift(intended.clone())
         }) {
             tracing::warn!(attempt = %acceptance.attempt_id, %error, "lift_drain config application refused");

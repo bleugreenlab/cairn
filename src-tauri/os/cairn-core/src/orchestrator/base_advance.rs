@@ -1,5 +1,5 @@
-use crate::fleet::RelayAuthorityFleetInternal as _;
-use crate::fleet::ResidencyRoutesFleetExt as _;
+use cairn_fleet::handle::RelayAuthorityFleetInternal as _;
+use cairn_fleet::handle::ResidencyRoutesFleetExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;

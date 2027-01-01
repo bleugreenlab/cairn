@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::inference_records::load_verification;
+use cairn_fleet::models::records::load_verification;
 use cairn_fleet::models::settings::FootprintSource;
 use std::collections::BTreeMap;
 

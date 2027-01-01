@@ -279,7 +279,7 @@ fn orientation_block_never_makes_cwd_repository_identity() {
 }
 
 fn placement_default_line() -> String {
-    cairn_core::internal::fleet::placement_default::PlacementDefault::active_for_test(
+    cairn_fleet::placement_default::PlacementDefault::active_for_test(
         cairn_common::executor_protocol::ExecutorSelector {
             os: Some("linux".into()),
             ..Default::default()

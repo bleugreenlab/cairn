@@ -14,11 +14,11 @@ mod actor {
         CellCommandClass, PublishIsolationEvidence, PublishIsolationVerdict,
     };
     use cairn_common::wire_vocabulary::CellPriority;
-    use cairn_core::internal::fleet::KnownMachinePlatform;
     use cairn_core::internal::publication_port::StartRequest;
     use cairn_core_base::storage::LocalDb;
     use cairn_db::storage::publications::{self as ledger, LegAsset, LegUpdate, NewPublication};
     use cairn_db::storage::publications::{Publication, PublicationLeg};
+    use cairn_fleet::handle::KnownMachinePlatform;
     use serde_json::json;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -122,7 +122,7 @@ mod actor {
     fn machine(
         name: &str,
         os: &str,
-        role: cairn_core::internal::fleet::MachineRole,
+        role: cairn_config::fleet::MachineRole,
     ) -> KnownMachinePlatform {
         KnownMachinePlatform {
             executor_id: name.into(),
@@ -131,13 +131,14 @@ mod actor {
             arch: if os == "macos" { "aarch64" } else { "x86_64" }.into(),
             toolchains: Some(vec!["rust".into(), "bun".into()]),
             role,
-            publish_isolation: (role == cairn_core::internal::fleet::MachineRole::PublishOnly)
-                .then(|| PublishIsolationEvidence {
+            publish_isolation: (role == cairn_config::fleet::MachineRole::PublishOnly).then(|| {
+                PublishIsolationEvidence {
                     verdict: PublishIsolationVerdict::Pass,
                     measured_at_unix_ms: now_unix_ms(),
                     windows_owner_gap: None,
                     lines: Vec::new(),
-                }),
+                }
+            }),
             effective_isolation: None,
             publish_kinds: cairn_common::executor_protocol::PublicationKind::PUBLISHER_DEFAULT
                 .to_vec(),
@@ -413,7 +414,7 @@ mod actor {
     }
 
     fn fleet() -> Vec<KnownMachinePlatform> {
-        use cairn_core::internal::fleet::MachineRole;
+        use cairn_config::fleet::MachineRole;
         vec![
             machine("fedora", "linux", MachineRole::General),
             machine("cairn-publish", "linux", MachineRole::PublishOnly),
@@ -483,7 +484,7 @@ mod actor {
 
     #[tokio::test]
     async fn a_target_the_plan_deferred_keeps_the_plans_reason_when_a_builder_appears() {
-        use cairn_core::internal::fleet::MachineRole;
+        use cairn_config::fleet::MachineRole;
         let plan_reason =
             "deferred: no eligible builder for x86_64-unknown-linux-gnu: placement found none";
         let fleet: Fleet = Arc::new(Mutex::new(vec![
@@ -542,7 +543,7 @@ mod actor {
 
     #[tokio::test]
     async fn a_live_targets_publisher_that_attaches_after_claim_is_offered_to_the_plan() {
-        use cairn_core::internal::fleet::MachineRole;
+        use cairn_config::fleet::MachineRole;
         let fleet: Fleet = Arc::new(Mutex::new(vec![
             machine("fedora", "linux", MachineRole::General),
             unattached(machine("cairn-publish", "linux", MachineRole::PublishOnly)),
@@ -902,7 +903,7 @@ mod actor {
 
     #[tokio::test]
     async fn without_a_publisher_live_rows_defer_with_nothing_queued() {
-        use cairn_core::internal::fleet::MachineRole;
+        use cairn_config::fleet::MachineRole;
         const ARM: &str = "aarch64-unknown-linux-gnu";
         let h = harness(
             vec![
@@ -1062,7 +1063,7 @@ mod actor {
         }
 
         fn release_fleet() -> Vec<KnownMachinePlatform> {
-            use cairn_core::internal::fleet::MachineRole;
+            use cairn_config::fleet::MachineRole;
             let publisher = |name: &str, os: &str| {
                 let mut machine = machine(name, os, MachineRole::PublishOnly);
                 machine.publish_kinds = vec![PublicationKind::DesktopRelease];

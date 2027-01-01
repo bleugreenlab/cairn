@@ -148,7 +148,7 @@ pub(crate) fn live_executor(
         .ok_or_else(|| {
             format!(
                 "{} is not connected, so what it holds cannot be observed",
-                crate::fleet::management::public_name(orch, executor_id)
+                cairn_fleet::management::public_name(orch, executor_id)
             )
         })
 }
@@ -189,8 +189,8 @@ pub(crate) async fn freeze(
     let project_id = resolution.project_id;
     let project_key = project_key(orch, &project_id).await?;
     let executor_id = match target.executor.as_deref() {
-        Some(reference) => crate::fleet::management::resolve_executor_reference(orch, reference)?,
-        None => crate::fleet::default_operator_executor(&orch.fleet)?,
+        Some(reference) => cairn_fleet::management::resolve_executor_reference(orch, reference)?,
+        None => cairn_fleet::handle::default_operator_executor(&orch.fleet)?,
     };
     let live = live_executor(orch, &executor_id)?;
     if matches!(

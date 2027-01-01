@@ -411,7 +411,7 @@ async fn placement_default_patch(
     value: &serde_json::Value,
     dry_run: bool,
 ) -> Result<String, String> {
-    use cairn_core::internal::fleet::placement_default::{apply_patch, DefaultOwner};
+    use cairn_fleet::placement_default::{apply_patch, DefaultOwner};
     let db = orch.db.for_project(home.project).await;
     let job_id = cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id(
         &db,
@@ -423,5 +423,5 @@ async fn placement_default_patch(
     )
     .await?;
     let owner = DefaultOwner::for_job(&db, &job_id).await?;
-    apply_patch(orch, request, &db, &owner, value, dry_run).await
+    apply_patch(&orch.db, request, &db, &owner, value, dry_run).await
 }

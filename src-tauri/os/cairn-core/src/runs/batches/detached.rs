@@ -1,5 +1,5 @@
-use crate::fleet::DispatchFleetInternal as _;
 use cairn_db::turso::params;
+use cairn_fleet::handle::DispatchFleetInternal as _;
 
 use super::records::CommitLanding;
 use crate::orchestrator::Orchestrator;
@@ -278,7 +278,7 @@ pub fn live_publication(request_id: &str) -> Option<BatchProgress> {
     live_control(request_id)?.publication_progress()
 }
 
-pub fn note_publishing(request_id: &str, observed: &crate::fleet::ObservedPublication) {
+pub fn note_publishing(request_id: &str, observed: &cairn_fleet::runtime::ObservedPublication) {
     if let Some(control) = live_control(request_id) {
         control.note_publishing(observed);
     }
@@ -508,8 +508,8 @@ impl BatchProgress {
     }
 }
 
-impl From<crate::fleet::ObservedPublication> for BatchProgress {
-    fn from(observed: crate::fleet::ObservedPublication) -> Self {
+impl From<cairn_fleet::runtime::ObservedPublication> for BatchProgress {
+    fn from(observed: cairn_fleet::runtime::ObservedPublication) -> Self {
         Self::Publishing {
             delta_bytes: observed.delta_bytes,
             since_ms: observed.since_ms,
@@ -2296,7 +2296,7 @@ pub(crate) async fn report_late(
     db: &LocalDb,
     request_id: &str,
     late: &LateReport,
-    outcome: &crate::fleet::CellOutcome,
+    outcome: &cairn_common::executor_protocol::CellOutcome,
 ) -> Result<bool, String> {
     let mut late = late.clone();
     if let Some(batch) = load(db, request_id).await? {

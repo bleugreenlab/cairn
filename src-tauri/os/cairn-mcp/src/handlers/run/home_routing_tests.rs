@@ -10,16 +10,16 @@ use super::placement::JobEnvironment;
 use super::serve::answer_call;
 use super::testing::{named, test_placement};
 use cairn_common::executor_protocol::{CellOutcome, MutationPolicy, RepositoryLocator};
-use cairn_core::internal::fleet::{
-    AssignmentsFleetExt as _, CoreFleetExt as _, DispatchFleetExt as _, HealthFleetExt as _,
-    TestingFleetExt as _,
-};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::control::{Background, BatchFacts};
 use cairn_core::internal::runs::batches::records::BatchResidence;
 use cairn_core::internal::runs::batches::testing::{carried_by_codex, env};
 use cairn_core::internal::runs::batches::{detached, occupancy, BatchControl};
 use cairn_core_base::storage::RowExt as _;
+use cairn_fleet::handle::{
+    AssignmentsFleetExt as _, CoreFleetExt as _, DispatchFleetExt as _, HealthFleetExt as _,
+    TestingFleetExt as _,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committing_batch_with_a_vacant_home_waits_for_grant() {
@@ -207,15 +207,10 @@ async fn a_batch_whose_home_machine_is_gone_runs_on_a_machine_with_room_without_
 }
 
 async fn route_job_home_on(orch: &Orchestrator, executor_id: &str) {
-    let request = cairn_core::internal::fleet::residency::job_residency_request(
-        &orch.db.local,
-        "job-1",
-        "base",
-        u64::MAX,
-        0,
-    )
-    .await
-    .expect("job-1 has a residence");
+    let request =
+        cairn_fleet::residency::job_residency_request(&orch.db.local, "job-1", "base", u64::MAX, 0)
+            .await
+            .expect("job-1 has a residence");
     orch.fleet
         .route_job_home_for_test(executor_id, "job-1", request.repository);
 }
@@ -402,7 +397,7 @@ async fn a_batch_waiting_away_from_a_gone_home_rejoins_it_when_it_returns_first(
                     if let ResidencyOperation::Acquire { request } = operation {
                         repository = Some(request.repository);
                     }
-                    let mut cell = cairn_core::internal::fleet::Fleet::job_home_cell_for_test(
+                    let mut cell = cairn_fleet::Fleet::job_home_cell_for_test(
                         "exec-a",
                         "job-1",
                         "incarnation-1",
@@ -816,11 +811,8 @@ async fn a_batch_released_from_a_busy_home_rejoins_it_when_peers_are_full() {
                         acquires += 1;
                     }
                     let incarnation = format!("incarnation-{acquires}");
-                    let mut cell = cairn_core::internal::fleet::Fleet::job_home_cell_for_test(
-                        "exec-a",
-                        "job-1",
-                        &incarnation,
-                    );
+                    let mut cell =
+                        cairn_fleet::Fleet::job_home_cell_for_test("exec-a", "job-1", &incarnation);
                     cell.residency.as_mut().unwrap().repository = repository
                         .clone()
                         .expect("home acquisition supplies the repository");
@@ -959,11 +951,8 @@ async fn a_batch_refused_on_a_superseded_residency_runs_under_the_current_one() 
                     if let ResidencyOperation::Acquire { request } = operation {
                         repository = Some(request.repository);
                     }
-                    let mut cell = cairn_core::internal::fleet::Fleet::job_home_cell_for_test(
-                        "exec-a",
-                        "job-1",
-                        incarnation,
-                    );
+                    let mut cell =
+                        cairn_fleet::Fleet::job_home_cell_for_test("exec-a", "job-1", incarnation);
                     if let (Some(residency), Some(repository)) =
                         (cell.residency.as_mut(), repository.clone())
                     {

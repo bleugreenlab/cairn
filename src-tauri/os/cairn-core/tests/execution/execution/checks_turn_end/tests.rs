@@ -14,13 +14,13 @@ use cairn_core::execution::checks_turn_end::*;
 use cairn_core::execution::inputs::ResolvedInputs;
 use cairn_core::execution::inputs::TreeSnapshot;
 use cairn_core::execution::selection::CheckPlan;
-use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::orchestrator::attention_push;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::TurnEndCancel;
 use cairn_core::internal::orchestrator::TurnEndCancelReason;
 use cairn_core_base::jj::GraphFileChange;
 use cairn_core_base::storage::LocalDb;
+use cairn_fleet::handle::TestingFleetExt as _;
 use std::collections::BTreeSet;
 
 #[test]
