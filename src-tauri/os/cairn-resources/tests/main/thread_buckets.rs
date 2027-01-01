@@ -58,7 +58,6 @@ fn snapshot() -> String {
         skills: None,
         fence: None,
         network: None,
-        allowed_mcp_servers: None,
         sandbox: None,
         on_escape: None,
         resolved_backend: None,
@@ -71,7 +70,6 @@ fn snapshot() -> String {
         id: "agent-deny".to_string(),
         fence: Some(Fence::Deny),
         network: None,
-        allowed_mcp_servers: None,
         ..agent.clone()
     };
     ExecutionSnapshot::new(

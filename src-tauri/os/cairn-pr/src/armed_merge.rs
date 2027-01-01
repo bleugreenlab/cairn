@@ -366,7 +366,7 @@ pub struct MergeCancellation {
 }
 
 impl MergeCancellation {
-    pub(crate) fn nothing(reply: &str) -> Self {
+    fn nothing(reply: &str) -> Self {
         Self {
             outcome: CancelOutcome::NothingToCancel,
             reply: reply.into(),
@@ -400,10 +400,10 @@ pub async fn cancel(
         &intent,
         match reason {
             Some(reason) => format!(
-                "Merge for `{}{CANCELLED}: {reason}",
+                "Merge for `{}` cancelled: {reason}",
                 intent.request.head_sha
             ),
-            None => format!("Merge for `{}{CANCELLED}.", intent.request.head_sha),
+            None => format!("Merge for `{}` cancelled.", intent.request.head_sha),
         },
     )
     .await?;
@@ -419,12 +419,6 @@ pub async fn cancel(
         outcome: CancelOutcome::Cancelled,
         reply,
     })
-}
-
-const CANCELLED: &str = "` cancelled";
-
-pub(crate) fn was_cancelled(outcome: &str) -> bool {
-    outcome.contains(CANCELLED)
 }
 
 pub(crate) async fn notify_armer(
@@ -477,7 +471,6 @@ async fn finish(
             log::warn!("Armed merge notification {}: {error}", intent.request.id);
         }
         announce(orch, db, &intent.job_id).await;
-        crate::batch_coordinator::kick(orch, &intent.job_id);
     }
     Ok(outcome)
 }
@@ -657,9 +650,6 @@ async fn reconcile_locked(
                         PrResolutionAttribution::agent(home.to_owned())
                     }
                     ("operator-ui", None, "operator-ui") => PrResolutionAttribution::operator_ui(),
-                    ("internal", Some(batch), crate::batch_coordinator::SURFACE) => {
-                        PrResolutionAttribution::internal(crate::batch_coordinator::SURFACE, batch)
-                    }
                     _ => return Err("The armed merge has unrecognized attribution".into()),
                 };
                 let precondition = request

@@ -296,9 +296,7 @@ async fn deliver_wake(
             use cairn_core::messages::delivery::DeliveryRefusal;
             let reversible = !matches!(
                 refusal,
-                DeliveryRefusal::Superseded
-                    | DeliveryRefusal::WorkflowRuntime
-                    | DeliveryRefusal::BranchCarrier
+                DeliveryRefusal::Superseded | DeliveryRefusal::WorkflowRuntime
             );
             return refuse(db, &owed, refusal.describe(), reversible, Some(job_id)).await;
         }

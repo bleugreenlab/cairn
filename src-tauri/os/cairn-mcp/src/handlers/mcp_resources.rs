@@ -8,102 +8,23 @@ use cairn_config::mcp_tools::{
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::mcp_servers::McpServerConfigExt;
 use cairn_core::config::mcp_servers::{
-    authored_mcp_servers, project_mcp_servers_in_force, resolve_mcp_server_entries,
-    unreadable_project_config_refusal, McpServerConfig, ResolvedMcpServer,
-    MACHINE_SERVICE_TRANSPORT,
+    project_mcp_servers_in_force, resolve_mcp_server_entries, unreadable_project_config_refusal,
+    McpServerConfig, ResolvedMcpServer,
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::gateway::{
     McpConnectionState, McpConnectionStatus, McpGateway, McpLastRun,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::models::AgentReach;
-use cairn_core_base::run_context::RunContext;
 use cairn_core_base::storage::LocalDb;
 use cairn_fleet::project_services::machine::MachineServiceInstance;
 use std::collections::HashMap;
 
-pub(crate) struct RunServers {
-    pub(crate) project: Option<cairn_core_base::project_source_context::ProjectSourceContext>,
-    pub(crate) project_servers: HashMap<String, McpServerConfig>,
-    reach: AgentReach,
-}
-
-impl RunServers {
-    pub(crate) async fn load(
-        orch: &Orchestrator,
-        run_context: Option<&RunContext>,
-    ) -> Result<Self, String> {
-        let reach = cairn_core::internal::authorization::fence::mcp_reach(
-            orch,
-            run_context.map(|ctx| ctx.run_id.as_str()),
-        )
-        .await?;
-        // WHY: a merge can change the project's config, and an agent can install a pack, without the
-        // operator. So a name an agent is allowed means only the workspace's own entry.
-        let project_id = run_context
-            .filter(|_| reach.mcp_servers.is_every())
-            .map(|ctx| ctx.project_id.as_str());
-        let (project, project_servers) =
-            load_project_servers(&orch.db.local, &orch.config_dir, project_id)
-                .await
-                .map_err(|error| unreadable_project_config_refusal(&error))?;
-        Ok(Self {
-            project,
-            project_servers,
-            reach,
-        })
-    }
-
-    pub(crate) fn admit(&self, config_dir: &std::path::Path, server: &str) -> Result<(), String> {
-        if self.reach.mcp_servers.admits(server) {
-            let machine_service = self.reach.is_relay_only()
-                && authored_mcp_servers(config_dir, Some(&self.project_servers))
-                    .get(server)
-                    .is_some_and(|entry| entry.config.transport == MACHINE_SERVICE_TRANSPORT);
-            if machine_service {
-                return Err(format!(
-                    "MCP server '{server}' is a machine service, which is not available to a relay-only agent even when `allowedMcpServers` lists it. Retrying won't change that. File a child issue for work that needs it."
-                ));
-            }
-            return Ok(());
-        }
-        Err(format!(
-            "MCP server '{server}' is not available to this agent, which reaches {}. Its definition's `allowedMcpServers`, and those of the agents above it, set that list, and with `network: relayOnly` an unset list allows none. Retrying won't change that, and only the operator can add a server. File a child issue for work that needs this one.",
-            self.reach.mcp_servers.label()
-        ))
-    }
-
-    pub(crate) fn resolve(
-        &self,
-        config_dir: &std::path::Path,
-        machines: &MachineServiceSnapshot,
-    ) -> HashMap<String, ResolvedMcpServer> {
-        let mut servers =
-            resolve_mcp_server_entries(config_dir, Some(&self.project_servers), machines);
-        servers.retain(|name, entry| entry.is_within(&self.reach, name));
-        servers
-    }
-
-    pub(crate) fn unknown(
-        &self,
-        config_dir: &std::path::Path,
-        server: &str,
-        servers: &HashMap<String, ResolvedMcpServer>,
-    ) -> String {
-        if self.reach.mcp_servers.is_every() {
-            return unknown_server(config_dir, server, servers);
-        }
-        format!(
-            "This agent is allowed MCP server '{server}', but the workspace has no ready server of that name. An agent with a list of allowed servers reaches only those in workspace settings and machine services that ship with Cairn, never another pack's server or one from the project's .cairn/config.yaml. Ask the operator to add it to workspace settings."
-        )
-    }
-}
-
 pub struct McpCaller {
     session_key: String,
+    project: Option<cairn_core_base::project_source_context::ProjectSourceContext>,
     project_id: Option<String>,
-    run: RunServers,
+    project_servers: HashMap<String, McpServerConfig>,
     servers: HashMap<String, ResolvedMcpServer>,
     machines: MachineServiceSnapshot,
 }
@@ -125,15 +46,19 @@ impl McpCaller {
             .as_ref()
             .map(|c| c.job_id.clone())
             .unwrap_or_else(|| request.cwd.clone());
-        let run = RunServers::load(orch, run_context.as_ref()).await?;
+        let (project, project_servers) = run_project_servers(
+            orch,
+            run_context.as_ref().map(|ctx| ctx.project_id.as_str()),
+        )
+        .await?;
         let machines = MachineServiceSnapshot::capture(orch);
-        let servers = run.resolve(&orch.config_dir, &machines);
+        let servers =
+            resolve_mcp_server_entries(&orch.config_dir, Some(&project_servers), &machines);
         Ok(Self {
             session_key,
-            project_id: run_context
-                .filter(|_| run.reach.mcp_servers.is_every())
-                .map(|ctx| ctx.project_id),
-            run,
+            project,
+            project_id: run_context.map(|ctx| ctx.project_id),
+            project_servers,
             servers,
             machines,
         })
@@ -144,9 +69,9 @@ impl McpCaller {
             db: &orch.db.local,
             config_dir: &orch.config_dir,
             session_key: &self.session_key,
-            project: self.run.project.as_ref(),
+            project: self.project.as_ref(),
             project_id: self.project_id.as_deref(),
-            project_servers: &self.run.project_servers,
+            project_servers: &self.project_servers,
             machines: &self.machines,
         }
     }
@@ -156,11 +81,10 @@ impl McpCaller {
         orch: &Orchestrator,
         server: &str,
     ) -> Result<(String, String), String> {
-        self.run.admit(&orch.config_dir, server)?;
         let entry = self
             .servers
             .get(server)
-            .ok_or_else(|| self.run.unknown(&orch.config_dir, server, &self.servers))?;
+            .ok_or_else(|| unknown_server(&orch.config_dir, server, &self.servers))?;
         let target = self.read_context(orch).target(server, entry);
         Ok((self.session_key.clone(), target.credential_key))
     }
@@ -170,6 +94,15 @@ type RunProjectServers = (
     Option<cairn_core_base::project_source_context::ProjectSourceContext>,
     HashMap<String, McpServerConfig>,
 );
+
+pub(crate) async fn run_project_servers(
+    orch: &Orchestrator,
+    project_id: Option<&str>,
+) -> Result<RunProjectServers, String> {
+    load_project_servers(&orch.db.local, &orch.config_dir, project_id)
+        .await
+        .map_err(|error| unreadable_project_config_refusal(&error))
+}
 
 async fn load_project_servers(
     db: &LocalDb,
@@ -196,10 +129,9 @@ pub async fn handle_mcp_read(
     let caller = McpCaller::resolve(orch, request).await?;
 
     if let Some(server) = server.as_deref() {
-        caller.run.admit(&orch.config_dir, server)?;
         if let Some(entry) = cairn_core::config::mcp_servers::machine_service_entry_named(
             &orch.config_dir,
-            Some(&caller.run.project_servers),
+            Some(&caller.project_servers),
             server,
         ) {
             let key = match entry {
@@ -235,10 +167,6 @@ pub async fn handle_mcp_read(
     let read = caller.read_context(orch);
 
     match (server, resource) {
-        (None, _) if servers.is_empty() && !caller.run.reach.mcp_servers.is_every() => Ok(format!(
-            "This agent reaches {}, and none is ready in the workspace. Only the operator can change its `allowedMcpServers`.",
-            caller.run.reach.mcp_servers.label()
-        )),
         (None, _) => {
             let instances_for = |key: &MachineServiceKey| {
                 cairn_fleet::project_services::machine::instances(orch, key)
@@ -247,13 +175,13 @@ pub async fn handle_mcp_read(
         }
         (Some(server), None) => {
             let Some(entry) = servers.get(&server) else {
-                return Err(caller.run.unknown(&orch.config_dir, &server, servers));
+                return Err(unknown_server(&orch.config_dir, &server, servers));
             };
             Ok(describe_server(gateway.as_ref(), &read, &read.target(&server, entry)).await)
         }
         (Some(server), Some(uri)) => {
             let Some(entry) = servers.get(&server) else {
-                return Err(caller.run.unknown(&orch.config_dir, &server, servers));
+                return Err(unknown_server(&orch.config_dir, &server, servers));
             };
             let uri = cairn_common::mcp_address::external_uri(&server, &uri);
             let target = read.target(&server, entry);

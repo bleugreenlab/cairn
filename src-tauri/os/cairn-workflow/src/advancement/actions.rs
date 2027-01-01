@@ -349,12 +349,10 @@ async fn find_parent_job_id_conn(
             &edge.source_node_id,
         )
         .await?;
-        if let Some(parent_job) = parent_job {
-            return Ok(Some(parent_job.id));
-        }
+        return Ok(parent_job.map(|j| j.id));
     }
 
-    crate::db_records::branch_carrier_of_execution_conn(conn, execution_id).await
+    Ok(None)
 }
 
 use crate::checkpoint_runs::{

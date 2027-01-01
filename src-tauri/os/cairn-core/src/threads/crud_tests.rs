@@ -84,21 +84,6 @@ async fn an_agent_cannot_widen_a_confined_thread_and_a_missing_copy_stops_it() {
     assert_eq!(reach().await, Some(AgentReach::NARROWEST));
     let job_id = session_job_id(db, &thread.id).await.unwrap().unwrap();
 
-    define(
-        &orch,
-        "listed",
-        "fence: deny\nnetwork: relayOnly\nallowedMcpServers: [bugs]\n",
-    );
-    let error = set(Some("workspace:listed"), ThreadEditor::Agent)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains(Fence::WIDENING_RULE) && error.contains("`bugs`"),
-        "{error}"
-    );
-    assert_eq!(reach().await, Some(AgentReach::NARROWEST));
-
     for wider in [Some("thread"), None, Some("confined")] {
         let error = set(wider, ThreadEditor::Agent)
             .await

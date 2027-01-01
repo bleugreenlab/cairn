@@ -11,7 +11,6 @@ use turso::Value;
 
 use super::{source_key, SearchDocument};
 use crate::models::SearchContentType;
-use crate::storage::address_lookup::{jobs_turn_numbers, JobTurnNumbers};
 use crate::storage::{fold_if_due, DbResult, FoldTally, LocalDb, Migration, RowExt};
 
 pub const SEARCH_SCHEMA_VERSION: &str = "2";
@@ -260,73 +259,6 @@ pub(super) async fn recorded_job_project(db: &LocalDb, job_id: &str) -> DbResult
         |row| row.text(0),
     )
     .await
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct StoredTurn {
-    pub(super) key: String,
-    turn: Option<i64>,
-    uri_tail: String,
-}
-
-impl StoredTurn {
-    pub(super) fn renumbered(self, number: i64) -> Option<Self> {
-        if self.turn == Some(number) {
-            return None;
-        }
-        let chat = match self.turn {
-            Some(turn) => self.uri_tail.strip_suffix(&format!("/turn/{turn}"))?,
-            None => &self.uri_tail,
-        };
-        let uri_tail = chat
-            .ends_with("/chat")
-            .then(|| format!("{chat}/turn/{number}"))?;
-        Some(Self {
-            key: self.key,
-            turn: Some(number),
-            uri_tail,
-        })
-    }
-}
-
-pub(super) async fn stored_turns(db: &LocalDb, job_id: &str) -> DbResult<Vec<StoredTurn>> {
-    db.query_all(
-        "SELECT key, turn, uri_tail FROM search_documents
-          WHERE job_id = ?1 AND kind = 'chat_turn'",
-        (job_id.to_string(),),
-        |row| {
-            Ok(StoredTurn {
-                key: row.text(0)?,
-                turn: row.opt_i64(1)?,
-                uri_tail: row.text(2)?,
-            })
-        },
-    )
-    .await
-}
-
-pub(super) async fn renumber_turns(db: &LocalDb, turns: Vec<StoredTurn>) -> DbResult<()> {
-    for chunk in turns.chunks(REBUILD_CHUNK) {
-        let chunk = chunk.to_vec();
-        db.write(move |conn| {
-            let chunk = chunk.clone();
-            Box::pin(async move {
-                for turn in chunk {
-                    conn.execute(
-                        "UPDATE search_documents
-                            SET turn = ?2, uri_tail = ?3, authored_uri_tail = NULL
-                          WHERE key = ?1",
-                        turso::params![turn.key, turn.turn, turn.uri_tail],
-                    )
-                    .await?;
-                }
-                Ok(())
-            })
-        })
-        .await?;
-        fold_if_past_threshold(db).await;
-    }
-    Ok(())
 }
 
 pub(super) async fn schema_version(db: &LocalDb) -> DbResult<Option<String>> {
@@ -589,6 +521,7 @@ struct JobNav {
     task_segment: Option<String>,
     thread_id: Option<String>,
     exec_seq: Option<i64>,
+    primary_session_id: Option<String>,
     issue_id: Option<String>,
 }
 
@@ -605,8 +538,7 @@ pub(super) struct Locator {
     request_numbers: HashMap<String, i64>,
     notice_addresses: HashMap<String, String>,
     message_numbers: HashMap<String, i64>,
-    turns: HashMap<String, (String, i64)>,
-    turn_numbers: HashMap<String, JobTurnNumbers>,
+    turns: HashMap<String, (Option<String>, i64)>,
     authored_runs: HashMap<String, i64>,
 }
 
@@ -625,7 +557,6 @@ impl Locator {
         let mut notices = BTreeSet::new();
         let mut messages = BTreeSet::new();
         let mut turns = BTreeSet::new();
-        let mut numbered_jobs = BTreeSet::new();
         let mut authored_runs = BTreeSet::new();
         let mut any = false;
         for document in documents {
@@ -634,10 +565,7 @@ impl Locator {
             issues.extend(document.party_issues.iter().cloned());
             jobs.extend(document.job_id.clone());
             jobs.extend(document.recipient_jobs.iter().cloned());
-            if document.turn_id.is_some() {
-                turns.extend(document.turn_id.clone());
-                numbered_jobs.extend(document.job_id.clone());
-            }
+            turns.extend(document.turn_id.clone());
             authored_runs.extend(document.authored_event.iter().map(|(run, _)| run.clone()));
             let id = document.source_id.clone();
             match document.content_type {
@@ -672,15 +600,7 @@ impl Locator {
         let pair_int = |row: &turso::Row| Ok((row.text(0)?, row.i64(1)?));
         let jobs = by_ids(db, jobs, job_nav_sql, job_nav_row).await?;
         issues.extend(jobs.values().filter_map(|nav| nav.issue_id.clone()));
-        let numbered_jobs: Vec<String> = numbered_jobs.into_iter().collect();
-        let turn_numbers = db
-            .read(|conn| {
-                let numbered_jobs = numbered_jobs.clone();
-                Box::pin(async move { jobs_turn_numbers(conn, &numbered_jobs).await })
-            })
-            .await?;
         Ok(Self {
-            turn_numbers,
             project_keys: db
                 .query_all("SELECT id, key FROM projects", (), pair_text)
                 .await?
@@ -782,7 +702,7 @@ impl Locator {
                 db,
                 turns,
                 |p| format!("SELECT id, session_id, sequence FROM turns WHERE id IN ({p})"),
-                |row| Ok((row.text(0)?, (row.text(1)?, row.i64(2)?))),
+                |row| Ok((row.text(0)?, (row.opt_text(1)?, row.i64(2)?))),
             )
             .await?,
         })
@@ -900,7 +820,7 @@ impl Locator {
                     document.content_type,
                     SearchContentType::Event | SearchContentType::Artifact
                 ) {
-                    if let Some(turn_seq) = self.turn_number(document) {
+                    if let Some(turn_seq) = self.addressable_turn(document, nav) {
                         turn = Some(turn_seq);
                     }
                 }
@@ -1087,14 +1007,13 @@ impl Locator {
         threads.chain(issues).collect()
     }
 
-    fn turn_number(&self, document: &SearchDocument) -> Option<i64> {
+    fn addressable_turn(&self, document: &SearchDocument, nav: Option<&JobNav>) -> Option<i64> {
         if document.content_type != SearchContentType::Event {
             return None;
         }
-        let (session, sequence) = self.turns.get(document.turn_id.as_ref()?)?;
-        self.turn_numbers
-            .get(document.job_id.as_ref()?)?
-            .number(session, *sequence)
+        let (turn_session, sequence) = self.turns.get(document.turn_id.as_ref()?)?;
+        let session = turn_session.as_ref().or(document.session_id.as_ref());
+        (nav?.primary_session_id.as_ref() == session).then_some(*sequence)
     }
 }
 
@@ -1141,6 +1060,11 @@ fn job_nav_sql(placeholders: &str) -> String {
                 COALESCE(parent.uri_segment, job.uri_segment),
                 CASE WHEN job.parent_job_id IS NULL THEN NULL ELSE job.uri_segment END,
                 COALESCE(exec.seq, parent_exec.seq),
+                (SELECT run.session_id
+                   FROM runs run
+                  WHERE run.job_id = job.id
+                  ORDER BY run.created_at ASC
+                  LIMIT 1),
                 COALESCE(job.thread_id, parent.thread_id),
                 COALESCE(job.issue_id, parent.issue_id)
            FROM jobs job
@@ -1158,8 +1082,9 @@ fn job_nav_row(row: &turso::Row) -> DbResult<(String, JobNav)> {
             node_segment: row.opt_text(1)?,
             task_segment: row.opt_text(2)?,
             exec_seq: row.opt_i64(3)?,
-            thread_id: row.opt_text(4)?,
-            issue_id: row.opt_text(5)?,
+            primary_session_id: row.opt_text(4)?,
+            thread_id: row.opt_text(5)?,
+            issue_id: row.opt_text(6)?,
         },
     ))
 }

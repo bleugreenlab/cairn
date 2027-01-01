@@ -1544,10 +1544,6 @@ pub async fn produce_cairn_resource(
         Err(error) => return RenderedResource::failed(error, None),
     };
 
-    if let Err(error) = super::browsers::refuse_relay_only(orch, request, &resource).await {
-        return RenderedResource::failed(error, None);
-    }
-
     if matches!(
         resource,
         CairnResource::NodeChatEvent { .. } | CairnResource::TaskChatEvent { .. }
@@ -6637,7 +6633,7 @@ mod tests {
         assert!(!all.body.contains("quoteonly") && !all.body.contains("legacy"));
         let annotated_uri = "cairn://p/p/1/1/builder/chat/turn/1";
         assert!(all.body.contains(annotated_uri), "{}", all.body);
-        let secondary_uri = "cairn://p/p/1/1/builder/chat/turn/8";
+        let secondary_uri = "cairn://p/p/1/1/builder/chat/2/3";
         assert!(all.body.contains(secondary_uri), "{}", all.body);
         let excerpt = all
             .body

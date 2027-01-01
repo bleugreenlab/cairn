@@ -1822,7 +1822,6 @@ checks:
     - scripts/lib/rust-process-outcome.ts
     - scripts/lib/skip-ledger.test.ts
     - scripts/lib/skip-ledger.ts
-    - scripts/lib/unrecorded-skips.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts
     # The Bun pin, and the config `bun test` reads.

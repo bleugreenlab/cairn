@@ -6,7 +6,7 @@ pub mod onboarding;
 pub mod root;
 pub(crate) use cairn_db::lineage::{is_dormant_thread_session, thread_status_conn};
 
-pub(crate) use definition::thread_reach;
+pub(crate) use definition::thread_network;
 pub use definition::{default_thread_definition, resolve_thread_definition, ThreadDefinition};
 
 use cairn_core_base::storage::LocalDb;

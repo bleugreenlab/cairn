@@ -98,15 +98,6 @@ use cairn_core::config::mcp_servers::*;
 use cairn_core::security::secret_store::open_for_test;
 use tempfile::TempDir;
 
-fn prompt_mcp_servers(
-    config_dir: &Path,
-    project: Option<&HashMap<String, McpServerConfig>>,
-    machines: &MachineServiceSnapshot,
-) -> HashMap<String, McpServerConfig> {
-    let reach = cairn_core::models::AgentReach::WIDEST;
-    cairn_core::config::mcp_servers::prompt_mcp_servers(&reach, config_dir, project, machines)
-}
-
 fn resolve_mcp_servers(
     config_dir: &Path,
     project: Option<&HashMap<String, McpServerConfig>>,
@@ -481,43 +472,6 @@ mod machine_service_gate {
             Some(entry.config.clone())
         );
         assert_eq!(verdict(&home, &machines), None);
-    }
-
-    #[test]
-    fn the_prompt_and_the_registry_hold_a_listed_pack_server_to_one_rule() {
-        use cairn_core::models::{AgentNetwork, AgentReach};
-        let listed = ["probe-mcp".to_string(), "gateway".to_string()];
-        let entries = format!("{ENTRY}  gateway:\n    command: sh\n");
-        for (service, machines) in [
-            (
-                manifest("mcp-stdio"),
-                snapshot(&[("m1", InstanceState::Ready)]),
-            ),
-            (fleet_manifest(), fleet_snapshot(InstanceState::Ready)),
-        ] {
-            let (_dir, home) = installed(&[("probe", service)], &entries);
-            for (network, allowed, expected) in [
-                (AgentNetwork::Ambient, None, &["gateway", "probe-mcp"][..]),
-                (AgentNetwork::Ambient, Some(&listed[..]), &["probe-mcp"]),
-                (AgentNetwork::RelayOnly, Some(&listed[..]), &[]),
-            ] {
-                let reach = AgentReach::new(None, Some(network), allowed);
-                let mut prompt: Vec<_> = cairn_core::config::mcp_servers::prompt_mcp_servers(
-                    &reach, &home, None, &machines,
-                )
-                .into_keys()
-                .collect();
-                prompt.sort();
-                let mut registry: Vec<_> = resolve_mcp_server_entries(&home, None, &machines)
-                    .into_iter()
-                    .filter(|(name, entry)| entry.is_within(&reach, name))
-                    .map(|(name, _)| name)
-                    .collect();
-                registry.sort();
-                assert_eq!(prompt, expected, "{network:?} {allowed:?}");
-                assert_eq!(registry, expected, "{network:?} {allowed:?}");
-            }
-        }
     }
 
     #[test]

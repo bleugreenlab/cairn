@@ -24,42 +24,6 @@ pub const LIVE_JOB_PREDICATE: &str = concat!(
                   ) )"
 );
 
-pub const BRANCH_CARRIER_PREDICATE: &str = "j.status = 'complete' AND j.agent_config_id IS NULL
-    AND j.recipe_node_id IS NULL AND j.parent_job_id IS NULL AND j.current_session_id IS NULL
-    AND j.thread_id IS NULL AND j.execution_id IS NOT NULL AND j.branch IS NOT NULL";
-
-pub async fn is_branch_carrier_conn(
-    conn: &crate::storage::TrackedConnection,
-    job_id: &str,
-) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
-            &format!("SELECT 1 FROM jobs j WHERE j.id = ?1 AND {BRANCH_CARRIER_PREDICATE}"),
-            (job_id,),
-        )
-        .await?;
-    Ok(rows.next().await?.is_some())
-}
-
-pub async fn branch_carrier_of_execution_conn(
-    conn: &crate::storage::TrackedConnection,
-    execution_id: &str,
-) -> DbResult<Option<String>> {
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT j.id FROM jobs j
-                  WHERE j.execution_id = ?1 AND {BRANCH_CARRIER_PREDICATE} LIMIT 1"
-            ),
-            (execution_id,),
-        )
-        .await?;
-    match rows.next().await? {
-        Some(row) => row.text(0).map(Some),
-        None => Ok(None),
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DbJob {
     pub id: String,

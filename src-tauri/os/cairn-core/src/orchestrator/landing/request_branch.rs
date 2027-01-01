@@ -109,7 +109,7 @@ pub(crate) async fn discard_sync_branch(
     .await
 }
 
-pub(super) async fn project_store(
+async fn project_store(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<(std::sync::Arc<LocalDb>, PathBuf), String> {
@@ -144,7 +144,6 @@ pub(crate) async fn seal_request_edits<T>(
     target: &str,
     plan: impl FnOnce(&cairn_core_base::jj::JjEnv, &Path, &str) -> Result<PlannedEdits<T>, String>,
 ) -> Result<Option<SealedEdits<T>>, String> {
-    refuse_other_branches(branch)?;
     sealing(
         orch,
         project_id,
@@ -176,7 +175,6 @@ pub async fn seal_request_head<T>(
     target: &str,
     plan: impl FnOnce(&cairn_core_base::jj::JjEnv, &Path, &str) -> Result<Result<String, T>, String>,
 ) -> Result<Result<SealedEdits<()>, T>, String> {
-    refuse_other_branches(branch)?;
     sealing(
         orch,
         project_id,
@@ -201,23 +199,18 @@ pub async fn seal_request_head<T>(
     .await
 }
 
-fn refuse_other_branches(branch: &str) -> Result<(), String> {
-    if cairn_core_base::jj::is_request_branch(branch) {
-        Ok(())
-    } else {
-        Err(format!(
-            "refusing to seal `{branch}`: it is not a request branch"
-        ))
-    }
-}
-
-pub(super) async fn sealing<R>(
+async fn sealing<R>(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
     what: &str,
     seal: impl FnOnce(&cairn_core_base::jj::JjEnv, &Path) -> Result<R, String>,
 ) -> Result<R, String> {
+    if !cairn_core_base::jj::is_request_branch(branch) {
+        return Err(format!(
+            "refusing to seal `{branch}`: it is not a request branch"
+        ));
+    }
     let (db, store) = project_store(orch, project_id).await?;
     let reservation = orch
         .reserve_branches(&store, &[branch], what, LANDING_RESERVATION_WAIT)

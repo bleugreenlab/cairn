@@ -5,7 +5,7 @@ pub use addon::{AddonArtifact, AddonDelegate, AddonFrontmatter, PinnedAddon};
 pub mod allotment;
 mod artifact;
 mod batched_merge;
-pub use batched_merge::{BatchedMergeSettings, WaitingPull, MAX_BATCH_PRS};
+pub use batched_merge::{BatchedMergeSettings, MAX_BATCH_PRS};
 mod check_result;
 pub use check_result::{CheckResultIdentity, RecordedCheckObservation};
 pub mod commit_refusal;
@@ -127,7 +127,7 @@ pub use agent::{
     UpdateAgentConfig,
 };
 
-pub use permissions::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox, McpReach};
+pub use permissions::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox};
 
 pub use docs::{DocContent, DocFile, DocReference};
 

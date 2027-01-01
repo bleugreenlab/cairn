@@ -1333,7 +1333,6 @@ impl Drop for ServingClaim {
 }
 
 pub fn on_branch_hold_released(orch: &Orchestrator, job_id: &str) {
-    crate::orchestrator::lifecycle::dead_air::forget_head(job_id);
     let (orch, job_id) = (orch.clone(), job_id.to_string());
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         log::warn!("branch hold of job {job_id} released outside a runtime; served at next start");

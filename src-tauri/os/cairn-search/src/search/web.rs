@@ -49,17 +49,6 @@ pub(super) async fn run(
     audit.status = Some("unconfigured");
     let empty = |body| Reply::guidance(page(body, offset, limit, Vec::new(), false));
     let started = Instant::now();
-    if let Err(error) = cairn_core::internal::authorization::fence::refuse_relay_only_web(
-        orch,
-        request.run_id.as_deref(),
-        "A web search",
-    )
-    .await
-    {
-        audit.status = Some("refused");
-        audit.refusal = Some(super::outbound::Refusal::Setting.name());
-        return Err(error);
-    }
     let mut active = match web_providers::resolve(&orch.config_dir, Slot::WebSearch) {
         Resolved::Unconfigured => {
             return Ok(empty(no_provider_message(&web_providers::offered_labels(
@@ -527,43 +516,11 @@ mod tests {
                VALUES ('i', 'p', 7, 'quill feathers', 'active', 1, 1);
              INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
                VALUES ('e', 'recipe', 'i', 'p', 'running', 1, 1);
-             INSERT INTO jobs(id, execution_id, agent_config_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
-               VALUES ('j', 'e', 'open', 'i', 'p', 'Builder', 'running', 1, 1, 'builder'),
-                      ('k', 'e', 'confined', 'i', 'p', 'Confined', 'running', 1, 1, 'confined');
+             INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+               VALUES ('j', 'e', 'i', 'p', 'Builder', 'running', 1, 1, 'builder');
              INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)
-               VALUES ('r', 'i', 'p', 'j', 'live', 1, 1), ('q', 'i', 'p', 'k', 'live', 1, 1);",
+               VALUES ('r', 'i', 'p', 'j', 'live', 1, 1);",
         ).await.unwrap();
-        let agent = |id: &str, network: &str| {
-            let snapshot = serde_json::json!({
-                "id": id, "name": id, "description": "", "prompt": "", "network": network
-            });
-            (id.to_string(), serde_json::from_value(snapshot).unwrap())
-        };
-        let snapshot = cairn_core::models::ExecutionSnapshot::new(
-            cairn_core::models::RecipeSnapshot {
-                id: "recipe".into(),
-                name: "R".into(),
-                description: None,
-                trigger: cairn_core::models::RecipeTrigger::Manual,
-                nodes: Vec::new(),
-                edges: Vec::new(),
-            },
-            [agent("open", "ambient"), agent("confined", "relayOnly")].into(),
-            Default::default(),
-            cairn_core::models::TriggerContext {
-                issue_id: Some("i".into()),
-                project_id: "p".into(),
-                trigger_type: cairn_core::models::TriggerType::Manual,
-                event_payload: None,
-                initiated_via: None,
-            },
-        );
-        db.execute(
-            "UPDATE executions SET snapshot=?1 WHERE id='e'",
-            (snapshot.to_json().unwrap(),),
-        )
-        .await
-        .unwrap();
         db.execute(
             "UPDATE projects SET repo_path=?1 WHERE id='p'",
             (repo.to_string_lossy().into_owned(),),
@@ -698,21 +655,6 @@ mod tests {
                     ..request.clone()
                 };
                 let calls_before = calls.lock().unwrap().len();
-                let confined = McpCallbackRequest {
-                    run_id: Some("q".into()),
-                    ..request.clone()
-                };
-                let local = resource::page(&orch, &confined, &project, &thin)
-                    .await
-                    .unwrap();
-                assert!(local.body.contains("cairn://p/p/7"), "{}", local.body);
-                assert!(!local.body.contains("This query was sent"));
-                let asked = resource::page(&orch, &confined, &CairnResource::SearchWeb, &thin)
-                    .await
-                    .err()
-                    .unwrap();
-                assert!(asked.contains("`network: relayOnly`"), "{asked}");
-                assert_eq!(calls.lock().unwrap().len(), calls_before);
                 let refused = resource::page(&orch, &external, &project, &thin)
                     .await
                     .unwrap();
@@ -946,7 +888,7 @@ mod tests {
             ("path".to_string(), 1),
             ("principal".to_string(), 3),
             ("scope".to_string(), 1),
-            ("setting".to_string(), 3),
+            ("setting".to_string(), 2),
             ("unconfigured".to_string(), 1),
         ];
         let mut decisions = Vec::new();

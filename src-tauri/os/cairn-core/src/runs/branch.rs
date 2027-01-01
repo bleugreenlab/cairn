@@ -1647,22 +1647,8 @@ async fn unsettled_merge(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Result<Option<UnsettledMerge>, String> {
-    let job_id = job_id.to_string();
-    db.read(move |conn| {
-        let job_id = job_id.clone();
-        Box::pin(async move { unsettled_merge_conn(conn, &job_id).await })
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-pub(crate) async fn unsettled_merge_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    job_id: &str,
-) -> cairn_core_base::storage::DbResult<Option<UnsettledMerge>> {
-    use cairn_db::storage::QueryConn as _;
-    let found = conn
-        .query_first_row(
+    let found = db
+        .query_opt(
             "SELECT (SELECT l.state FROM merge_attempt_events l
                       WHERE l.attempt_id = e.attempt_id ORDER BY l.sequence DESC LIMIT 1),
                     json_extract(e.detail, '$.pullRequest.head'),
@@ -1685,13 +1671,11 @@ pub(crate) async fn unsettled_merge_conn(
                       ORDER BY l.sequence DESC LIMIT 1)
                     IN ('executing', 'indeterminate')
               ORDER BY e.created_at DESC LIMIT 1",
-            params![job_id],
+            params![job_id.to_string()],
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
         )
-        .await?
-        .map(|row| -> cairn_core_base::storage::DbResult<_> {
-            Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?))
-        })
-        .transpose()?;
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(
         found.map(|(state, head, blocked)| match (state.as_str(), head) {
             (_, Some(_)) if blocked.is_some() => UnsettledMerge::AnswerLost { blocked },

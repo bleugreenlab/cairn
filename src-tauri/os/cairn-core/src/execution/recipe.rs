@@ -142,33 +142,6 @@ pub async fn start_execution_and_advance(
     .await
 }
 
-pub fn prepare_pull_request_launch(
-    project_id: &str,
-    branch: &str,
-    now: i64,
-) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
-    let (id, name) = ("branch-pull-request", "Pull request");
-    let nodes = serde_json::json!([{
-        "id": "pr", "nodeType": "pr", "name": "PR", "position": {"x": 0.0, "y": 0.0}
-    }]);
-    let recipe = serde_json::from_value(serde_json::json!({
-        "id": id, "name": name, "trigger": "manual", "projectId": project_id, "isSystem": true,
-        "version": 1, "nodes": nodes, "edges": [], "createdAt": now, "updatedAt": now
-    }))
-    .map_err(|error| format!("the pull request recipe is malformed: {error}"))?;
-    let snapshot = serde_json::from_value(serde_json::json!({
-        "recipe": {
-            "id": id, "name": name, "trigger": "manual", "nodes": nodes, "edges": []
-        },
-        "agents": {}, "skills": {},
-        "triggerContext": {"projectId": project_id, "triggerType": "manual"},
-        "adoptedBranch": branch,
-        "createdAt": now
-    }))
-    .map_err(|error| format!("the pull request snapshot is malformed: {error}"))?;
-    Ok((recipe, snapshot))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn start_prepared_execution(
     orch: &Orchestrator,

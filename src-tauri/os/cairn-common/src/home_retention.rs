@@ -800,12 +800,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "voice",
         Singleton("the installed-components manifest"),
     ),
-    file(
-        "voice.lock",
-        "cairn-voice-service owner",
-        "voice",
-        Singleton("the voice service's owner lock"),
-    ),
     dir(
         crate::imports::IMPORTS_ROOT_DIR,
         "desktop attachment imports",

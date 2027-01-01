@@ -12385,11 +12385,6 @@ pub struct LearnedResourceEstimate {
 /// and would ignore the resident's flag and start it with open network.
 /// Older executors: gated by [`PeerFeature::RelayOnlyNetwork`]. They keep taking
 /// all other work.
-///
-/// The runner also reads which external MCP servers an agent may reach when it reads
-/// the agent's fence and network. It decides web, browser and MCP refusals itself and
-/// sends the same sandbox mode and placement requirement as before, so an older
-/// executor receives nothing new.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 228;
 
 #[cfg(test)]

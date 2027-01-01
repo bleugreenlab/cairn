@@ -252,7 +252,6 @@ pr_conflict_probes project_id:0o branch:0o source_head:0o base_head:0o result_js
 pr_node_port_fires id:0o execution_id:0o recipe_node_id:0o port:0o fired_at:0o
 pr_publish_attempts id:0o action_run_id:0o cycle:0o attempt:0o input_revision:0o outcome:0o detail:0o started_at:0o settled_at:0o dispatched_at:0o
 batch_merge_members id:0o project_id:0o merge_request_id:0o issue_id:0o execution_id:0o job_id:0o pr_number:0o head_sha:0o merge_method:0o actor_kind:0o actor_identity:0o surface:0o notification_destination:0o precondition:0o enrolled_at:0o batch_issue_id:0o batch_seq:0o squash_commit_sha:0o status:0o bounce_count:0o ejected_reason:0o outcome:0o notified:0o updated_at:0o
-merge_batches id:0o project_id:0o seq:0o branch:0o parent_thread_id:0o issue_id:0o execution_id:0o state:0o remediation_execution_id:0o lane_retries:0o lane_retry_head:0o created_at:0o updated_at:0o
 merge_intents merge_request_id:0o intent_id:0o head_sha:0o actor_kind:0o actor_identity:0o surface:0o notification_destination:0o method:0o precondition:0o state:0o outcome:0o settled_at:0o notified:0o
 pr_resolution_attributions id:0o merge_request_id:0o action:0o actor_kind:0o actor_identity:0o surface:0o lane_snapshot:0o created_at:0o
 pr_submissions id:0o project_id:0o issue_id:0o execution_id:0o job_id:0o node_id:0o merge_request_id:0o pr_number:0o branch:0o head_oid:0o base_oid:0o generation:0o artifact_id:0o artifact_version:0o publish_attempt_id:0o carried_from:0o submitted_at_ms:0o superseded_at_ms:0o superseded_by:0o

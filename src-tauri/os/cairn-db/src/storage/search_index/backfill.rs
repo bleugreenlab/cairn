@@ -2,12 +2,7 @@ use super::super::{DbResult, LocalDb, RowExt};
 
 pub const WINDOW: i64 = 2000;
 
-// WHY: one job's renumbering can read every archived pack it ever wrote, and a drain holds
-// live indexing until its batch is done.
-const JOB_WINDOW: i64 = 200;
-
 struct Source {
-    window: i64,
     table: &'static str,
     id_column: &'static str,
     filter: Option<&'static str>,
@@ -18,7 +13,6 @@ struct Source {
 
 fn source(name: &str) -> Option<Source> {
     let upsert = |table, id_column, filter, outbox_table, content_type| Source {
-        window: WINDOW,
         table,
         id_column,
         filter,
@@ -46,19 +40,7 @@ fn source(name: &str) -> Option<Source> {
             "question",
         ),
         "threads-v1" => upsert("threads", "id", None, "threads", "thread"),
-        "job-turn-numbers-v1" => Source {
-            window: JOB_WINDOW,
-            table: "jobs",
-            id_column: "id",
-            filter: Some(
-                "(SELECT COUNT(DISTINCT r.session_id) FROM runs r WHERE r.job_id = jobs.id) > 1",
-            ),
-            outbox_table: super::JOB_TURNS_OUTBOX_TABLE,
-            content_type: "event",
-            op: "resync",
-        },
         "thread-rows-seconds-v1" => Source {
-            window: WINDOW,
             table: "threads",
             id_column: "id",
             filter: None,
@@ -143,7 +125,7 @@ pub async fn enqueue_step(db: &LocalDb) -> DbResult<Option<BackfillStep>> {
             else {
                 return Ok(None);
             };
-            let next = cursor.saturating_add(source.window).min(upper).max(cursor);
+            let next = cursor.saturating_add(WINDOW).min(upper).max(cursor);
             let filter = source
                 .filter
                 .map(|filter| format!(" AND ({filter})"))

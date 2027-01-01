@@ -162,8 +162,6 @@ pub struct AgentSnapshot {
     pub fence: Option<Fence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<AgentNetwork>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_mcp_servers: Option<Vec<String>>,
     #[serde(default, skip_serializing)]
     pub sandbox: Option<LegacySandbox>,
     #[serde(default, skip_serializing)]
@@ -181,11 +179,7 @@ pub struct AgentSnapshot {
 
 impl AgentSnapshot {
     pub fn reach(&self) -> AgentReach {
-        AgentReach::new(
-            self.fence,
-            self.network,
-            self.allowed_mcp_servers.as_deref(),
-        )
+        AgentReach::new(self.fence, self.network)
     }
 
     pub fn selection_for_node(
@@ -502,7 +496,6 @@ mod tests {
                     skills: Some(vec!["data-fetching".to_string()]),
                     fence: None,
                     network: None,
-                    allowed_mcp_servers: None,
                     sandbox: None,
                     on_escape: None,
                     resolved_backend: None,

@@ -8,7 +8,6 @@ use cairn_core::internal::orchestrator::landing::file_history::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::merge_requests::checkout::assert_main_checkout_clean_for_default_merge;
-use cairn_core_base::merge_requests::landing_journal::LandingMark;
 pub(super) use cairn_core_base::merge_requests::landing_journal::{
     journal_merge_attempt_event, journal_merge_attempt_terminal, journal_policy_gate_event,
     JournalEntry, MergeAttemptJournal,
@@ -486,7 +485,6 @@ async fn merge_pr_for_job_measured(
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
-    let _landing = LandingMark::enter(&merge_context.mr.job_id);
     super::merge_metrics::identify(
         &merge_context.mr.mr_id,
         merge_context.mr.github_pr_number,
@@ -627,14 +625,6 @@ async fn merge_pr_for_job_past_barrier(
     if replies_with_lanes && expected.is_none() {
         refuse_active_agent_review(&db, &merge_context).await?;
     }
-    let _batch = crate::batch_coordinator::guard::admit_landing(
-        orch,
-        &db,
-        &merge_context,
-        attribution.as_ref(),
-        expected.is_some(),
-    )
-    .await?;
     let resolution_context = capture_landing_resolution(&db, &merge_context).await?;
     let repo_path = merge_context.mr.repo_path.clone();
 

@@ -192,7 +192,6 @@ const PRODUCTION_HOME: &[&str] = &[
     "uv-cache",
     "voice",
     "voice-components.json",
-    "voice.lock",
     "warm-caches",
     "workflows",
     "worktrees",

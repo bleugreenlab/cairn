@@ -1,6 +1,6 @@
 use crate::callback_fixtures::{change_resource_as_run, read_resource_as_run};
 use crate::common;
-use crate::mcp_run_execution_fixtures::{agent_snapshot, git, request, setup_with_agent};
+use crate::mcp_run_execution_fixtures::{git, request, setup_without_executor};
 use cairn_config::mcp_tools::McpToolCatalog;
 use cairn_core::internal::gateway::{
     McpCallOutcome, McpGateway, McpProgressSink, McpResourceDef, McpResourceTemplateDef,
@@ -137,12 +137,8 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::for_agent(agent_snapshot()).await
-    }
-
-    async fn for_agent(agent: cairn_core::models::AgentSnapshot) -> Self {
         cairn_core::security::secret_store::open_for_test();
-        let (temp, _db, orch, cwd) = setup_with_agent(RUN, false, agent).await;
+        let (temp, _db, orch, cwd) = setup_without_executor(RUN).await;
         let repo = temp.path().join("project");
         for name in ["shared", "wsonly"] {
             cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
@@ -227,21 +223,6 @@ impl Fixture {
         assert_eq!(self.gateway.take(), []);
     }
 
-    async fn assert_withheld(&self, server: &str, reason: &str) {
-        self.gateway.take();
-        for answer in [
-            self.read(&format!("cairn://mcp/{server}")).await,
-            self.read(&format!("cairn://mcp/{server}/res://doc")).await,
-            self.call(server).await,
-            self.restart(server).await,
-        ] {
-            assert!(answer.contains(reason), "{server}: {answer}");
-        }
-        assert_eq!(self.gateway.take(), []);
-        let list = self.read("cairn://mcp").await;
-        assert!(!list.contains(&format!("## {server} ")), "{list}");
-    }
-
     async fn assert_reaches(&self, server: &str, project: Option<&Path>) {
         let key = cairn_config::mcp_servers::credential_key(server, project);
         let list = self.read("cairn://mcp").await;
@@ -281,117 +262,6 @@ async fn an_unreadable_config_refuses_every_external_mcp_name_only_once_trusted(
     fixture.configure("mcpServers:\n  shared: {command: project-command}\n");
     fixture.assert_reaches("shared", Some(&fixture.repo)).await;
     fixture.assert_reaches("wsonly", None).await;
-}
-
-#[tokio::test]
-async fn a_listed_machine_service_is_found_and_called_only_with_ambient_network() {
-    use cairn_core::models::AgentNetwork;
-    for (network, refused) in [
-        (AgentNetwork::RelayOnly, true),
-        (AgentNetwork::Ambient, false),
-    ] {
-        let mut agent = agent_snapshot();
-        agent.network = Some(network);
-        agent.allowed_mcp_servers = Some(vec!["probe-mcp".to_string()]);
-        let fixture = Fixture::for_agent(agent).await;
-        let config = &fixture.orch.config_dir;
-        let resources = tempfile::tempdir().unwrap();
-        let kit = resources.path().join("packs/kit");
-        let service = kit.join("services/probe");
-        std::fs::create_dir_all(&service).unwrap();
-        std::fs::write(
-            kit.join("cairn-pack.yaml"),
-            "id: kit\nname: Kit\nversion: 1.0.0\n",
-        )
-        .unwrap();
-        std::fs::write(
-            service.join("service.yaml"),
-            "name: Probe\nruntime: native\nplacement: per-machine\ntransport: mcp-stdio\nargs: [serve]\nartifacts:\n  version: 1.0.0\n  prove: [--version]\n  targets:\n    x86_64-unknown-linux-gnu:\n      url: https://example.invalid/probe\n      sha256: eb5765e715747caccda94ba30266d6d8616861bc9893ca152700546db938df54\n      size: 10\n      executable: probe\nprobe:\n  args: [status]\n  every: 5m\n  ready: /ready\n",
-        )
-        .unwrap();
-        std::fs::write(
-            kit.join("mcp.yaml"),
-            "mcpServers:\n  probe-mcp: {type: machine-service, service: probe}\n",
-        )
-        .unwrap();
-        cairn_packs::sync_one_pack(
-            &cairn_core_base::services::RealGitClient,
-            &cairn_core_base::services::RealFileSystem,
-            resources.path(),
-            config,
-            "kit",
-        )
-        .unwrap();
-
-        let page = fixture.read("cairn://mcp/probe-mcp").await;
-        let call = fixture.call("probe-mcp").await;
-        for answer in [&page, &call] {
-            assert_eq!(
-                answer.contains("is not available to a relay-only agent"),
-                refused,
-                "{network:?}: {answer}"
-            );
-            assert_eq!(
-                answer.contains("not installed on any machine"),
-                !refused,
-                "{network:?}: {answer}"
-            );
-        }
-        assert_eq!(fixture.gateway.take(), []);
-    }
-}
-
-#[tokio::test]
-async fn an_allowed_name_means_only_the_workspaces_own_server() {
-    use cairn_core::models::AgentNetwork;
-    let agent = |network, allowed: Option<&[&str]>| {
-        let mut agent = agent_snapshot();
-        agent.network = Some(network);
-        agent.allowed_mcp_servers =
-            allowed.map(|names| names.iter().map(ToString::to_string).collect());
-        agent
-    };
-    for network in [AgentNetwork::Ambient, AgentNetwork::RelayOnly] {
-        let fixture = Fixture::for_agent(agent(network, Some(&["shared", "projonly"]))).await;
-        fixture.configure(
-            "mcpServers:\n  shared: {command: project-command}\n  projonly: {command: project-command}\n",
-        );
-        common::trust_project_library(&fixture.orch, "project-rhg").await;
-        fixture.assert_reaches("shared", None).await;
-        fixture
-            .assert_withheld("wsonly", "`allowedMcpServers`")
-            .await;
-        fixture
-            .assert_withheld("projonly", "the workspace has no ready server")
-            .await;
-    }
-    let with_pack = |fixture: &Fixture| {
-        cairn_config::library::test_support::install_pack_lock(
-            &fixture.orch.config_dir,
-            "kit",
-            &[],
-        );
-        std::fs::write(
-            fixture.orch.config_dir.join("packs/kit/mcp.yaml"),
-            "mcpServers:\n  packonly: {command: pack-command}\n",
-        )
-        .unwrap();
-    };
-    let open = Fixture::new().await;
-    with_pack(&open);
-    open.assert_reaches("packonly", None).await;
-    let listed = Fixture::for_agent(agent(AgentNetwork::Ambient, Some(&["packonly"]))).await;
-    with_pack(&listed);
-    listed
-        .assert_withheld("packonly", "the workspace has no ready server")
-        .await;
-
-    let fixture = Fixture::for_agent(agent(AgentNetwork::RelayOnly, None)).await;
-    for server in ["shared", "wsonly"] {
-        fixture
-            .assert_withheld(server, "which reaches no MCP server")
-            .await;
-    }
 }
 
 #[tokio::test]

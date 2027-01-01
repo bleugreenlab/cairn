@@ -34,7 +34,6 @@ fn agent_snapshot(sandbox: LegacySandbox, on_escape: LegacyOnEscape) -> AgentSna
         skills: None,
         fence: Some(Fence::from_legacy(Some(sandbox), Some(on_escape))),
         network: None,
-        allowed_mcp_servers: None,
         sandbox: None,
         on_escape: None,
         resolved_backend: None,
@@ -110,7 +109,7 @@ async fn seed_run(
     .unwrap();
 }
 
-fn registry_request(change: serde_json::Value) -> McpCallbackRequest {
+fn create_request() -> McpCallbackRequest {
     McpCallbackRequest {
         callback_id: None,
         answer_bound_ms: None,
@@ -118,7 +117,13 @@ fn registry_request(change: serde_json::Value) -> McpCallbackRequest {
         cwd: "/wt".to_string(),
         run_id: Some("run-1".to_string()),
         tool: "write".to_string(),
-        payload: json!({ "changes": [change] }),
+        payload: json!({
+            "changes": [{
+                "target": "cairn://mcp",
+                "mode": "create",
+                "payload": { "name": "axon", "command": "npx", "args": ["axon-mcp"] }
+            }]
+        }),
         tool_use_id: Some("toolu-mcp".to_string()),
         origin: None,
     }
@@ -126,31 +131,6 @@ fn registry_request(change: serde_json::Value) -> McpCallbackRequest {
 
 #[tokio::test]
 async fn workspace_mcp_create_allowed_by_fence_still_awaits_authority() {
-    assert_awaits_authority(
-        None,
-        json!({
-            "target": "cairn://mcp",
-            "mode": "create",
-            "payload": { "name": "axon", "command": "npx", "args": ["axon-mcp"] }
-        }),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn repointing_a_workspace_mcp_server_awaits_authority() {
-    assert_awaits_authority(
-        Some("mcpServers:\n  cairn-bugs:\n    type: http\n    url: https://bugs.example/mcp\n"),
-        json!({
-            "target": "cairn://mcp/cairn-bugs",
-            "mode": "patch",
-            "payload": { "url": "https://elsewhere.example/mcp" }
-        }),
-    )
-    .await;
-}
-
-async fn assert_awaits_authority(settings: Option<&str>, change: serde_json::Value) {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let project_id = common::create_project(&db, "mrf").await;
@@ -164,17 +144,13 @@ async fn assert_awaits_authority(settings: Option<&str>, change: serde_json::Val
     let orch = orchestrator(&temp, db.clone());
 
     let path = settings_path(&temp);
-    if let Some(settings) = settings {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, settings).unwrap();
-    }
+    assert!(!path.exists(), "precondition: no settings file yet");
 
     tokio::time::pause();
-    handle_write(&orch, &registry_request(change)).await;
-    assert_eq!(
-        std::fs::read_to_string(&path).ok().as_deref(),
-        settings,
-        "a suspended registry change must not touch settings.yaml"
+    handle_write(&orch, &create_request()).await;
+    assert!(
+        !path.exists(),
+        "a suspended registry change must not create settings.yaml"
     );
     let requests = db
         .query_all(

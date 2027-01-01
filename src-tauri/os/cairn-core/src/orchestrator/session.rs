@@ -3353,7 +3353,6 @@ struct LaunchLibrary {
     project_settings: Option<crate::config::project_settings::ProjectSettingsFile>,
     config_diagnostic: Option<String>,
     external_mcp_refused: bool,
-    mcp_reach: cairn_domain::AgentReach,
     roots: cairn_config::library::LibraryRoots,
     contextual_policy: Option<crate::config::contextual_packages::ContextualPackagesConfig>,
     available_agents: Vec<(String, String)>,
@@ -3417,11 +3416,6 @@ fn load_launch_library(
     }
 
     let read_only = run_db_blocking(|| crate::execution::jobs::run_is_read_only(orch, run_id))?;
-    let mcp_reach = run_db_blocking(|| crate::authorization::fence::mcp_reach(orch, Some(run_id)))
-        .unwrap_or_else(|error| {
-            log::warn!("The prompt for run {run_id} lists every MCP server: {error}");
-            cairn_domain::AgentReach::WIDEST
-        });
     let (available_agents, prompt_profile) = {
         use crate::config::contextual_packages::ContextualPackageKind;
         use crate::config::{agents as config_agents, ConfigResult};
@@ -3452,7 +3446,6 @@ fn load_launch_library(
         project_settings,
         config_diagnostic,
         external_mcp_refused,
-        mcp_reach,
         roots: session_library,
         contextual_policy,
         available_agents,
@@ -3607,17 +3600,14 @@ fn role_prompt_head(
     // WHY: only locally configured server identity belongs in the trusted
     // prompt; remote tool metadata is discovered through MCP resource
     // reads, never through the catalog store during prompt assembly.
-    let reaches_every = library.mcp_reach.mcp_servers.is_every();
-    let mcp_servers = if library.external_mcp_refused && reaches_every {
+    let mcp_servers = if library.external_mcp_refused {
         Default::default()
     } else {
         crate::config::mcp_servers::prompt_mcp_servers(
-            &library.mcp_reach,
             &orch.config_dir,
             library
                 .project_settings
                 .as_ref()
-                .filter(|_| reaches_every)
                 .and_then(|settings| settings.mcp_servers.as_ref()),
             &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
         )

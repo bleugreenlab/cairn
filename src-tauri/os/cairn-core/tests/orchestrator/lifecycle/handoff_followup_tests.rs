@@ -864,17 +864,9 @@ async fn an_undelivered_owed_result_does_not_excuse_a_stranded_head() {
 const NODE_URI: &str = "cairn://p/prj/2/1/builder";
 
 async fn settle_at(orch: &Orchestrator, head: Option<&'static str>) -> MissingHandoff {
-    settle_for(orch, BUILDER, head).await
-}
-
-async fn settle_for(
-    orch: &Orchestrator,
-    builder: &'static str,
-    head: Option<&'static str>,
-) -> MissingHandoff {
     on_blocking(orch, move |orch| {
         cairn_core::execution::handoff_followup::settle_missing_handoff_at_head(
-            orch, builder, "run-b", head,
+            orch, BUILDER, "run-b", head,
         )
         .unwrap()
     })
@@ -1582,139 +1574,6 @@ async fn a_gated_builder_owes_its_handoff_by_head_not_by_artifact() {
         "the next unsubmitted head is asked afresh"
     );
     assert_eq!(unsubmitted_steers(&orch).await.len(), 2);
-}
-
-const SUBMITTED: &str = "h1h1h1h1h1h1h1";
-const CARRIED: &str = "h2h2h2h2h2h2h2";
-
-async fn submitted_builder(db_name: &str, builder: &'static str) -> Orchestrator {
-    let orch = fixture_for(db_name, builder).await;
-    orch.turn_end_tails.set_inline(true);
-    orch.db
-        .local
-        .execute(
-            "UPDATE jobs SET submission_gate = 1, branch = 'agent/i' WHERE id = ?1",
-            params![builder],
-        )
-        .await
-        .unwrap();
-    end_turn(&orch).await;
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO merge_requests (id,job_id,project_id,issue_id,source_branch,target_branch,
-                                         title,status,github_pr_number,head_sha,opened_at,updated_at)
-               VALUES ('mr',?1,'p','i','agent/i','main','T','open',7,?2,11,11)",
-            params![builder, SUBMITTED],
-        )
-        .await
-        .unwrap();
-    submit_head_for(&orch, builder, "pr-1", 1, SUBMITTED).await;
-    orch
-}
-
-fn intent(state: &str) -> String {
-    format!(
-        "INSERT INTO merge_intents (merge_request_id, intent_id, head_sha, actor_kind, surface,
-                                    notification_destination, method, state)
-           VALUES ('mr', 'intent', '{SUBMITTED}', 'operator-ui', 'operator-ui', '', 'squash',
-                   '{state}')"
-    )
-}
-
-fn batch_member(status: &str) -> String {
-    format!(
-        "INSERT INTO batch_merge_members (id, project_id, merge_request_id, job_id, head_sha,
-                                          merge_method, actor_kind, surface,
-                                          notification_destination, enrolled_at, batch_issue_id,
-                                          status, updated_at)
-           VALUES ('member', 'p', 'mr', 'j-builder', '{SUBMITTED}', 'squash', 'operator-ui',
-                   'operator-ui', '', 11, 'batch', '{status}', 11)"
-    )
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_head_moved_by_a_merge_under_way_is_not_an_unsubmitted_handoff() {
-    const DISARM: &str =
-        "UPDATE merge_intents SET state = 'settled', outcome = 'disarmed', settled_at = 12";
-    const EJECT: &str = "UPDATE batch_merge_members
-           SET status = 'ejected', ejected_reason = 'red', outcome = 'ejected'";
-    let cases = [
-        ("armed", intent("armed"), DISARM),
-        ("landing", intent("landing"), DISARM),
-        ("batched", batch_member("batched"), EJECT),
-        ("sealed", batch_member("sealed"), EJECT),
-        (
-            "unsettled-publication",
-            r#"INSERT INTO merge_attempt_events
-                   (event_id, attempt_id, sequence, project_id, merge_request_id, job_id, state,
-                    target_ref, source_ref, policy_json, detail, created_at)
-                 VALUES ('e1', 'a', 1, 'p', 'mr', 'j-builder', 'executing', 't', 's', '{}',
-                         '{"publication":{}}', 11)"#
-                .to_string(),
-            "INSERT INTO merge_attempt_events
-                   (event_id, attempt_id, sequence, project_id, merge_request_id, job_id, state,
-                    target_ref, source_ref, policy_json, created_at)
-                 VALUES ('e2', 'a', 2, 'p', 'mr', 'j-builder', 'failed', 't', 's', '{}', 12)",
-        ),
-        (
-            "merged-then-reopened",
-            "UPDATE merge_requests SET status = 'merged', merged_at = 12,
-                    issue_resolution_generation =
-                        (SELECT resolution_generation FROM issues WHERE id = 'i')"
-                .to_string(),
-            "UPDATE issues SET resolution_generation = resolution_generation + 1 WHERE id = 'i'",
-        ),
-    ];
-    for (case, hold, release) in cases {
-        let orch = submitted_builder(&format!("handoff-merge-{case}.db"), BUILDER).await;
-        orch.db.local.execute_script(hold).await.unwrap();
-        assert_eq!(
-            settle_at(&orch, Some(CARRIED)).await,
-            MissingHandoff::NotOwed,
-            "{case}"
-        );
-        assert!(unsubmitted_steers(&orch).await.is_empty(), "{case}");
-        assert!(parent_pushes(&orch).await.is_empty(), "{case}");
-
-        orch.db.local.execute_script(release).await.unwrap();
-        assert_eq!(
-            settle_at(&orch, Some(CARRIED)).await,
-            MissingHandoff::Asked,
-            "{case} released"
-        );
-        assert_eq!(unsubmitted_steers(&orch).await.len(), 1, "{case} released");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_direct_landing_holds_the_followup_until_its_last_mark_drops() {
-    use cairn_core_base::merge_requests::landing_journal::LandingMark;
-    const LANDING: &str = "j-direct-landing";
-    let orch = submitted_builder("handoff-direct-landing.db", LANDING).await;
-    let landing = LandingMark::enter(LANDING);
-    let refused_second_call = LandingMark::enter(LANDING);
-    drop(refused_second_call);
-    assert_eq!(
-        settle_for(&orch, LANDING, Some(CARRIED)).await,
-        MissingHandoff::NotOwed
-    );
-    drop(landing);
-    assert_eq!(
-        settle_for(&orch, LANDING, Some(CARRIED)).await,
-        MissingHandoff::Asked
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_batch_member_under_conflict_repair_still_owes_its_repaired_head() {
-    let orch = submitted_builder("handoff-batch-rebasing.db", BUILDER).await;
-    orch.db
-        .local
-        .execute_script(batch_member("rebasing"))
-        .await
-        .unwrap();
-    assert_eq!(settle_at(&orch, Some(CARRIED)).await, MissingHandoff::Asked);
 }
 
 #[tokio::test(flavor = "multi_thread")]

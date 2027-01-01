@@ -20,12 +20,6 @@ pub(crate) async fn read_web_markdown(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<String, String> {
-    cairn_core::internal::authorization::fence::refuse_relay_only_web(
-        orch,
-        request.run_id.as_deref(),
-        "A web read",
-    )
-    .await?;
     let payload: ReadWebPayload = super::parse_payload(request)?;
     let target = payload.target.as_str();
 

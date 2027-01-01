@@ -190,7 +190,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn clones_taken_under_concurrent_writes_and_checkpoints_are_committed_prefixes() {
         let temp = tempfile::tempdir().unwrap();
-        if cairn_common::skip_ledger::skip_without_clones(temp.path()) {
+        if !cow::probe(temp.path()).is_supported() {
+            eprintln!("skipping: {:?}", cow::probe(temp.path()));
             return;
         }
         let db = source(temp.path()).await;

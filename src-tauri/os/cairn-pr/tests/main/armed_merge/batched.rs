@@ -20,7 +20,7 @@ impl Scenario {
         Some(s)
     }
 
-    pub(super) async fn member(&self) -> BatchMember {
+    async fn member(&self) -> BatchMember {
         let id = self
             .db()
             .query_opt(
@@ -153,7 +153,7 @@ impl Scenario {
             .unwrap();
     }
 
-    pub(super) async fn repair_notices(&self) -> i64 {
+    async fn repair_notices(&self) -> i64 {
         self.count(
             "SELECT COUNT(*) FROM attention_pushes p JOIN messages m ON m.id = p.fingerprint
               WHERE p.recipient = ?1 AND m.id LIKE 'batch-conflict:%'",
@@ -168,7 +168,7 @@ impl Scenario {
         assert_eq!(self.member().await.status, MemberStatus::Rebasing);
     }
 
-    pub(super) fn main(&self) -> String {
+    fn main(&self) -> String {
         jj_bookmark_commit(
             &self.bin,
             &self.config.path().join("config"),
@@ -522,16 +522,11 @@ async fn cancelling_takes_a_member_out_and_a_reason_ejects_it() {
         s.assert_left(status, expected).await;
         assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "open");
         s.arm().await;
-        // WHY: the notice of the cancellation wakes the armer, which shares this execution, and a
-        // merge armed during that launch joins its batch at the next reconciliation.
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while s.state().await != Some(PendingMergeState::Batched) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                s.reconcile().await;
-            }
-        })
-        .await
-        .expect("it can be armed again");
+        assert_eq!(
+            s.state().await,
+            Some(PendingMergeState::Batched),
+            "it can be armed again"
+        );
     }
 }
 

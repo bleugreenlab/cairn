@@ -278,9 +278,9 @@ async fn read_package(orch: &Orchestrator, cell: &Cell) -> Result<ServicePackage
 #[async_trait]
 impl ServiceBootHost for Orchestrator {
     async fn thread_is_relay_only(&self, thread_id: &str) -> Result<bool, String> {
-        crate::threads::thread_reach(self, thread_id)
+        crate::threads::thread_network(self, thread_id)
             .await
-            .map(|reach| reach.is_relay_only())
+            .map(|network| network == cairn_domain::AgentNetwork::RelayOnly)
     }
 
     async fn mint_standing_run(&self, cell: &Cell) -> Result<String, CallError> {

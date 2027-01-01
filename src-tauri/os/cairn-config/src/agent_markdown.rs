@@ -1,6 +1,6 @@
 use crate::allotment::{parse_allotment, retired_model_key, AllotmentEntry};
 use crate::library::Origin;
-use crate::models::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox, McpReach};
+use crate::models::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox};
 use cairn_domain::{slugify, AgentClassification};
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +30,6 @@ pub struct AgentFrontmatter {
     fence: Option<Fence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network: Option<AgentNetwork>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    allowed_mcp_servers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,7 +58,6 @@ pub struct ParsedAgent {
     pub models: Vec<AllotmentEntry>,
     pub fence: Option<Fence>,
     pub network: Option<AgentNetwork>,
-    pub allowed_mcp_servers: Option<Vec<String>>,
     pub hooks: Option<serde_json::Value>,
     pub skills: Option<Vec<String>>,
     pub icon: Option<String>,
@@ -111,41 +108,31 @@ struct NetworkKey {
     network: Option<AgentNetwork>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct McpKey {
-    #[serde(default)]
-    allowed_mcp_servers: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatedReach {
     pub fence: Option<Fence>,
     pub network: Option<AgentNetwork>,
-    pub mcp_servers: Option<McpReach>,
 }
 
 impl StatedReach {
     pub(crate) const UNREADABLE: Self = Self {
         fence: None,
         network: None,
-        mcp_servers: None,
     };
 
-    pub(crate) fn at_narrowest(&self) -> AgentReach {
+    pub(crate) fn at_narrowest(self) -> AgentReach {
         self.or(AgentReach::NARROWEST)
     }
 
-    pub(crate) fn at_widest(&self) -> AgentReach {
+    pub(crate) fn at_widest(self) -> AgentReach {
         self.or(AgentReach::WIDEST)
     }
 
-    fn or(&self, unread: AgentReach) -> AgentReach {
+    fn or(self, unread: AgentReach) -> AgentReach {
         AgentReach {
             fence: self.fence.unwrap_or(unread.fence),
             network: self.network.unwrap_or(unread.network),
-            mcp_servers: self.mcp_servers.clone().unwrap_or(unread.mcp_servers),
         }
     }
 }
@@ -159,25 +146,15 @@ pub(crate) fn stated_reach(content: &[u8]) -> StatedReach {
         .map(|(frontmatter, _)| frontmatter);
     let lowercase = content.to_ascii_lowercase();
     let unmentioned = |keys: &[&str]| !keys.iter().any(|key| lowercase.contains(key));
-    let network = frontmatter
-        .and_then(|text| serde_yaml::from_str::<NetworkKey>(text).ok())
-        .map(|key| key.network.unwrap_or_default())
-        .or_else(|| unmentioned(&["network"]).then(AgentNetwork::default));
-    let allowed = frontmatter
-        .and_then(|text| serde_yaml::from_str::<McpKey>(text).ok())
-        .map(|key| key.allowed_mcp_servers)
-        .or_else(|| unmentioned(&["allowedmcpservers"]).then_some(None));
     StatedReach {
         fence: frontmatter
             .and_then(|text| serde_yaml::from_str::<FenceKeys>(text).ok())
             .map(FenceKeys::stated)
             .or_else(|| unmentioned(&["fence", "sandbox", "onescape"]).then(Fence::default)),
-        network,
-        mcp_servers: match (allowed, network) {
-            (Some(None), Some(network)) => Some(McpReach::of(network, None)),
-            (Some(Some(allowed)), _) => Some(McpReach::Only(allowed.into_iter().collect())),
-            (Some(None), None) | (None, _) => None,
-        },
+        network: frontmatter
+            .and_then(|text| serde_yaml::from_str::<NetworkKey>(text).ok())
+            .map(|key| key.network.unwrap_or_default())
+            .or_else(|| unmentioned(&["network"]).then(AgentNetwork::default)),
     }
 }
 
@@ -215,14 +192,6 @@ pub fn parse_agent_markdown_in(
             return Err(instruction);
         }
     }
-    if frontmatter
-        .allowed_mcp_servers
-        .iter()
-        .flatten()
-        .any(|name| name.trim().is_empty())
-    {
-        return Err("allowedMcpServers cannot contain an empty server name".to_string());
-    }
     let models = match &frontmatter.models {
         Some(raw) => parse_allotment(raw)?,
         None => Vec::new(),
@@ -258,7 +227,6 @@ pub fn parse_agent_markdown_in(
         models,
         fence,
         network: Some(frontmatter.network.unwrap_or_default()),
-        allowed_mcp_servers: frontmatter.allowed_mcp_servers,
         hooks: frontmatter.hooks,
         skills: frontmatter.skills,
         icon: frontmatter.icon,
@@ -279,7 +247,6 @@ pub struct AgentExportData<'a> {
     pub prompt: &'a str,
     pub fence: Option<Fence>,
     pub network: Option<AgentNetwork>,
-    pub allowed_mcp_servers: Option<&'a [String]>,
     pub skills: Option<&'a [String]>,
     pub hooks: Option<&'a serde_json::Value>,
     pub icon: Option<&'a str>,
@@ -298,7 +265,6 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         prompt,
         fence,
         network,
-        allowed_mcp_servers,
         skills,
         hooks,
         icon,
@@ -321,8 +287,6 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         icon: icon.map(str::to_string),
         fence: fence.filter(|f| *f != Fence::Ask),
         network: network.filter(|n| *n != AgentNetwork::Ambient),
-        // WHY: an empty list allows no server and an absent one can allow every server.
-        allowed_mcp_servers: allowed_mcp_servers.map(<[String]>::to_vec),
         skills: skills
             .filter(|list| !list.is_empty())
             .map(<[String]>::to_vec),
@@ -400,44 +364,6 @@ mod tests {
     }
 
     #[test]
-    fn an_mcp_list_round_trips_and_one_that_cannot_be_read_is_not_an_absent_one() {
-        let only = |names: &[&str]| McpReach::Only(names.iter().map(ToString::to_string).collect());
-        for (keys, reach) in [
-            ("", Some(McpReach::Every)),
-            ("allowedMcpServers: []\n", Some(only(&[]))),
-            ("allowedMcpServers: [bugs]\n", Some(only(&["bugs"]))),
-            ("network: relayOnly\n", Some(only(&[]))),
-            (
-                "network: relayOnly\nallowedMcpServers: [bugs]\n",
-                Some(only(&["bugs"])),
-            ),
-            ("network: relay\n", None),
-            ("allowedMcpServers: bugs\n", None),
-        ] {
-            let content = format!("---\nname: A\ntier: lg\n{keys}---\n\np");
-            assert_eq!(
-                stated_reach(content.as_bytes()).mcp_servers,
-                reach,
-                "{keys}"
-            );
-        }
-        let broken = stated_reach(b"---\nname: [A\nallowedMcpServers: []\n---\n\np");
-        assert_eq!(broken.mcp_servers, None);
-
-        let bugs = ["bugs".to_string()];
-        for allowed in [None, Some(&[][..]), Some(&bugs[..])] {
-            let markdown = agent_to_markdown(AgentExportData {
-                allowed_mcp_servers: allowed,
-                ..export("Listed", "p")
-            });
-            let parsed = parse_agent_markdown(&markdown).unwrap();
-            assert_eq!(parsed.allowed_mcp_servers.as_deref(), allowed, "{markdown}");
-        }
-        parse_agent_markdown("---\nname: A\ndescription: d\nallowedMcpServers: ['']\n---\n\np")
-            .unwrap_err();
-    }
-
-    #[test]
     fn reservation_uses_the_filename_and_non_core_files_cannot_claim_system_status() {
         let ordinary = "---\nid: harmless\nname: Harmless\ndescription: d\n---\n\np";
         let non_core = [
@@ -477,7 +403,6 @@ mod tests {
             prompt,
             fence: None,
             network: None,
-            allowed_mcp_servers: None,
             skills: None,
             hooks: None,
             icon: None,
@@ -625,7 +550,6 @@ This is the agent's system prompt.
             description: "Creates plans",
             fence: Some(Fence::Allow),
             network: None,
-            allowed_mcp_servers: None,
             skills: Some(&skills),
             ..export("Planner", "Plan stuff.")
         });

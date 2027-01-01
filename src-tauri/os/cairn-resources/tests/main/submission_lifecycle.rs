@@ -142,7 +142,6 @@ fn builder_agent() -> AgentSnapshot {
         skills: None,
         fence: Some(Fence::default()),
         network: None,
-        allowed_mcp_servers: None,
         sandbox: None,
         on_escape: None,
         resolved_backend: None,
@@ -1233,119 +1232,6 @@ async fn the_last_handoff_lane_tells_the_filer_once_and_only_a_red_resumes_the_b
             .await;
         assert_eq!(settled_notices(&f.db).await, told, "red={red}: told once");
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn a_red_lane_that_resumes_the_builder_under_a_moving_wave_still_tells_the_filer() {
-    use cairn_core::internal::orchestrator::lifecycle::review_push::{
-        claim_review_wave, WaveTrigger,
-    };
-    for sealed in [false, true] {
-        let Some(f) = fixture_checking(&two_submission_suites("handoff"), |project| {
-            (snapshot(project), "builder".to_string())
-        })
-        .await
-        else {
-            eprintln!("skipping: jj not resolvable");
-            return;
-        };
-        let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
-        let orch = f.orch(github());
-        attach_builder_process(&orch, "turn-1");
-        let machine = Machine::attach(&orch);
-        let h1 = opened_at_h1(&f, &orch).await;
-        end_turn(&orch).await;
-        let submission = current(&f.db).await.unwrap().fingerprint();
-        await_review(&f.db, &submission, "the builder rests").await;
-        tokio::time::timeout(DEADLINE, async {
-            while orch.turn_end_checks_in_flight(BUILDER) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the turn's own wave ends");
-        let wave = claim_review_wave(&orch, BUILDER, WaveTrigger::TurnEnd(None))
-            .expect("a wave holds the slot");
-        if sealed {
-            f.db.execute(
-                "UPDATE turn_end_check_attempts SET sealed_commit = ?1 WHERE id = ?2",
-                params![h1.as_str(), wave.attempt_id()],
-            )
-            .await
-            .unwrap();
-        }
-
-        lose_lane(&f, &orch, &h1, "first").await;
-        machine.fail();
-        machine.answer(true);
-        resumed_turn(&orch, "turn-1").await;
-        assert!(
-            settled_notices(&f.db).await.is_empty(),
-            "sealed={sealed}: the wave still owes its answer"
-        );
-
-        wave.finish("completed", "the held wave ended").await;
-        let told = settled_notices(&f.db).await;
-        assert_eq!(told.len(), 1, "sealed={sealed}: {told:?}");
-        assert!(
-            told[0].contains(&h1) && told[0].contains("second=Failed"),
-            "sealed={sealed}: {told:?}"
-        );
-        end_turn(&orch).await;
-        cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE)
-            .await;
-        assert_eq!(
-            settled_notices(&f.db).await,
-            told,
-            "sealed={sealed}: told once"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn checks_that_settle_before_their_submission_is_announced_wait_for_the_turn_to_end() {
-    let Some(f) = fixture_checking(&two_submission_suites("handoff"), |project| {
-        (snapshot(project), "builder".to_string())
-    })
-    .await
-    else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
-    let orch = f.orch(github());
-    attach_builder_process(&orch, "turn-1");
-    let machine = Machine::attach(&orch);
-    machine.answer(true);
-    let h1 = opened_at_h1(&f, &orch).await;
-    await_recorded(&f.db, &h1).await;
-    cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE).await;
-    assert!(reviews(&f.db).await.is_empty(), "the builder is mid-turn");
-    assert!(
-        settled_notices(&f.db).await.is_empty(),
-        "the filer has not been handed this submission"
-    );
-
-    let submission = current(&f.db).await.unwrap().fingerprint();
-    f.db.execute(
-        "INSERT INTO delivery_receipts (id, fact_key, recipient_kind, recipient_id, level,
-                                        reasons_json, state, created_at, updated_at, settled_at)
-         VALUES ('receipt-dropped', ?1, 'job', 'job-superseded', 'wake', '[]', 'dropped', 1, 1, 1)",
-        params![format!("{REVIEW_KEY}#{submission}")],
-    )
-    .await
-    .unwrap();
-    cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE).await;
-    assert!(
-        settled_notices(&f.db).await.is_empty(),
-        "a dropped review push handed the submission to nobody"
-    );
-
-    end_turn(&orch).await;
-    let told = await_settled_notice(&f.db, &h1).await;
-    assert_eq!(told.len(), 1, "{told:?}");
 }
 
 async fn lose_lane(f: &Fixture, orch: &Orchestrator, head: &str, suite: &str) {

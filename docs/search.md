@@ -1009,15 +1009,16 @@ orders by the current version's time, and says `matched an earlier version, TIME
 the best match is older than the current version. The `documents` view keeps
 one row per stored version. Transcript hits are merged:
 
-- Hits group by **job**, whose turns are numbered across all its sessions, so a
-  stretch can run over a session boundary.
+- Hits group by **(job, session)** — one continuous transcript.
 - Within a group they split on **turn distance**: turns close together are one
   stretch, and a wide gap starts a new one. Two discussions in the same node stay
   two places.
-- An event recorded outside any turn has no number. In a ranked search, unnumbered
-  hits of one conversation split on **time** instead: hits more than ten minutes
-  apart start a new stretch, so months of a thread never rank as one place
-  holding every word any of it held.
+- Search numbers a turn only in its job's first session, and a thread rotates
+  sessions, so most thread chat hits are unnumbered. Unnumbered hits of one
+  conversation split on **time** instead: hits more than ten minutes apart start
+  a new stretch. Several stretches of one thread can appear, each with its own
+  date; without the split, months of a thread ranked as one place holding
+  every word any of it held.
 - Each span renders as one row carrying the **peak** hit's excerpt, the number of
   matches merged, and the turn range covered. A text span counts matching
   events; a span only the semantic lane found counts matching turns, since that
@@ -1416,21 +1417,11 @@ guessed:
   segment: `.../{node}/task/{task}/chat/turn/{n}`.
 - A thread's work has no issue and no execution; it is addressed by the thread's
   name at the zero node coordinate: `cairn://p/CAIRN/general/chat/turn/3`.
-- The turn is the job-wide number the transcript prints (`chat/turn/N` in
-  `uri-scheme.md`), from `address_lookup::jobs_turn_numbers` at index and read
-  time alike. A hit with no turn links the conversation URI.
-
-A job-wide number counts the turns of every earlier session, so a stored one goes
-stale when a session gains or loses a turn after a later session has begun. The
-`turns_renumber_search_*` triggers on `turns` queue that job as a `job_turns` outbox
-entry, and the drain renumbers it: it maps the job's hot and archived events to
-their turns and rewrites `turn` and the URI tail of the rows whose number moved.
-Only the metadata file changes, since the text index stores no turn. Until that
-drain, those rows hold the earlier number. When a history pack cannot be read, the
-turns in the other packs are still renumbered, and the entry stays pending and is
-retried an hour later; the drain and the backfills pass over it until then. The `job-turn-numbers-v1` backfill
-queues the same work for every job with more than one session, 200 job rowids at
-a time, because one job can mean reading many history packs.
+- A turn is appended only for a hit in the job's first session, where the
+  stored sequence equals the job-wide turn number. Turn addresses continue
+  across later sessions (`chat/turn/N` in `uri-scheme.md`), but search computes
+  turn numbers only for the first session, at index and read time alike, so a
+  hit in a later session links the conversation URI.
 
 Those coordinates are resolved in bulk rather than per row. A page of hits costs
 a fixed number of queries — one per kind of referent (project keys, issue

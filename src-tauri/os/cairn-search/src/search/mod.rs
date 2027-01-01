@@ -28,7 +28,6 @@ use cairn_core::models::{Excerpt, SearchContentType, SearchFilters, SearchResult
 use cairn_core_base::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
 use cairn_db::sql::IN_LIST_CHUNK;
-use cairn_db::storage::address_lookup::{jobs_turn_numbers, JobTurnNumbers};
 use cairn_db::turso::{Row, Value};
 use cairn_embeddings::turns::{
     elapsed_ms, turn_excerpts, Decline, LaneTiming, ScoredTurn, SemanticSearch, SEMANTIC_DEADLINE,
@@ -135,17 +134,19 @@ struct JobNav {
     task_segment: Option<String>,
     thread_name: Option<String>,
     exec_seq: Option<i32>,
+    primary_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EventLocation {
     session_id: Option<String>,
-    turn_seq: Option<i64>,
+    turn_seq: Option<i32>,
 }
 
 struct EventHit {
     hit: SearchIndexHit,
-    turn: Option<i32>,
+    turn_seq: Option<i32>,
+    addressable: bool,
 }
 
 fn build_uri(
@@ -579,7 +580,6 @@ struct Enrichment {
     issue_info: HashMap<String, (i32, String)>,
     job_nav: HashMap<String, JobNav>,
     event_locations: HashMap<String, EventLocation>,
-    turn_numbers: HashMap<String, JobTurnNumbers>,
     post_comment_parents: HashMap<String, i64>,
     message_numbers: HashMap<String, i64>,
 }
@@ -621,15 +621,6 @@ impl Enrichment {
                 .await?,
             issue_info: load_issue_info(db, unique(all().map(|hit| hit.issue_id.as_ref()))).await?,
             job_nav: load_job_nav(db, unique(all().map(|hit| hit.job_id.as_ref()))).await?,
-            turn_numbers: load_turn_numbers(
-                db,
-                unique(
-                    all()
-                        .filter(|hit| hit.content_type == SearchContentType::Event)
-                        .map(|hit| hit.job_id.as_ref()),
-                ),
-            )
-            .await?,
             event_locations: load_event_locations(
                 db,
                 all()
@@ -734,8 +725,7 @@ impl Enrichment {
     }
 
     fn hotspot_results(&self, hits: Vec<SearchIndexHit>) -> Vec<SearchResult> {
-        let mut numbered: HashMap<String, Vec<EventHit>> = HashMap::new();
-        let mut unnumbered: HashMap<(String, String), Vec<EventHit>> = HashMap::new();
+        let mut conversations: HashMap<(String, String), Vec<EventHit>> = HashMap::new();
         let mut loose: Vec<EventHit> = Vec::new();
 
         for hit in hits {
@@ -744,12 +734,16 @@ impl Enrichment {
                 .get(&hit.id)
                 .cloned()
                 .unwrap_or_default();
-            let job_id = hit.job_id.clone();
-            let turn = self.turn_number(job_id.as_ref(), &location);
-            let event = EventHit { hit, turn };
-            match (job_id, turn, location.session_id) {
-                (Some(job_id), Some(_), _) => numbered.entry(job_id).or_default().push(event),
-                (Some(job_id), None, Some(session_id)) => unnumbered
+            let nav = hit.job_id.as_ref().and_then(|id| self.job_nav.get(id));
+            let addressable = location.turn_seq.is_some()
+                && nav.is_some_and(|nav| nav.primary_session_id == location.session_id);
+            let event = EventHit {
+                hit,
+                turn_seq: location.turn_seq,
+                addressable,
+            };
+            match (event.hit.job_id.clone(), location.session_id) {
+                (Some(job_id), Some(session_id)) => conversations
                     .entry((job_id, session_id))
                     .or_default()
                     .push(event),
@@ -759,17 +753,21 @@ impl Enrichment {
 
         let mut results: Vec<SearchResult> = loose
             .into_iter()
-            .map(|event| vec![event])
-            .chain(unnumbered.into_values())
-            .filter_map(|members| self.span_result(members))
+            .filter_map(|event| self.span_result(vec![event]))
             .collect();
 
-        for mut events in numbered.into_values() {
-            events.sort_by_key(|event| event.turn.unwrap_or_default());
+        for (_, mut events) in conversations {
+            let turnless: Vec<EventHit> =
+                drain_where(&mut events, |event| event.turn_seq.is_none());
+            if !turnless.is_empty() {
+                results.extend(self.span_result(turnless));
+            }
+
+            events.sort_by_key(|event| event.turn_seq.unwrap_or_default());
             let turns: Vec<(usize, i32)> = events
                 .iter()
                 .enumerate()
-                .filter_map(|(index, event)| event.turn.map(|turn| (index, turn)))
+                .filter_map(|(index, event)| event.turn_seq.map(|turn| (index, turn)))
                 .collect();
             let mut spans = merge_adjacent_turns(&turns);
             spans.sort_by_key(|span| std::cmp::Reverse(span.first().copied().unwrap_or_default()));
@@ -784,13 +782,6 @@ impl Enrichment {
         }
 
         results
-    }
-
-    fn turn_number(&self, job_id: Option<&String>, location: &EventLocation) -> Option<i32> {
-        self.turn_numbers
-            .get(job_id?)?
-            .number(location.session_id.as_ref()?, location.turn_seq?)
-            .and_then(|number| i32::try_from(number).ok())
     }
 
     fn span_result(&self, mut members: Vec<EventHit>) -> Option<SearchResult> {
@@ -812,20 +803,29 @@ impl Enrichment {
             .filter(|(index, _)| *index != peak_index)
             .map(|(_, member)| member.hit.rank)
             .sum();
-        let turns = || members.iter().filter_map(|member| member.turn);
-        let turn_bounds = turns().min().zip(turns().max());
+        let addressable = members.iter().all(|member| member.addressable);
+        let turn_bounds = addressable
+            .then(|| {
+                let turns: Vec<i32> = members
+                    .iter()
+                    .filter_map(|member| member.turn_seq)
+                    .collect();
+                turns.iter().min().copied().zip(turns.iter().max().copied())
+            })
+            .flatten();
 
         let peak = members.swap_remove(peak_index);
         let hit = peak.hit;
         let project_key = self.project_keys.get(&hit.project_id)?.clone();
         let (issue_number, issue_title) = self.issue_context(&hit);
         let nav = hit.job_id.as_ref().and_then(|id| self.job_nav.get(id));
+        let turn_seq = peak.addressable.then_some(peak.turn_seq).flatten();
         let uri = build_uri(
             &project_key,
             &SearchContentType::Event,
             nav,
             issue_number,
-            peak.turn,
+            turn_seq,
         );
 
         Some(SearchResult {
@@ -876,6 +876,19 @@ fn merge_adjacent_turns(turns: &[(usize, i32)]) -> Vec<Vec<usize>> {
         previous = Some(*turn);
     }
     spans
+}
+
+fn drain_where<T>(items: &mut Vec<T>, predicate: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut removed = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        if predicate(&items[index]) {
+            removed.push(items.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    removed
 }
 
 fn unique<'a>(values: impl Iterator<Item = Option<&'a String>>) -> Vec<String> {
@@ -967,6 +980,11 @@ async fn load_job_nav(
                         COALESCE(parent.uri_segment, job.uri_segment),
                         CASE WHEN job.parent_job_id IS NULL THEN NULL ELSE job.uri_segment END,
                         COALESCE(exec.seq, parent_exec.seq),
+                        (SELECT run.session_id
+                           FROM runs run
+                          WHERE run.job_id = job.id
+                          ORDER BY run.created_at ASC
+                          LIMIT 1),
                         thread.name
                    FROM jobs job
                    LEFT JOIN jobs parent ON parent.id = job.parent_job_id
@@ -978,7 +996,7 @@ async fn load_job_nav(
             )
         },
         |row| {
-            let thread_name = row.opt_text(4)?;
+            let thread_name = row.opt_text(5)?;
             Ok((
                 row.text(0)?,
                 JobNav {
@@ -986,23 +1004,12 @@ async fn load_job_nav(
                     task_segment: row.opt_text(2)?,
                     thread_name,
                     exec_seq: row.opt_i64(3)?.map(|seq| seq as i32),
+                    primary_session_id: row.opt_text(4)?,
                 },
             ))
         },
     )
     .await
-}
-
-async fn load_turn_numbers(
-    db: &LocalDb,
-    job_ids: Vec<String>,
-) -> Result<HashMap<String, JobTurnNumbers>, String> {
-    db.read(|conn| {
-        let job_ids = job_ids.clone();
-        Box::pin(async move { jobs_turn_numbers(conn, &job_ids).await })
-    })
-    .await
-    .map_err(storage_error)
 }
 
 async fn load_event_locations(
@@ -1026,7 +1033,7 @@ async fn load_event_locations(
                 row.text(0)?,
                 EventLocation {
                     session_id: row.opt_text(1)?,
-                    turn_seq: row.opt_i64(2)?,
+                    turn_seq: row.opt_i64(2)?.map(|seq| seq as i32),
                 },
             ))
         },
@@ -1113,7 +1120,7 @@ async fn load_archived_event_locations(
                 event_id,
                 EventLocation {
                     session_id: turn_session.or(session_id),
-                    turn_seq,
+                    turn_seq: turn_seq.map(|seq| seq as i32),
                 },
             )
         })
@@ -1777,7 +1784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hit_in_a_later_session_links_its_job_wide_turn() {
+    async fn a_hit_outside_the_primary_session_keeps_the_conversation_uri() {
         let db = migrated_db().await;
         seed_transcript(&db).await;
         db.execute_script(
@@ -1802,29 +1809,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].uri, "cairn://p/proj/12/1/builder/chat/turn/41");
-        assert_eq!(results[0].turn_start, Some(41));
-
-        let across = search_content(
-            &db,
-            &index,
-            "zephyrine vorpal",
-            None,
-            ReadLimits::Whole,
-            None,
-        )
-        .await
-        .unwrap();
-        let mut spans: Vec<_> = across
-            .iter()
-            .map(|result| (result.turn_start, result.turn_end))
-            .collect();
-        spans.sort();
-        assert_eq!(
-            spans,
-            [(Some(4), Some(4)), (Some(40), Some(41))],
-            "turns either side of a session boundary are adjacent"
-        );
+        assert_eq!(results[0].uri, "cairn://p/proj/12/1/builder/chat");
+        assert_eq!(results[0].turn_start, None);
     }
 
     #[tokio::test]
@@ -1989,16 +1975,11 @@ mod tests {
         assert_eq!(alpha.node_segment.as_deref(), Some("builder"));
         assert_eq!(alpha.task_segment, None);
         assert_eq!(alpha.exec_seq, Some(1));
+        assert_eq!(alpha.primary_session_id.as_deref(), Some("session-a"));
         let beta = nav.get("job-b").expect("job-b resolved");
         assert_eq!(beta.node_segment.as_deref(), Some("planner"));
         assert_eq!(beta.exec_seq, Some(2));
-
-        let numbers = load_turn_numbers(&db, vec!["job-a".to_string(), "job-b".to_string()])
-            .await
-            .unwrap();
-        assert_eq!(numbers["job-a"].number("session-a", 1), Some(1));
-        assert_eq!(numbers["job-b"].number("session-b", 1), Some(1));
-        assert_eq!(numbers["job-b"].number("session-a", 1), None);
+        assert_eq!(beta.primary_session_id.as_deref(), Some("session-b"));
 
         assert!(load_project_keys(&db, Vec::new()).await.unwrap().is_empty());
         assert!(load_issue_info(&db, Vec::new()).await.unwrap().is_empty());

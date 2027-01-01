@@ -13,7 +13,7 @@ use crate::library::{
     self, LibraryItem, LibraryKind, LibraryRef, LibraryRoots, Listed, Origin, ResolveError,
     Resolved,
 };
-use crate::models::{AgentNetwork, AgentReach, Fence, McpReach};
+use crate::models::{AgentNetwork, AgentReach, Fence};
 
 pub use crate::agent_markdown::StatedReach;
 
@@ -31,8 +31,6 @@ pub struct FileAgent {
     pub fence: Option<Fence>,
     #[serde(default)]
     pub network: Option<AgentNetwork>,
-    #[serde(default)]
-    pub allowed_mcp_servers: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
     pub hooks: Option<serde_json::Value>,
     #[serde(default)]
@@ -65,7 +63,6 @@ impl LibraryItem for FileAgent {
             models,
             fence,
             network,
-            allowed_mcp_servers,
             skills,
             hooks,
             icon: _,
@@ -89,9 +86,6 @@ impl LibraryItem for FileAgent {
                 "network".into(),
                 serde_json::to_value(network).unwrap_or(Value::Null),
             );
-        }
-        if let Some(allowed) = allowed_mcp_servers {
-            fields.insert("allowedMcpServers".into(), json!(allowed));
         }
         if let Some(skills) = skills {
             fields.insert("skills".into(), json!(skills));
@@ -117,11 +111,7 @@ impl LibraryItem for FileAgent {
 
 impl FileAgent {
     pub fn reach(&self) -> AgentReach {
-        AgentReach::new(
-            self.fence,
-            self.network,
-            self.allowed_mcp_servers.as_deref(),
-        )
+        AgentReach::new(self.fence, self.network)
     }
 
     pub fn is_project_scoped(&self) -> bool {
@@ -151,7 +141,6 @@ impl FileAgent {
             skills: self.skills.clone(),
             fence: self.fence,
             network: self.network,
-            allowed_mcp_servers: self.allowed_mcp_servers.clone(),
             icon: self.icon.clone(),
             selection: None,
             extras: None,
@@ -174,7 +163,6 @@ impl FileAgent {
             seed_eras: self.seed_eras,
             fence: self.fence,
             network: self.network,
-            allowed_mcp_servers: self.allowed_mcp_servers.clone(),
             sandbox: None,
             on_escape: None,
             extras: None,
@@ -457,18 +445,14 @@ pub struct AgentFenceWidening {
     pub uncovers: Option<Origin>,
 }
 
-fn previous_setting<T: Default>(
+fn previous_setting<T: Copy + Default>(
     replaced: Option<T>,
     in_force: Option<Option<T>>,
-    widens: impl Fn(&T, &T) -> bool,
+    widens: fn(T, T) -> bool,
     narrowest: T,
 ) -> Option<T> {
     match (replaced, in_force) {
-        (Some(replaced), Some(active))
-            if widens(&replaced, active.as_ref().unwrap_or(&narrowest)) =>
-        {
-            active
-        }
+        (Some(replaced), Some(active)) if widens(replaced, active.unwrap_or(narrowest)) => active,
         (Some(replaced), _) => Some(replaced),
         (None, Some(active)) => active,
         (None, None) => Some(T::default()),
@@ -486,25 +470,19 @@ impl AgentFenceWidening {
         let in_force = in_force.map(|(_, path)| reach_in_file(&path));
         let previous = StatedReach {
             fence: previous_setting(
-                replaced.as_ref().map(|reach| reach.fence),
-                in_force.as_ref().map(|reach| reach.fence),
-                |next, previous| next.widens(*previous),
+                replaced.map(|reach| reach.fence),
+                in_force.map(|reach| reach.fence),
+                Fence::widens,
                 AgentReach::NARROWEST.fence,
             ),
             network: previous_setting(
-                replaced.as_ref().map(|reach| reach.network),
-                in_force.as_ref().map(|reach| reach.network),
-                |next, previous| next.widens(*previous),
+                replaced.map(|reach| reach.network),
+                in_force.map(|reach| reach.network),
+                AgentNetwork::widens,
                 AgentReach::NARROWEST.network,
             ),
-            mcp_servers: previous_setting(
-                replaced.map(|reach| reach.mcp_servers),
-                in_force.map(|reach| reach.mcp_servers),
-                McpReach::widens,
-                AgentReach::NARROWEST.mcp_servers,
-            ),
         };
-        next.widens(&previous.at_narrowest())
+        next.widens(previous.at_narrowest())
             .then(|| AgentFenceWidening {
                 id: id.to_owned(),
                 layer: layer.clone(),
@@ -512,7 +490,6 @@ impl AgentFenceWidening {
                 next: StatedReach {
                     fence: Some(next.fence),
                     network: Some(next.network),
-                    mcp_servers: Some(next.mcp_servers),
                 },
                 uncovers: None,
             })
@@ -526,7 +503,7 @@ impl AgentFenceWidening {
     ) -> Option<Self> {
         let next = reach_in_file(&path);
         next.at_widest()
-            .widens(&deleted.at_narrowest())
+            .widens(deleted.at_narrowest())
             .then(|| AgentFenceWidening {
                 id: id.to_owned(),
                 layer: layer.clone(),
@@ -537,26 +514,13 @@ impl AgentFenceWidening {
     }
 
     fn refusal(&self) -> String {
-        let names_mcp = self
-            .next
-            .at_widest()
-            .mcp_servers
-            .widens(&self.previous.at_narrowest().mcp_servers);
-        let stated = |reach: &StatedReach, unread: AgentReach| {
+        let stated = |reach: StatedReach, unread: AgentReach| {
             let setting = |name: &str, label: Option<&str>, counts_as: &str| match label {
                 Some(label) => format!("{name} `{label}`"),
                 None => format!("a {name} that can't be read, which counts as `{counts_as}`"),
             };
-            let mcp = match &reach.mcp_servers {
-                _ if !names_mcp => String::new(),
-                Some(reach) => format!(", and reaches {}", reach.label()),
-                None => format!(
-                    ", and has a list of MCP servers that can't be read, which counts as {}",
-                    unread.mcp_servers.label()
-                ),
-            };
             format!(
-                "{} and {}{mcp}",
+                "{} and {}",
                 setting("fence", reach.fence.map(Fence::label), unread.fence.label()),
                 setting(
                     "network",
@@ -565,8 +529,8 @@ impl AgentFenceWidening {
                 ),
             )
         };
-        let previous = stated(&self.previous, AgentReach::NARROWEST);
-        let next = stated(&self.next, AgentReach::WIDEST);
+        let previous = stated(self.previous, AgentReach::NARROWEST);
+        let next = stated(self.next, AgentReach::WIDEST);
         let Some(beneath) = &self.uncovers else {
             return format!(
                 "{} The definition of agent `{}` now in force has {previous}, and this one would have {next}, so nothing was saved.",
@@ -767,7 +731,6 @@ fn write_agent_file(path: &Path, agent: &FileAgent) -> Result<(), String> {
         prompt: &agent.prompt,
         fence: agent.fence,
         network: agent.network,
-        allowed_mcp_servers: agent.allowed_mcp_servers.as_deref(),
         skills: agent.skills.as_deref(),
         hooks: agent.hooks.as_ref(),
         icon: agent.icon.as_deref(),
@@ -896,7 +859,6 @@ fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
             models: parsed.models,
             fence: parsed.fence,
             network: parsed.network,
-            allowed_mcp_servers: parsed.allowed_mcp_servers,
             skills: parsed.skills,
             hooks: parsed.hooks,
             icon: parsed.icon,
@@ -1307,67 +1269,6 @@ mod tests {
     }
 
     #[test]
-    fn an_mcp_list_is_widened_only_by_the_operator() {
-        let temp = tempdir().unwrap();
-        let config_dir = temp.path();
-        install_pack_lock(config_dir, "core", &[]);
-        let roots = LibraryRoots::workspace(config_dir);
-        let body = |keys: &str| {
-            agent_body("Audit").replace("description: d", &format!("description: d\n{keys}"))
-        };
-        let listed = body("allowedMcpServers: [bugs, wiki]");
-        let path = write_item(config_dir, LibraryKind::Agent, "audit", &listed);
-        let agent = |allowed: Option<&[&str]>| {
-            let mut agent = get_agent(&roots, "audit").unwrap().unwrap();
-            agent.allowed_mcp_servers =
-                allowed.map(|names| names.iter().map(ToString::to_string).collect());
-            agent
-        };
-        let save = |allowed| save_agent(&roots, &agent(allowed), None, AgentFenceGate::Unverified);
-        for wider in [
-            None,
-            Some(&["other"][..]),
-            Some(&["bugs", "wiki", "other"][..]),
-        ] {
-            let error = save(wider).unwrap_err();
-            assert!(Fence::is_widening_refusal(&error), "{error}");
-            assert!(
-                error.contains("only the MCP servers `bugs`, `wiki`"),
-                "{error}"
-            );
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), listed);
-        }
-        save(Some(&["bugs"])).unwrap();
-        save(Some(&[])).unwrap();
-        save(Some(&["bugs"])).unwrap_err();
-
-        write_pack_item(config_dir, "core", LibraryKind::Agent, "audit", &body(""));
-        let error = delete_agent(&roots, "audit", None, AgentFenceGate::Unverified).unwrap_err();
-        assert!(error.contains("every MCP server"), "{error}");
-
-        let observed = OnceLock::new();
-        let wider = agent(None);
-        save_agent(&roots, &wider, None, AgentFenceGate::Inspect(&observed)).unwrap_err();
-        let widening = observed.get().unwrap().as_ref().unwrap();
-        save_agent(&roots, &wider, None, AgentFenceGate::Verified(widening)).unwrap();
-        assert_eq!(
-            get_agent(&roots, "audit")
-                .unwrap()
-                .unwrap()
-                .reach()
-                .mcp_servers,
-            McpReach::Every
-        );
-
-        std::fs::write(&path, body("allowedMcpServers: bugs")).unwrap();
-        let error = delete_agent(&roots, "audit", None, AgentFenceGate::Unverified).unwrap_err();
-        assert!(
-            error.contains("a list of MCP servers that can't be read"),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn a_workspace_reference_answers_only_from_the_workspace() {
         let temp = tempdir().unwrap();
         let config_dir = temp.path().join("config");
@@ -1403,28 +1304,6 @@ mod tests {
             (found.item.name.as_str(), found.origin),
             ("Workspace", Origin::Workspace)
         );
-
-        let keyed = |name: &str, servers: &str| {
-            agent_body(name).replace(
-                "description: d",
-                &format!("description: d\nnetwork: relayOnly\nallowedMcpServers: {servers}"),
-            )
-        };
-        std::fs::write(&own, keyed("Workspace", "[bugs]")).unwrap();
-        write_item(
-            &project.join(".cairn"),
-            LibraryKind::Agent,
-            "audit",
-            &keyed("Project", "[bugs, wiki]"),
-        );
-        for (reference, reaches_wiki) in [("audit", true), ("workspace:audit", false)] {
-            let reach = resolve_agent(&roots, reference).unwrap().item.reach();
-            assert_eq!(
-                ["bugs", "wiki"].map(|name| reach.mcp_servers.admits(name)),
-                [true, reaches_wiki],
-                "a merged project definition never widens the workspace copy: {reference}"
-            );
-        }
 
         std::fs::write(&own, "no frontmatter").unwrap();
         assert!(get_agent(&roots, "workspace:audit").is_err());

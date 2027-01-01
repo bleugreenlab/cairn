@@ -761,33 +761,6 @@ pub(crate) async fn resolve_pr_node_landed_judged(
     }
 }
 
-pub(crate) async fn resolve_batched_member(
-    orch: &Orchestrator,
-    owner_id: &str,
-    head: &str,
-    landed_commit: &str,
-    batch: &str,
-) -> Result<(), String> {
-    resolve_pr_node_as(
-        orch,
-        owner_id,
-        PrNodeResolution::Merge,
-        Landed {
-            commit: Some(landed_commit),
-            source: Some(head),
-            consumed_source: Some(head),
-            resolved_at: None,
-        },
-        Resolver::Performed(Some(PrResolutionAttribution::internal(
-            crate::batch_coordinator::SURFACE,
-            batch,
-        ))),
-        HoldWait::Wait,
-    )
-    .await
-    .map(|_| ())
-}
-
 pub(super) async fn resolve_observed_pr_node(
     orch: &Orchestrator,
     owner_id: &str,
@@ -1077,7 +1050,6 @@ async fn resolve_pr_node_in_context(
     };
     if claimed {
         crate::armed_merge::signal(orch, &merge_context.mr.job_id);
-        crate::batch_coordinator::kick(orch, &merge_context.mr.job_id);
     }
     // WHY: released before issue cleanup, so a later landing into the target does not wait.
     if let Some(reservation) = reservation.take() {

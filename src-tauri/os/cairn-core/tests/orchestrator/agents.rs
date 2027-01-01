@@ -128,7 +128,6 @@ async fn ui_created_agent_lists_without_invalid() {
             skills: None,
             fence: None,
             network: None,
-            allowed_mcp_servers: None,
             on_escape: None,
             sandbox: None,
             icon: None,
@@ -188,7 +187,6 @@ fn editor_pin_update(
         project_id: Some(None),
         fence: Some(Some(agent.fence.unwrap_or_default())),
         network: None,
-        allowed_mcp_servers: None,
         icon: Some(icon.map(str::to_string)),
     }
 }

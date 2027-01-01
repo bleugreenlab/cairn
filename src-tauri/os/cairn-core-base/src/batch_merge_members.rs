@@ -65,8 +65,6 @@ pub struct BatchMember {
     pub ejected_reason: Option<String>,
     pub outcome: Option<String>,
     pub notified: bool,
-    pub enrolled_at: i64,
-    pub squash_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,8 +93,7 @@ impl Ending {
 
 const SELECT: &str = "SELECT id, merge_request_id, head_sha, actor_kind, actor_identity, surface,
             notification_destination, merge_method, precondition, project_id, execution_id,
-            job_id, batch_issue_id, status, bounce_count, ejected_reason, outcome, notified,
-            enrolled_at, squash_commit_sha
+            job_id, batch_issue_id, status, bounce_count, ejected_reason, outcome, notified
      FROM batch_merge_members";
 
 fn map(row: &Row) -> DbResult<BatchMember> {
@@ -121,32 +118,7 @@ fn map(row: &Row) -> DbResult<BatchMember> {
         ejected_reason: row.opt_text(15)?,
         outcome: row.opt_text(16)?,
         notified: row.i64(17)? != 0,
-        enrolled_at: row.i64(18)?,
-        squash_commit_sha: row.opt_text(19)?,
     })
-}
-
-pub async fn waiting(db: &LocalDb, project_id: &str) -> Result<Vec<BatchMember>, String> {
-    db.query_all(
-        format!("{SELECT} WHERE project_id = ?1 AND status = 'batched' ORDER BY enrolled_at, id"),
-        params![project_id],
-        map,
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
-pub async fn of_batch(db: &LocalDb, issue_id: &str) -> Result<Vec<BatchMember>, String> {
-    db.query_all(
-        format!(
-            "{SELECT} WHERE batch_issue_id = ?1 AND batch_issue_id IS NOT NULL
-             ORDER BY enrolled_at, id"
-        ),
-        params![issue_id],
-        map,
-    )
-    .await
-    .map_err(|error| error.to_string())
 }
 
 pub async fn enroll(db: &LocalDb, intent: &MergeIntent) -> Result<bool, String> {

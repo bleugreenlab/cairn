@@ -2334,17 +2334,15 @@ mod tests {
         let db = cairn_core_base::storage::migrated_test_db("core-runlist-plans").await;
         for (sql, binds) in [
             (
-                cairn_db::storage::address_lookup::RUN_BY_SEQ
-                    .sql
-                    .to_string(),
+                cairn_db::storage::address_lookup::RUN_BY_SEQ.sql,
                 vec!["job".into(), 255i64.into()],
             ),
             (
-                cairn_db::storage::address_lookup::job_session_spans(1),
+                cairn_db::storage::address_lookup::JOB_SESSION_SPANS,
                 vec!["job".into()],
             ),
         ] {
-            let plan = cairn_core_base::storage::query_plan(&db, &sql, binds).await;
+            let plan = cairn_core_base::storage::query_plan(&db, sql, binds).await;
             assert!(
                 plan.contains("SEARCH runs") && plan.contains("job_id"),
                 "{sql}: {plan}"

@@ -553,7 +553,6 @@ pub(crate) async fn route_handoff_checks_edge(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     issue_uri: &str,
-    only_submission: Option<&str>,
 ) {
     let subject = match handoff_subject(db, job_id).await {
         Ok(Some(subject)) => subject,
@@ -563,9 +562,6 @@ pub(crate) async fn route_handoff_checks_edge(
             return;
         }
     };
-    if only_submission.is_some_and(|only| subject.submission_id.as_deref() != Some(only)) {
-        return;
-    }
     let Ok(Some(coords)) = crate::execution::checks_turn_end::resolve_job_coords(db, job_id).await
     else {
         return;

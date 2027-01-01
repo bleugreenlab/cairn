@@ -261,7 +261,6 @@ pub enum DeliveryRefusal {
     Superseded,
     SessionRefusesTurns,
     Cancelled,
-    BranchCarrier,
 }
 
 impl DeliveryRefusal {
@@ -271,20 +270,9 @@ impl DeliveryRefusal {
             Self::DormantThread => "its thread is closed",
             Self::Superseded => "its execution was superseded",
             Self::Cancelled => "it is cancelled",
-            Self::BranchCarrier => "it only carries a pull request's branch and has no agent",
             Self::SessionRefusesTurns => "its session is closed",
         }
     }
-}
-
-pub(crate) async fn is_branch_carrier(db: &LocalDb, job_id: &str) -> Result<bool, String> {
-    let id = job_id.to_string();
-    db.read(move |conn| {
-        let id = id.clone();
-        Box::pin(async move { cairn_db::db_records::is_branch_carrier_conn(conn, &id).await })
-    })
-    .await
-    .map_err(|error| format!("failed to read job {job_id}: {error}"))
 }
 
 #[doc(hidden)]
@@ -312,9 +300,6 @@ pub async fn delivery_refusal(
         .map_err(|error| format!("failed to read job {job_id}: {error}"))?;
     if crate::execution::jobs::is_workflow_agent_config(agent_config_id.as_deref()) {
         return Ok(Some(DeliveryRefusal::WorkflowRuntime));
-    }
-    if is_branch_carrier(db, job_id).await? {
-        return Ok(Some(DeliveryRefusal::BranchCarrier));
     }
     if crate::threads::is_dormant_thread_session(db, job_id).await {
         return Ok(Some(DeliveryRefusal::DormantThread));
@@ -1765,7 +1750,6 @@ impl FlushDecline {
             Self::Refused(DeliveryRefusal::DormantThread) => "refused_dormant_thread",
             Self::Refused(DeliveryRefusal::Superseded) => "refused_superseded",
             Self::Refused(DeliveryRefusal::Cancelled) => "refused_cancelled",
-            Self::Refused(DeliveryRefusal::BranchCarrier) => "refused_branch_carrier",
             Self::Refused(DeliveryRefusal::SessionRefusesTurns) => "refused_session_closed",
             Self::Unknown(_) => "deliverability_unknown",
             Self::SelfSuspended => "self_suspended",

@@ -1,6 +1,5 @@
 use serde::de::{Deserializer, Error, Unexpected, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -38,54 +37,6 @@ impl BatchedMergeSettings {
     pub fn lone_pr_flush_after(&self) -> Duration {
         self.every() * 2
     }
-
-    pub fn due(&self, waiting: &[WaitingPull], now: i64) -> bool {
-        let Some(oldest) = waiting.iter().map(|pull| pull.enrolled_at).min() else {
-            return false;
-        };
-        let lines: u64 = waiting.iter().map(|pull| pull.lines).sum();
-        let waited = Duration::from_secs(u64::try_from(now - oldest).unwrap_or(0));
-        let quorum = self.min.min(MAX_BATCH_PRS) as usize;
-        lines >= u64::from(self.max_lines)
-            || waiting.len() >= MAX_BATCH_PRS as usize
-            || (waiting.len() >= quorum && waited >= self.every())
-            || waited >= self.lone_pr_flush_after()
-    }
-
-    pub fn pack(&self, waiting: &[WaitingPull]) -> Vec<String> {
-        let mut line: Vec<&WaitingPull> = waiting.iter().collect();
-        line.sort_by(|a, b| (a.enrolled_at, &a.id).cmp(&(b.enrolled_at, &b.id)));
-        let Some((seed, rest)) = line.split_first() else {
-            return Vec::new();
-        };
-        let budget = u64::from(self.max_lines);
-        let mut packed = vec![seed.id.clone()];
-        let mut lines = seed.lines;
-        let mut areas = seed.areas.clone();
-        for pull in rest {
-            if packed.len() >= MAX_BATCH_PRS as usize || lines >= budget {
-                break;
-            }
-            if pull.suites == seed.suites
-                && !pull.areas.is_disjoint(&areas)
-                && lines + pull.lines <= budget
-            {
-                packed.push(pull.id.clone());
-                lines += pull.lines;
-                areas.extend(pull.areas.iter().cloned());
-            }
-        }
-        packed
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WaitingPull {
-    pub id: String,
-    pub enrolled_at: i64,
-    pub lines: u64,
-    pub suites: BTreeSet<String>,
-    pub areas: BTreeSet<String>,
 }
 
 fn enabled<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -146,83 +97,5 @@ impl Visitor<'_> for AtLeastOne {
             Ok(value) => self.visit_u64(value),
             Err(_) => Err(E::invalid_value(Unexpected::Signed(value), &self)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const EVERY: i64 = 15 * 60;
-
-    fn pull(
-        id: &str,
-        enrolled_at: i64,
-        lines: u64,
-        suites: &[&str],
-        areas: &[&str],
-    ) -> WaitingPull {
-        let set = |names: &[&str]| names.iter().map(ToString::to_string).collect();
-        WaitingPull {
-            id: id.into(),
-            enrolled_at,
-            lines,
-            suites: set(suites),
-            areas: set(areas),
-        }
-    }
-
-    fn small(count: usize) -> Vec<WaitingPull> {
-        (0..count)
-            .map(|n| pull(&format!("p{n:02}"), n as i64, 1, &["rust"], &["core"]))
-            .collect()
-    }
-
-    #[test]
-    fn a_batch_is_due_on_size_count_or_the_oldest_wait() {
-        let settings = BatchedMergeSettings::default();
-        let one = |lines| [pull("a", 0, lines, &[], &[])];
-        assert!(!settings.due(&[], 1_000_000));
-        assert!(!settings.due(&one(999), 0));
-        assert!(settings.due(&one(1000), 0));
-        assert!(!settings.due(&one(1), 2 * EVERY - 1));
-        assert!(settings.due(&one(1), 2 * EVERY));
-
-        let half = [pull("a", 0, 500, &[], &[]), pull("b", 0, 500, &[], &[])];
-        assert!(settings.due(&half, 0));
-        assert!(!settings.due(&small(2), EVERY - 1));
-        assert!(settings.due(&small(2), EVERY));
-
-        let wide = BatchedMergeSettings {
-            min: 12,
-            ..settings
-        };
-        assert!(!wide.due(&small(9), EVERY));
-        assert!(wide.due(&small(10), 9));
-    }
-
-    #[test]
-    fn a_batch_starts_with_the_oldest_and_takes_related_pulls_in_line() {
-        let settings = BatchedMergeSettings::default();
-        let waiting = [
-            pull("huge", 5, 4000, &["rust"], &["core"]),
-            pull("late", 9, 100, &["rust"], &["ui"]),
-            pull("bridge", 4, 300, &["rust"], &["core", "ui"]),
-            pull("seed", 1, 500, &["rust"], &["core"]),
-            pull("other-suites", 2, 1, &["web"], &["core"]),
-            pull("elsewhere", 3, 1, &["rust"], &["ios"]),
-            pull("too-big", 6, 201, &["rust"], &["core"]),
-        ];
-        assert_eq!(settings.pack(&waiting), ["seed", "bridge", "late"]);
-
-        let large_first = [
-            pull("huge", 1, 4000, &["rust"], &["core"]),
-            pull("small", 2, 0, &["rust"], &["core"]),
-        ];
-        assert_eq!(settings.pack(&large_first), ["huge"]);
-
-        let tied = [pull("b", 1, 1, &[], &["x"]), pull("a", 1, 1, &[], &["x"])];
-        assert_eq!(settings.pack(&tied), ["a", "b"]);
-        assert_eq!(settings.pack(&small(12)).len(), 10);
     }
 }

@@ -210,7 +210,6 @@ fn fenced_agent() -> cairn_core::models::AgentSnapshot {
     cairn_core::models::AgentSnapshot {
         fence: Some(Fence::Ask),
         network: None,
-        allowed_mcp_servers: None,
         ..agent_snapshot()
     }
 }

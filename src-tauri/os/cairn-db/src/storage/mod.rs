@@ -181,11 +181,11 @@ pub use runtime_admission::{
     CALL_ADMISSION_WORKSPACE, CODEX_POOL_SERVER_LANE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{
-    backfill as search_backfill, epoch_seconds, queue_external, queue_external_at, search_work_due,
-    source_key, DocumentAddress, ExternalDoc, ExternalEntry, ExternalOp, ExternalSource,
-    FutureTimestamp, Group, QueryPhrase, QueryTerm, QueryTerms, SearchDocumentMeta, SearchIndex,
-    SearchIndexHit, SearchKeyHits, StoredBody, ThreadRowDoc, ThreadRowSource,
-    JOB_EVENTS_OUTBOX_TABLE, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
+    backfill as search_backfill, epoch_seconds, queue_external, queue_external_at, source_key,
+    DocumentAddress, ExternalDoc, ExternalEntry, ExternalOp, ExternalSource, FutureTimestamp,
+    Group, QueryPhrase, QueryTerm, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
+    SearchKeyHits, StoredBody, ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE,
+    SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

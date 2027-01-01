@@ -158,7 +158,6 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
             skills: snapshot.skills,
             fence: snapshot.fence,
             network: snapshot.network,
-            allowed_mcp_servers: snapshot.allowed_mcp_servers,
             icon: fa.icon.clone(),
             selection: snapshot.selection,
             extras: snapshot.extras,

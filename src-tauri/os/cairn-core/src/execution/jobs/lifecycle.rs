@@ -1067,9 +1067,6 @@ fn launch_refusal(
             "Workflow job {job_id} is a script, not an agent, so it takes no turns: a stopped or failed workflow is re-dispatched by Restart, not resumed."
         ),
         DeliveryRefusal::DormantThread => crate::threads::dormant_thread_refusal(),
-        DeliveryRefusal::BranchCarrier => format!(
-            "Job {job_id} only carries a pull request's branch and has no agent, so it takes no turns."
-        ),
         DeliveryRefusal::Superseded => crate::execution::canonical::job_refusal(owning_db, job_id)
             .unwrap_or_else(|| {
                 "This node's execution no longer owns its issue's attempt, so it cannot take another turn."

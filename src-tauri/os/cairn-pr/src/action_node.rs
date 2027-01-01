@@ -983,27 +983,7 @@ async fn write_merge_request_row(
                     .await?
                 }
             };
-            let mut existing_row = existing.next().await?;
-            if existing_row.is_none()
-                && is_local != 0
-                && runs_on_adopted_branch(conn, &identity).await?
-            {
-                existing = conn
-                    .query(
-                        "SELECT id, target_branch, status, github_pr_url FROM merge_requests
-                          WHERE project_id = ?1 AND issue_id IS ?2 AND source_branch = ?3
-                            AND status = 'open' AND is_local = 1
-                          ORDER BY updated_at DESC LIMIT 1",
-                        params![
-                            project_id.as_str(),
-                            issue_id.as_deref(),
-                            source_branch.as_str()
-                        ],
-                    )
-                    .await?;
-                existing_row = existing.next().await?;
-            }
-            if let Some(row) = existing_row {
+            if let Some(row) = existing.next().await? {
                 let existing_id = row.text(0)?;
                 let existing_target = row.opt_text(1)?.unwrap_or_else(|| "main".to_string());
                 let status = row.text(2)?;
@@ -1205,37 +1185,38 @@ async fn canonical_for_url(
     if identity_matches && same_owner && (status != "merged" || seeded == Some(id.as_str())) {
         return Ok(Some((id, true)));
     }
-    if identity_matches
-        && !record.is_local
-        && status == "open"
-        && runs_on_adopted_branch(conn, record).await?
-    {
-        return Ok(Some((id, false)));
+    if identity_matches && !record.is_local && status == "open" {
+        let mut jobs = conn
+            .query(
+                "SELECT execution_id FROM jobs WHERE id = ?1 AND project_id = ?2
+                AND issue_id IS ?3 AND branch = ?4",
+                params![
+                    record.producing_job_id,
+                    record.project_id,
+                    record.issue_id,
+                    record.source_branch
+                ],
+            )
+            .await?;
+        let execution_id = match jobs.next().await? {
+            Some(row) => row.opt_text(0)?,
+            None => None,
+        };
+        drop(jobs);
+        if let Some(execution_id) = execution_id {
+            let snapshot =
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?;
+            if snapshot.as_ref().and_then(|s| s.adopted_branch.as_deref())
+                == Some(record.source_branch)
+            {
+                return Ok(Some((id, false)));
+            }
+        }
     }
     Err(DbError::internal(format!(
         "pull request {url} is already recorded as {id} ({status}) and cannot be reused by job {}",
         record.producing_job_id
     )))
-}
-
-async fn runs_on_adopted_branch(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    record: &MergeRequestRecord<'_>,
-) -> DbResult<bool> {
-    let mut adopting = conn
-        .query(
-            "SELECT 1 FROM jobs j JOIN executions e ON e.id = j.execution_id
-              WHERE j.id = ?1 AND j.project_id = ?2 AND j.issue_id IS ?3 AND j.branch = ?4
-                AND json_extract(e.snapshot, '$.adoptedBranch') = ?4",
-            params![
-                record.producing_job_id,
-                record.project_id,
-                record.issue_id,
-                record.source_branch
-            ],
-        )
-        .await?;
-    Ok(adopting.next().await?.is_some())
 }
 
 async fn retire_unbound_seed(

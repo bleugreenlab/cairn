@@ -295,7 +295,6 @@ async fn workspace_held_agent_writes_cannot_widen_the_fence_they_cover() {
                 skills: None,
                 fence: Some(fence),
                 network: None,
-                allowed_mcp_servers: None,
                 sandbox: None,
                 on_escape: None,
                 icon: None,

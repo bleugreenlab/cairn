@@ -83,11 +83,6 @@ pub(super) fn apply_fields(
     if let Some(network) = parse_enum::<AgentNetwork>(payload, "network", None)? {
         agent.network = Some(network);
     }
-    if let Some(allowed) =
-        payload_string_array(payload, "allowedMcpServers", Some("allowed_mcp_servers"))?
-    {
-        agent.allowed_mcp_servers = Some(allowed);
-    }
     if let Some(skills) = payload_string_array(payload, "skills", None)? {
         agent.skills = Some(skills);
     }
@@ -114,7 +109,6 @@ fn validate_roundtrip(agent: &FileAgent) -> Result<(), String> {
         prompt: &agent.prompt,
         fence: agent.fence,
         network: agent.network,
-        allowed_mcp_servers: agent.allowed_mcp_servers.as_deref(),
         skills: agent.skills.as_deref(),
         hooks: agent.hooks.as_ref(),
         icon: agent.icon.as_deref(),
@@ -180,7 +174,6 @@ pub(super) async fn apply_agent_create(
         models: Vec::new(),
         fence: None,
         network: None,
-        allowed_mcp_servers: None,
         skills: None,
         hooks: None,
         icon: None,

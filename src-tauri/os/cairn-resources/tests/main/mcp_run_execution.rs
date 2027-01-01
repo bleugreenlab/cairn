@@ -1802,7 +1802,6 @@ mod callback_surface {
             name: "Explore".into(),
             fence: Some(cairn_core::models::Fence::Ask),
             network: None,
-            allowed_mcp_servers: None,
             ..agent_snapshot()
         };
         let run_id = "run-javascript-explore";

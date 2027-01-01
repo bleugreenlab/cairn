@@ -1085,41 +1085,22 @@ async fn queue_steer(
     Ok(())
 }
 
-// WHY: A landing carries the branch to a head only it may submit. A batch member in `rebasing` is
-// left out because its builder owes the repaired head, and a merged pull request counts only for the
-// resolution it merged in, so a reopened issue owes its new commits.
-const SUBMISSION_SETTLING_SQL: &str = "SELECT 1
-     WHERE EXISTS (SELECT 1 FROM merge_requests
-                    WHERE job_id = ?1 AND status = 'open' AND prose_hold_state IS NOT NULL)
-        OR EXISTS (SELECT 1 FROM action_runs
-                    WHERE parent_job_id = ?1 AND status IN ('pending', 'running'))
-        OR EXISTS (SELECT 1 FROM merge_requests mr
-                     JOIN merge_intents mi ON mi.merge_request_id = mr.id
-                    WHERE mr.job_id = ?1 AND mr.status = 'open'
-                      AND mi.state IN ('armed', 'landing'))
-        OR EXISTS (SELECT 1 FROM merge_requests mr
-                     JOIN batch_merge_members m ON m.merge_request_id = mr.id
-                    WHERE mr.job_id = ?1 AND mr.status = 'open'
-                      AND m.status IN ('batched', 'sealed'))
-        OR EXISTS (SELECT 1 FROM merge_requests mr
-                     JOIN issues i ON i.id = mr.issue_id
-                    WHERE mr.job_id = ?1 AND mr.status = 'merged'
-                      AND mr.issue_resolution_generation = i.resolution_generation)";
-
-pub(crate) async fn submission_settling(
+pub(crate) async fn publication_in_flight(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
-    Ok(
-        cairn_core_base::merge_requests::landing_journal::job_is_landing(job_id)
-            || conn
-                .query_first_row(SUBMISSION_SETTLING_SQL, params![job_id])
-                .await?
-                .is_some()
-            || crate::runs::branch::unsettled_merge_conn(conn, job_id)
-                .await?
-                .is_some(),
-    )
+    Ok(conn
+        .query_first_row(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM merge_requests
+                                     WHERE job_id = ?1 AND status = 'open'
+                                       AND prose_hold_state IS NOT NULL)
+                         OR EXISTS (SELECT 1 FROM action_runs
+                                     WHERE parent_job_id = ?1
+                                       AND status IN ('pending', 'running'))",
+            params![job_id],
+        )
+        .await?
+        .is_some())
 }
 
 async fn owed_handoff(
@@ -1137,7 +1118,7 @@ async fn owed_handoff(
         if current
             .as_ref()
             .is_some_and(|current| current.head.head_oid == head)
-            || submission_settling(conn, job_id).await?
+            || publication_in_flight(conn, job_id).await?
         {
             return Ok(None);
         }
