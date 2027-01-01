@@ -12387,6 +12387,11 @@ pub struct LearnedResourceEstimate {
 /// Older executors: gated by [`PeerFeature::RelayOnlyNetwork`]. They keep taking
 /// all other work.
 ///
+/// A dedicated node's executor moves slow package requests out of the lane that
+/// admits new ones, and ends a request whose caller has gone. Both happen on
+/// sockets inside the node and no executor message changes, so an older executor
+/// only keeps refusing warm requests while slow ones fill its one lane.
+///
 /// The runner also reads which external MCP servers an agent may reach when it reads
 /// the agent's fence and network. It decides web, browser and MCP refusals itself and
 /// sends the same sandbox mode and placement requirement as before, so an older
