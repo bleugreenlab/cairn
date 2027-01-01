@@ -371,6 +371,7 @@ pub(super) async fn load_agent_snapshot_data(
                     updated_at: snapshot.created_at as i32,
                     skills: agent.skills.clone(),
                     fence: agent.fence,
+                    network: agent.network,
                     icon: None,
                     selection: agent.selection.clone(),
                     extras: agent.extras.clone(),
@@ -404,6 +405,18 @@ impl SnapshotFreshness {
 // WHY: Fence and sandbox resolution already traverse run, job, execution and snapshot; seed that path for standing threads too.
 #[doc(hidden)]
 pub async fn ensure_host_agent_snapshot(
+    orch: &Orchestrator,
+    job: &DbJob,
+    freshness: SnapshotFreshness,
+) -> Result<Option<String>, String> {
+    let execution_id = seat_host_agent_snapshot(orch, job, freshness).await?;
+    if let (Some(thread_id), None) = (&job.thread_id, &job.parent_job_id) {
+        cairn_fleet::project_services::network::hold_to_thread_network(orch, thread_id).await;
+    }
+    Ok(execution_id)
+}
+
+async fn seat_host_agent_snapshot(
     orch: &Orchestrator,
     job: &DbJob,
     freshness: SnapshotFreshness,
@@ -514,6 +527,19 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         });
     let (roots, mut resolved) = match resolution {
         Ok(resolved) => resolved,
+        // WHY: an agent named by its workspace copy was named so nothing else could answer for it,
+        // so work stops when that copy is gone instead of continuing on what it last said.
+        Err(error)
+            if matches!(
+                cairn_config::library::LibraryRef::parse(
+                    cairn_config::library::LibraryKind::Agent,
+                    agent_config_id,
+                ),
+                Ok(cairn_config::library::LibraryRef::Workspace(_))
+            ) =>
+        {
+            return Err(error)
+        }
         Err(error) if stored.is_some() => {
             log::warn!(
                 "Keeping the stored snapshot for agent '{agent_config_id}' on execution {execution_id}: {error}"

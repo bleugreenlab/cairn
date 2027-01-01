@@ -151,13 +151,24 @@ impl<'de> Deserialize<'de> for Origin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibraryRef {
     Bare(String),
+    Workspace(String),
     Pack { pack: String, name: String },
 }
 
 const PACK_ADDRESS_PREFIX: &str = "cairn://packs/";
+const WORKSPACE_PREFIX: &str = "workspace:";
 
 impl LibraryRef {
     pub fn parse(kind: LibraryKind, value: &str) -> Result<Self, String> {
+        if let Some(name) = value.strip_prefix(WORKSPACE_PREFIX) {
+            return if name.is_empty() {
+                Err(format!(
+                    "`{value}` names no {kind}; the form is {WORKSPACE_PREFIX}<name>"
+                ))
+            } else {
+                Ok(LibraryRef::Workspace(name.to_string()))
+            };
+        }
         if !value.starts_with(PACK_ADDRESS_PREFIX) {
             return Ok(LibraryRef::Bare(value.to_string()));
         }
@@ -185,7 +196,7 @@ impl LibraryRef {
 
     pub fn name(&self) -> &str {
         match self {
-            LibraryRef::Bare(name) => name,
+            LibraryRef::Bare(name) | LibraryRef::Workspace(name) => name,
             LibraryRef::Pack { name, .. } => name,
         }
     }
@@ -973,6 +984,9 @@ impl LibraryRoots {
             return Err(missing);
         }
         let name = match reference {
+            LibraryRef::Workspace(name) => {
+                return self.resolve_in(kind, &Origin::Workspace, name, load)
+            }
             LibraryRef::Pack { pack, name } => {
                 let Some(layer) = self.pack(pack) else {
                     return Err(ResolveError::PackNotInstalled {

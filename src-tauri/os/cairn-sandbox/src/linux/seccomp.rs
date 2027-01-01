@@ -8,6 +8,8 @@ pub(crate) const BPF_ABS: u16 = 0x20;
 pub(crate) const BPF_JMP: u16 = 0x05;
 pub(crate) const BPF_JEQ: u16 = 0x10;
 pub(crate) const BPF_JSET: u16 = 0x40;
+const BPF_ALU: u16 = 0x04;
+const BPF_AND: u16 = 0x50;
 pub(crate) const BPF_K: u16 = 0x00;
 pub(crate) const BPF_RET: u16 = 0x06;
 pub(crate) const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
@@ -81,6 +83,43 @@ const COMPAT_IO_URING: [u32; 3] = [425, 426, 427];
 
 pub(crate) const TCP_ULP: u32 = 31;
 
+#[cfg(target_arch = "x86_64")]
+const NATIVE_SOCKET: [u32; 2] = [
+    libc::SYS_socket as u32,
+    X32_SYSCALL_BIT | libc::SYS_socket as u32,
+];
+#[cfg(target_arch = "aarch64")]
+const NATIVE_SOCKET: [u32; 1] = [libc::SYS_socket as u32];
+
+// WHY: 359 in syscall_32.tbl and 281 in compat ARM's table.
+#[cfg(target_arch = "x86_64")]
+const COMPAT_SOCKET: u32 = 359;
+#[cfg(target_arch = "aarch64")]
+const COMPAT_SOCKET: u32 = 281;
+
+#[cfg(target_arch = "x86_64")]
+const SOCKETCALL_SOCKET: u32 = 1;
+
+// WHY: the kernel keeps flags such as SOCK_CLOEXEC above the low four bits of a socket's type.
+const SOCK_TYPE_MASK: u32 = 0xf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sockets {
+    Any,
+    UnixOnly,
+    UnixAndTcp,
+}
+
+impl Sockets {
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::UnixOnly => "unix",
+            Self::UnixAndTcp => "unix,tcp",
+        }
+    }
+}
+
 pub(crate) const KERNEL_FLOOR_DESCRIPTION: &str = "seccomp:deny-tcp-ulp,enosys-io-uring";
 
 pub(crate) fn statement(code: u16, k: u32) -> libc::sock_filter {
@@ -107,6 +146,8 @@ enum Label {
     #[cfg(target_arch = "x86_64")]
     Socketcall,
     Check,
+    Socket,
+    Tcp,
     Allow,
     Refuse,
     Unsupported,
@@ -114,6 +155,7 @@ enum Label {
 
 enum Step {
     Load(u32),
+    And(u32),
     JumpEq {
         k: u32,
         then: Option<Label>,
@@ -151,6 +193,7 @@ fn assemble(steps: &[Step]) -> Vec<libc::sock_filter> {
         let at = program.len();
         match step {
             Step::Load(offset) => program.push(statement(BPF_LD | BPF_W | BPF_ABS, *offset)),
+            Step::And(mask) => program.push(statement(BPF_ALU | BPF_AND | BPF_K, *mask)),
             Step::JumpEq { k, then, otherwise } => program.push(jump(
                 BPF_JMP | BPF_JEQ | BPF_K,
                 *k,
@@ -172,8 +215,45 @@ fn refusing(numbers: &[u32], to: Label) -> impl Iterator<Item = Step> + '_ {
     })
 }
 
-pub(crate) fn kernel_floor_filter() -> Vec<libc::sock_filter> {
+// WHY: only a listed family opens, so one the kernel gains later is refused. TCP is asked for by
+// protocol as well, because MPTCP and SCTP are stream sockets that Landlock's TCP rules do not judge.
+fn socket_steps(sockets: Sockets) -> Vec<Step> {
     use Label::*;
+    let when = |k: libc::c_int, then, otherwise| Step::JumpEq {
+        k: k as u32,
+        then,
+        otherwise,
+    };
+    let mut steps = vec![
+        Step::Mark(Socket),
+        Step::Load(data_arg_low(0)),
+        when(libc::AF_UNIX, Some(Allow), None),
+    ];
+    if sockets == Sockets::UnixAndTcp {
+        steps.extend([
+            when(libc::AF_INET, Some(Tcp), None),
+            when(libc::AF_INET6, Some(Tcp), Some(Refuse)),
+            Step::Mark(Tcp),
+            Step::Load(data_arg_low(1)),
+            Step::And(SOCK_TYPE_MASK),
+            when(libc::SOCK_STREAM, None, Some(Refuse)),
+            Step::Load(data_arg_low(2)),
+            when(0, Some(Allow), None),
+            when(libc::IPPROTO_TCP, Some(Allow), Some(Refuse)),
+        ]);
+    } else {
+        steps.push(Step::Return(errno(libc::EPERM)));
+    }
+    steps
+}
+
+pub(crate) fn floor_filter(sockets: Sockets) -> Vec<libc::sock_filter> {
+    use Label::*;
+    let judged: &[u32] = if sockets == Sockets::Any {
+        &[]
+    } else {
+        &NATIVE_SOCKET
+    };
     let mut steps = vec![
         Step::Load(DATA_ARCH),
         Step::JumpEq {
@@ -191,12 +271,16 @@ pub(crate) fn kernel_floor_filter() -> Vec<libc::sock_filter> {
     ];
     steps.extend(refusing(&NATIVE_SETSOCKOPT, Check));
     steps.extend(refusing(&NATIVE_IO_URING, Unsupported));
+    steps.extend(refusing(judged, Socket));
     steps.extend([
         Step::Return(SECCOMP_RET_ALLOW),
         Step::Mark(Compat),
         Step::Load(DATA_NR),
     ]);
     steps.extend(refusing(&COMPAT_IO_URING, Unsupported));
+    if sockets != Sockets::Any {
+        steps.extend(refusing(&[COMPAT_SOCKET], Socket));
+    }
     steps.extend([Step::JumpEq {
         k: COMPAT_SETSOCKOPT,
         then: Some(Check),
@@ -211,14 +295,23 @@ pub(crate) fn kernel_floor_filter() -> Vec<libc::sock_filter> {
         },
         Step::Mark(Socketcall),
         Step::Load(data_arg_low(0)),
-        Step::JumpEq {
-            k: SOCKETCALL_SETSOCKOPT,
-            then: Some(Refuse),
-            otherwise: Some(Allow),
-        },
     ]);
+    // WHY: socketcall hides socket's arguments behind a pointer too, so its family cannot be judged.
+    #[cfg(target_arch = "x86_64")]
+    if sockets != Sockets::Any {
+        steps.extend(refusing(&[SOCKETCALL_SOCKET], Refuse));
+    }
+    #[cfg(target_arch = "x86_64")]
+    steps.extend([Step::JumpEq {
+        k: SOCKETCALL_SETSOCKOPT,
+        then: Some(Refuse),
+        otherwise: Some(Allow),
+    }]);
     #[cfg(target_arch = "aarch64")]
     steps.push(Step::Return(SECCOMP_RET_ALLOW));
+    if sockets != Sockets::Any {
+        steps.extend(socket_steps(sockets));
+    }
     // WHY: only the low word of level and optname is compared: the kernel truncates both to int,
     // so requiring a zero high word would let set high bits slip past.
     steps.extend([
@@ -245,13 +338,20 @@ pub(crate) fn kernel_floor_filter() -> Vec<libc::sock_filter> {
     assemble(&steps)
 }
 
-pub(crate) fn kernel_floor() -> &'static [libc::sock_filter] {
-    static PROGRAM: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
-    PROGRAM.get_or_init(kernel_floor_filter)
+pub(crate) fn floor_with(sockets: Sockets) -> &'static [libc::sock_filter] {
+    static ANY: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
+    static UNIX_ONLY: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
+    static UNIX_AND_TCP: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
+    match sockets {
+        Sockets::Any => &ANY,
+        Sockets::UnixOnly => &UNIX_ONLY,
+        Sockets::UnixAndTcp => &UNIX_AND_TCP,
+    }
+    .get_or_init(|| floor_filter(sockets))
 }
 
 pub(crate) fn add_kernel_floor(command: &mut std::process::Command) {
-    let program = kernel_floor();
+    let program = floor_with(Sockets::Any);
     // SAFETY: runs in the forked child before exec. The program was built before the fork, so the
     // hook only makes the two prctl calls.
     unsafe {
@@ -314,6 +414,7 @@ pub(crate) mod tests {
                 code if code == BPF_JMP | BPF_JSET | BPF_K => {
                     pc += taken(accumulator & insn.k != 0)
                 }
+                code if code == BPF_ALU | BPF_AND | BPF_K => accumulator &= insn.k,
                 code if code == BPF_RET | BPF_K => return insn.k,
                 code => panic!("the evaluator does not model BPF opcode {code:#x}"),
             }
@@ -451,13 +552,60 @@ pub(crate) mod tests {
             [0; 6],
             unsupported,
         ));
-        let program = kernel_floor_filter();
-        for (name, arch, nr, args, expected) in cases {
-            assert_eq!(
-                evaluate(&program, arch, nr, args),
-                expected,
-                "{name}: arch {arch:#x} nr {nr}"
-            );
+        for sockets in [Sockets::Any, Sockets::UnixOnly, Sockets::UnixAndTcp] {
+            let program = floor_filter(sockets);
+            for (name, arch, nr, args, expected) in &cases {
+                if sockets != Sockets::Any && *name == "i386 socketcall socket" {
+                    continue;
+                }
+                assert_eq!(
+                    evaluate(&program, *arch, *nr, *args),
+                    *expected,
+                    "{sockets:?} {name}: arch {arch:#x} nr {nr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_socket_rule_lists_what_opens_on_every_entry_point() {
+        let refuse = errno(libc::EPERM);
+        let mut entries = vec![(AUDIT_ARCH_COMPAT, COMPAT_SOCKET)];
+        entries.extend(NATIVE_SOCKET.map(|nr| (AUDIT_ARCH, nr)));
+        let (stream, dgram) = (libc::SOCK_STREAM as u64, libc::SOCK_DGRAM as u64);
+        let cloexec = libc::SOCK_CLOEXEC as u64;
+        for (arch, nr) in entries {
+            for family in 0..64u64 {
+                let args = [HIGH | family, HIGH | stream | cloexec, HIGH, 0, 0, 0];
+                let opens =
+                    |sockets| evaluate(&floor_filter(sockets), arch, nr, args) == SECCOMP_RET_ALLOW;
+                let unix = family == libc::AF_UNIX as u64;
+                let inet = [libc::AF_INET as u64, libc::AF_INET6 as u64].contains(&family);
+                assert!(opens(Sockets::Any), "{arch:#x} {nr} family {family}");
+                assert_eq!(
+                    opens(Sockets::UnixOnly),
+                    unix,
+                    "{arch:#x} {nr} family {family}"
+                );
+                assert_eq!(
+                    opens(Sockets::UnixAndTcp),
+                    unix || inet,
+                    "{arch:#x} {nr} family {family}"
+                );
+            }
+            let tcp = floor_filter(Sockets::UnixAndTcp);
+            for (kind, protocol) in [(dgram, 0), (stream, 132), (stream, 262), (3, 6), (5, 0)] {
+                let args = [libc::AF_INET as u64, kind, protocol, 0, 0, 0];
+                assert_eq!(evaluate(&tcp, arch, nr, args), refuse, "{kind} {protocol}");
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        for sockets in [Sockets::UnixOnly, Sockets::UnixAndTcp] {
+            let program = floor_filter(sockets);
+            let socketcall =
+                |call| evaluate(&program, AUDIT_ARCH_COMPAT, 102, [call, 0, 0, 0, 0, 0]);
+            assert_eq!(socketcall(1), refuse);
+            assert_eq!(socketcall(8), SECCOMP_RET_ALLOW);
         }
     }
 }

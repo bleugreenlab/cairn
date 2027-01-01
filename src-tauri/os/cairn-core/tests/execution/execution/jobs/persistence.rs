@@ -384,7 +384,7 @@ mod load_run_tests {
 
 mod child_agent_snapshot_tests {
     use super::*;
-    use cairn_core::authorization::fence::fence_policy_for_run;
+    use cairn_core::authorization::fence::{fence_policy_for_run, run_reach};
     use cairn_core::models::{Fence, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType};
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
@@ -756,6 +756,60 @@ mod child_agent_snapshot_tests {
             fence_policy_for_run(&fx.orch, "ts-run").await,
             Ok(Fence::Allow)
         );
+    }
+
+    #[tokio::test]
+    async fn a_relay_only_thread_binds_its_tasks_and_services_but_no_issue() {
+        use cairn_core::models::{AgentNetwork, AgentReach};
+        let fx = fixture("relay-only-inheritance.db").await;
+        std::fs::write(
+            fx.orch.config_dir.join("agents/thread.md"),
+            agent("Thread", "allow\nnetwork: relayOnly"),
+        )
+        .unwrap();
+        let host = seed_thread(&fx).await;
+        insert_child_with_agent_snapshot(
+            &fx.orch,
+            fx.db.clone(),
+            child("c", "ts", Some(&host), None, None, "rescuer"),
+        )
+        .await
+        .unwrap();
+        insert_child_with_agent_snapshot(
+            &fx.orch,
+            fx.db.clone(),
+            child("g", "c", Some(&host), None, None, "rescuer"),
+        )
+        .await
+        .unwrap();
+        seed_builder(&fx).await;
+        for sql in [
+            "INSERT INTO jobs (id, project_id, agent_config_id, uri_segment, node_name, status,
+                service_thread_id, created_at, updated_at)
+             VALUES ('s', 'p', 'service', 'bugs', 'bugs', 'service', 't', 1, 1)",
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
+             VALUES ('s-run', 'p', 's', 'live', 1, 1)",
+        ] {
+            fx.db.execute(sql, ()).await.unwrap();
+        }
+
+        for (run, fence, network) in [
+            ("ts-run", Fence::Allow, AgentNetwork::RelayOnly),
+            ("c-run", Fence::Allow, AgentNetwork::RelayOnly),
+            ("g-run", Fence::Allow, AgentNetwork::RelayOnly),
+            ("s-run", Fence::Deny, AgentNetwork::RelayOnly),
+            ("b-run", Fence::Ask, AgentNetwork::Ambient),
+        ] {
+            assert_eq!(
+                run_reach(&fx.orch, run).await,
+                Ok(AgentReach { fence, network }),
+                "{run}"
+            );
+        }
+        let refused = cairn_core::standing_grants::cite(&fx.orch, "c-run", &["gh".into()])
+            .await
+            .unwrap_err();
+        assert!(refused.contains("relay-only"), "{refused}");
     }
 
     #[tokio::test]

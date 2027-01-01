@@ -790,6 +790,7 @@ fn spec_for(cell: &Cell, incarnation: &Incarnation) -> LaunchSpec {
         files: Vec::new(),
         env: Vec::new(),
         native: incarnation.launch.clone(),
+        relay_only: false,
     }
 }
 

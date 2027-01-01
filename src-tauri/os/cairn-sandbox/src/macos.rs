@@ -176,9 +176,11 @@ fn sbpl_profile_with_metal_leaf(
 
     if let crate::NetworkScope::RelayOnly { port } = policy.reach.network {
         out.push_str(&format!("(deny network* {report})\n"));
-        out.push_str(&format!(
-            "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
-        ));
+        if let Some(port) = port {
+            out.push_str(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
+        }
         for socket in &policy.control_sockets {
             out.push_str(&format!(
                 "(allow network-outbound (remote unix-socket (path-literal \"{}\")))\n",

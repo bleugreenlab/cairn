@@ -33,6 +33,7 @@ fn agent_snapshot(sandbox: LegacySandbox, on_escape: LegacyOnEscape) -> AgentSna
         model: None,
         skills: None,
         fence: Some(Fence::from_legacy(Some(sandbox), Some(on_escape))),
+        network: None,
         sandbox: None,
         on_escape: None,
         resolved_backend: None,

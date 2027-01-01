@@ -28,6 +28,7 @@ impl Default for LinearUrls {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
     Unauthorized(String),
+    InsufficientScope(String),
     Rejected(String),
     Retryable(String),
 }
@@ -35,9 +36,10 @@ pub enum ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unauthorized(detail) | Self::Rejected(detail) | Self::Retryable(detail) => {
-                f.write_str(detail)
-            }
+            Self::Unauthorized(detail)
+            | Self::InsufficientScope(detail)
+            | Self::Rejected(detail)
+            | Self::Retryable(detail) => f.write_str(detail),
         }
     }
 }
@@ -77,6 +79,17 @@ fn error_text(errors: &Value) -> String {
         .collect()
 }
 
+fn names_a_missing_scope(errors: &Value) -> bool {
+    let error = &errors[0];
+    [
+        &error["message"],
+        &error["extensions"]["userPresentableMessage"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .any(|text| text.to_ascii_lowercase().contains("invalid scope"))
+}
+
 // WHY: Linear reports rate limits and bad tokens as GraphQL errors under HTTP 400 or 200, so the
 // status alone cannot tell a permanent rejection from one worth retrying.
 fn classify(status: u16, body: &Value) -> ApiError {
@@ -86,6 +99,9 @@ fn classify(status: u16, body: &Value) -> ApiError {
         "Linear refused the request ({status}): {}",
         error_text(errors)
     );
+    if names_a_missing_scope(errors) {
+        return ApiError::InsufficientScope(detail);
+    }
     match (status, code) {
         (401, _) | (_, "AUTHENTICATION_ERROR") => ApiError::Unauthorized(detail),
         (429, _) | (500..=599, _) | (_, "RATELIMITED" | "INTERNAL_SERVER_ERROR") => {
@@ -262,5 +278,20 @@ mod tests {
             classify(502, &Value::Null),
             ApiError::Retryable(_)
         ));
+    }
+
+    #[test]
+    fn a_missing_scope_is_known_by_its_message_whatever_the_code() {
+        let text = "Invalid scope: `write` required";
+        for error in [
+            json!({ "message": text }),
+            json!({ "message": text, "extensions": { "code": "AUTHENTICATION_ERROR" } }),
+            json!({ "message": "m", "extensions": { "userPresentableMessage": text } }),
+        ] {
+            assert_eq!(
+                classify(400, &json!({ "errors": [error] })),
+                ApiError::InsufficientScope(format!("Linear refused the request (400): {text}"))
+            );
+        }
     }
 }

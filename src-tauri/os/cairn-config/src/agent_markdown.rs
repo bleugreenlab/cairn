@@ -1,6 +1,6 @@
 use crate::allotment::{parse_allotment, retired_model_key, AllotmentEntry};
 use crate::library::Origin;
-use crate::models::{Fence, LegacyOnEscape, LegacySandbox};
+use crate::models::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox};
 use cairn_domain::{slugify, AgentClassification};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,8 @@ pub struct AgentFrontmatter {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     fence: Option<Fence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<AgentNetwork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,6 +57,7 @@ pub struct ParsedAgent {
     pub prompt: String,
     pub models: Vec<AllotmentEntry>,
     pub fence: Option<Fence>,
+    pub network: Option<AgentNetwork>,
     pub hooks: Option<serde_json::Value>,
     pub skills: Option<Vec<String>>,
     pub icon: Option<String>,
@@ -99,19 +102,60 @@ impl FenceKeys {
     }
 }
 
-pub(crate) fn stated_fence(content: &[u8]) -> Option<Fence> {
-    let content = std::str::from_utf8(content).ok()?;
-    let keys = crate::markdown_frontmatter::split_yaml_frontmatter(content)
-        .ok()
-        .and_then(|(frontmatter, _)| serde_yaml::from_str::<FenceKeys>(frontmatter).ok());
-    if let Some(keys) = keys {
-        return Some(keys.stated());
+#[derive(Deserialize)]
+struct NetworkKey {
+    #[serde(default)]
+    network: Option<AgentNetwork>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatedReach {
+    pub fence: Option<Fence>,
+    pub network: Option<AgentNetwork>,
+}
+
+impl StatedReach {
+    pub(crate) const UNREADABLE: Self = Self {
+        fence: None,
+        network: None,
+    };
+
+    pub(crate) fn at_narrowest(self) -> AgentReach {
+        self.or(AgentReach::NARROWEST)
     }
-    let content = content.to_ascii_lowercase();
-    let mentions_fence = ["fence", "sandbox", "onescape"]
-        .iter()
-        .any(|key| content.contains(key));
-    (!mentions_fence).then(Fence::default)
+
+    pub(crate) fn at_widest(self) -> AgentReach {
+        self.or(AgentReach::WIDEST)
+    }
+
+    fn or(self, unread: AgentReach) -> AgentReach {
+        AgentReach {
+            fence: self.fence.unwrap_or(unread.fence),
+            network: self.network.unwrap_or(unread.network),
+        }
+    }
+}
+
+pub(crate) fn stated_reach(content: &[u8]) -> StatedReach {
+    let Ok(content) = std::str::from_utf8(content) else {
+        return StatedReach::UNREADABLE;
+    };
+    let frontmatter = crate::markdown_frontmatter::split_yaml_frontmatter(content)
+        .ok()
+        .map(|(frontmatter, _)| frontmatter);
+    let lowercase = content.to_ascii_lowercase();
+    let unmentioned = |keys: &[&str]| !keys.iter().any(|key| lowercase.contains(key));
+    StatedReach {
+        fence: frontmatter
+            .and_then(|text| serde_yaml::from_str::<FenceKeys>(text).ok())
+            .map(FenceKeys::stated)
+            .or_else(|| unmentioned(&["fence", "sandbox", "onescape"]).then(Fence::default)),
+        network: frontmatter
+            .and_then(|text| serde_yaml::from_str::<NetworkKey>(text).ok())
+            .map(|key| key.network.unwrap_or_default())
+            .or_else(|| unmentioned(&["network"]).then(AgentNetwork::default)),
+    }
 }
 
 pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
@@ -182,6 +226,7 @@ pub fn parse_agent_markdown_in(
         prompt,
         models,
         fence,
+        network: Some(frontmatter.network.unwrap_or_default()),
         hooks: frontmatter.hooks,
         skills: frontmatter.skills,
         icon: frontmatter.icon,
@@ -201,6 +246,7 @@ pub struct AgentExportData<'a> {
     pub models: &'a [AllotmentEntry],
     pub prompt: &'a str,
     pub fence: Option<Fence>,
+    pub network: Option<AgentNetwork>,
     pub skills: Option<&'a [String]>,
     pub hooks: Option<&'a serde_json::Value>,
     pub icon: Option<&'a str>,
@@ -218,6 +264,7 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         models,
         prompt,
         fence,
+        network,
         skills,
         hooks,
         icon,
@@ -239,6 +286,7 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         system: false,
         icon: icon.map(str::to_string),
         fence: fence.filter(|f| *f != Fence::Ask),
+        network: network.filter(|n| *n != AgentNetwork::Ambient),
         skills: skills
             .filter(|list| !list.is_empty())
             .map(<[String]>::to_vec),
@@ -274,9 +322,45 @@ mod tests {
             ("---\nname: [A\nfence: ask\n---\n\np".into(), None),
             ("---\nname: A\nonEscape: deny".into(), None),
         ] {
-            assert_eq!(stated_fence(content.as_bytes()), fence, "{content}");
+            assert_eq!(stated_reach(content.as_bytes()).fence, fence, "{content}");
         }
-        assert_eq!(stated_fence(b"name: \xff"), None);
+        assert_eq!(stated_reach(b"name: \xff"), StatedReach::UNREADABLE);
+    }
+
+    #[test]
+    fn a_network_is_read_apart_from_the_fence_and_round_trips() {
+        use AgentNetwork::{Ambient, RelayOnly};
+        for (keys, network) in [
+            ("", Some(Ambient)),
+            ("network: relayOnly\n", Some(RelayOnly)),
+            ("network: ambient\n", Some(Ambient)),
+            ("network: relay\n", None),
+        ] {
+            let content = format!("---\nname: A\ntier: lg\nfence: deny\n{keys}---\n\np");
+            let stated = stated_reach(content.as_bytes());
+            assert_eq!(stated.network, network, "{keys}");
+            assert_eq!(stated.fence, Some(Fence::Deny), "{keys}");
+        }
+        let broken = stated_reach(b"---\nname: [A\nnetwork: ambient\n---\n\np");
+        assert_eq!((broken.fence, broken.network), (Some(Fence::Ask), None));
+
+        let markdown = agent_to_markdown(AgentExportData {
+            network: Some(RelayOnly),
+            ..export("Confined", "p")
+        });
+        assert!(markdown.contains("network: relayOnly\n"), "{markdown}");
+        assert_eq!(
+            parse_agent_markdown(&markdown).unwrap().network,
+            Some(RelayOnly)
+        );
+        let plain = agent_to_markdown(AgentExportData {
+            network: Some(Ambient),
+            ..export("Plain", "p")
+        });
+        assert!(!plain.contains("network"), "{plain}");
+        assert_eq!(parse_agent_markdown(&plain).unwrap().network, Some(Ambient));
+        let unknown = markdown.replace("relayOnly", "relay");
+        parse_agent_markdown(&unknown).unwrap_err();
     }
 
     #[test]
@@ -318,6 +402,7 @@ mod tests {
             models: &[],
             prompt,
             fence: None,
+            network: None,
             skills: None,
             hooks: None,
             icon: None,
@@ -464,6 +549,7 @@ This is the agent's system prompt.
         let markdown = agent_to_markdown(AgentExportData {
             description: "Creates plans",
             fence: Some(Fence::Allow),
+            network: None,
             skills: Some(&skills),
             ..export("Planner", "Plan stuff.")
         });

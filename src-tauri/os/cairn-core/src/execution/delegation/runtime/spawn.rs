@@ -1384,6 +1384,12 @@ pub async fn spawn_workflow_packets(
         Err(e) => err!(e),
     };
 
+    if let Err(refusal) =
+        crate::authorization::fence::refuse_relay_only(orch, Some(run_id), "A workflow").await
+    {
+        err!(refusal);
+    }
+
     let parent_tool_use_id = input.parent_tool_use_id;
     let description = format!("Workflow: {}", input.workflow_id);
 

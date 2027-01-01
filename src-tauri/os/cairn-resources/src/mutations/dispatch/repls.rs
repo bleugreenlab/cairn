@@ -27,6 +27,13 @@ pub(super) async fn dispatch(
 
     let summary = match item.mode {
         ChangeMode::Create => {
+            cairn_core::internal::authorization::fence::refuse_relay_only(
+                orch,
+                request.run_id.as_deref(),
+                "A REPL",
+            )
+            .await
+            .map_err(|error| build_failure(index, item, error))?;
             let interpreter = match item
                 .payload
                 .as_ref()

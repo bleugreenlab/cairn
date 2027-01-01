@@ -1308,6 +1308,16 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
             .to_string(),
     )
     .await;
+    exec_sql(
+        &orch,
+        r#"UPDATE executions SET snapshot = json_set(snapshot, '$.agents.builder', json('{"id":"builder","name":"Builder","description":"","prompt":"","fence":"ask"}')) WHERE id = 'exec-stop'"#.to_string(),
+    )
+    .await;
+    exec_sql(
+        &orch,
+        "UPDATE jobs SET agent_config_id = 'builder' WHERE id = 'job-stop'".to_string(),
+    )
+    .await;
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,

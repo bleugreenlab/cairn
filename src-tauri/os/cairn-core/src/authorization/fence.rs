@@ -7,7 +7,7 @@ use crate::authorization::handoff::Handoff;
 use crate::authorization::normalize::normalize_command;
 use crate::authorization::permission::{self, await_permission_decision, PermissionWait};
 use crate::callback::types::McpCallbackRequest;
-use crate::models::Fence;
+use crate::models::{AgentNetwork, AgentReach, Fence};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::run_context;
 use cairn_core_base::services::sandbox::{NO_PATH_RECOVERED, NO_POLICY_TO_WIDEN};
@@ -46,17 +46,30 @@ pub async fn resolve_run_fence(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> RunFenceResolution {
-    let Some(run_id) = request.run_id.clone().filter(|id| !id.is_empty()) else {
-        return RunFenceResolution::Ambient;
-    };
-    if let Err(error) = run_context::lookup_run_routed(&orch.db, request).await {
-        return RunFenceResolution::Unavailable(format!(
-            "permission context unavailable: authenticated run is missing or expired ({error})"
-        ));
+    match resolve_run_reach(orch, request).await {
+        Ok(Some((run_id, reach))) => RunFenceResolution::Resolved(run_id, reach.fence),
+        Ok(None) => RunFenceResolution::Ambient,
+        Err(diagnostic) => RunFenceResolution::Unavailable(diagnostic),
     }
-    match fence_policy_for_run(orch, &run_id).await {
-        Ok(fence) => RunFenceResolution::Resolved(run_id, fence),
-        Err(reason) => RunFenceResolution::Unavailable(format!(
+}
+
+pub async fn resolve_run_reach(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Result<Option<(String, AgentReach)>, String> {
+    let Some(run_id) = request.run_id.clone().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .map_err(|error| {
+            format!(
+                "permission context unavailable: authenticated run is missing or expired ({error})"
+            )
+        })?;
+    match run_reach(orch, &run_id).await {
+        Ok(reach) => Ok(Some((run_id, reach))),
+        Err(reason) => Err(format!(
             "permission context unavailable: authenticated run has no resolvable fence policy: {reason}"
         )),
     }
@@ -703,111 +716,158 @@ pub async fn resolve_fence_policy(orch: &Orchestrator, run_id: Option<&str>) -> 
     fence_policy_for_run(orch, run_id?).await.ok()
 }
 
-const MAX_NESTED_WORKFLOWS: usize = 64;
-
-struct FenceJob {
-    agent_config_id: Option<String>,
-    execution_id: Option<String>,
-    parent_job_id: Option<String>,
-}
-
-impl FenceJob {
-    fn of(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Self> {
-        Ok(Self {
-            agent_config_id: row.opt_text(0)?,
-            execution_id: row.opt_text(1)?,
-            parent_job_id: row.opt_text(2)?,
-        })
+pub async fn refuse_relay_only(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+    what: &str,
+) -> Result<(), String> {
+    let Some(run_id) = run_id.filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let reach = run_reach(orch, run_id).await.map_err(|reason| {
+        format!(
+            "{what} was refused, because this run's network setting could not be read: {reason}"
+        )
+    })?;
+    if reach.is_relay_only() {
+        return Err(format!(
+            "{what} is not available to a relay-only agent, because Cairn holds only `run` commands, sub-agents and thread services to that network limit. Use a `run` command, or file a child issue for work that needs this."
+        ));
     }
+    Ok(())
 }
 
 pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<Fence, String> {
-    if orch.project_services.runs.get(run_id).is_some() {
-        return Ok(Fence::Deny);
-    }
-    let owning_db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
-        .await
-        .map_err(|e| format!("the run's database could not be resolved ({e})"))?;
+    run_reach(orch, run_id).await.map(|reach| reach.fence)
+}
 
-    let mut job = owning_db
-        .read(|conn| {
-            let run_id = run_id.to_string();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "
-                        SELECT j.agent_config_id, j.execution_id, j.parent_job_id
-                        FROM runs r
-                        JOIN jobs j ON r.job_id = j.id
-                        WHERE r.id = ?1
-                        LIMIT 1
-                        ",
-                        params![run_id.as_str()],
-                    )
-                    .await?;
-                rows.next().await?.map(|row| FenceJob::of(&row)).transpose()
+struct Seat {
+    agent: Option<String>,
+    execution: Option<String>,
+    parent: Option<String>,
+    service_thread: Option<String>,
+}
+
+async fn seat(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+) -> Result<Option<Seat>, String> {
+    db.query_opt(
+        "SELECT agent_config_id, execution_id, parent_job_id, service_thread_id
+           FROM jobs WHERE id = ?1 LIMIT 1",
+        params![job_id],
+        |row| {
+            Ok(Seat {
+                agent: row.opt_text(0)?,
+                execution: row.opt_text(1)?,
+                parent: row.opt_text(2)?,
+                service_thread: row.opt_text(3)?,
             })
-        })
-        .await
-        .map_err(|e| format!("the run's job could not be read ({e})"))?
-        .ok_or_else(|| "the run has no job".to_string())?;
+        },
+    )
+    .await
+    .map_err(|e| format!("the run's job could not be read ({e})"))
+}
 
-    // WHY: a workflow is a script with no agent of its own, so no snapshot names it and it acts
-    // for the job that called it. Each step reads a parent, so the bound only stops a corrupt loop.
-    let mut steps = 0;
-    while crate::execution::jobs::is_workflow_agent_config(job.agent_config_id.as_deref()) {
-        let Some(caller) = job.parent_job_id.take() else {
-            return Ok(Fence::default());
-        };
-        steps += 1;
-        if steps > MAX_NESTED_WORKFLOWS {
-            return Err("its chain of calling workflows does not end".to_string());
-        }
-        job = owning_db
-            .read(|conn| {
-                let caller = caller.clone();
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT agent_config_id, execution_id, parent_job_id
-                             FROM jobs WHERE id = ?1 LIMIT 1",
-                            params![caller.as_str()],
-                        )
-                        .await?;
-                    rows.next().await?.map(|row| FenceJob::of(&row)).transpose()
-                })
-            })
-            .await
-            .map_err(|e| format!("the job that called this workflow could not be read ({e})"))?
-            .ok_or_else(|| "the job that called this workflow is gone".to_string())?;
-    }
-    let FenceJob {
-        agent_config_id,
-        execution_id,
-        ..
-    } = job;
-
-    if agent_config_id.as_deref() == Some(cairn_fleet::project_services::SERVICE_AGENT_CONFIG) {
-        return Ok(Fence::Deny);
-    }
-
-    let execution_id = execution_id.ok_or_else(|| "its job belongs to no execution".to_string())?;
-    let agent_config_id = agent_config_id.ok_or_else(|| "its job names no agent".to_string())?;
-
-    let snapshot_json = owning_db
+async fn definition_reach(
+    db: &cairn_core_base::storage::LocalDb,
+    execution_id: &str,
+    agent_config_id: &str,
+) -> Result<Option<AgentReach>, String> {
+    let snapshot_json = db
         .query_opt_text(
             "SELECT snapshot FROM executions WHERE id = ?1 LIMIT 1",
-            params![execution_id.as_str()],
+            params![execution_id],
         )
         .await
         .map_err(|e| format!("its execution could not be read ({e})"))?
         .ok_or_else(|| "its execution has no snapshot".to_string())?;
-
     let snapshot = crate::config::snapshot_migrate::load(&snapshot_json)
         .map_err(|e| format!("its execution snapshot could not be read ({e})"))?;
-    let agent = snapshot
+    Ok(snapshot
         .agents
-        .get(&agent_config_id)
-        .ok_or_else(|| format!("its agent '{agent_config_id}' is not in its execution snapshot"))?;
-    Ok(agent.fence.unwrap_or_default())
+        .get(agent_config_id)
+        .map(|agent| agent.reach()))
+}
+
+async fn service_reach(orch: &Orchestrator, thread_id: Option<&str>) -> Result<AgentReach, String> {
+    let network = match thread_id {
+        Some(thread_id) => crate::threads::thread_network(orch, thread_id).await?,
+        None => AgentNetwork::Ambient,
+    };
+    Ok(AgentReach {
+        fence: Fence::Deny,
+        network,
+    })
+}
+
+pub async fn run_reach(orch: &Orchestrator, run_id: &str) -> Result<AgentReach, String> {
+    if let Some(service) = orch.project_services.runs.get(run_id) {
+        return service_reach(orch, service.owner.thread_id()).await;
+    }
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+        .await
+        .map_err(|e| format!("the run's database could not be resolved ({e})"))?;
+    let job_id = db
+        .query_opt_text(
+            "SELECT job_id FROM runs WHERE id = ?1 LIMIT 1",
+            params![run_id],
+        )
+        .await
+        .map_err(|e| format!("the run's job could not be read ({e})"))?
+        .ok_or_else(|| "the run has no job".to_string())?;
+    let mut own = seat(&db, &job_id)
+        .await?
+        .ok_or_else(|| "the run has no job".to_string())?;
+    let mut seen = std::collections::HashSet::from([job_id]);
+    // WHY: a workflow is a script with no agent of its own, so no snapshot names it and it acts for
+    // the job that called it.
+    while crate::execution::jobs::is_workflow_agent_config(own.agent.as_deref()) {
+        let Some(caller) = own.parent.take() else {
+            return Ok(AgentReach {
+                fence: Fence::default(),
+                network: AgentNetwork::Ambient,
+            });
+        };
+        own = seat(&db, &caller)
+            .await?
+            .ok_or_else(|| "the job that called this workflow is gone".to_string())?;
+        if !seen.insert(caller) {
+            return Err("its chain of calling workflows does not end".to_string());
+        }
+    }
+    if own.agent.as_deref() == Some(cairn_fleet::project_services::SERVICE_AGENT_CONFIG) {
+        return service_reach(orch, own.service_thread.as_deref()).await;
+    }
+    let execution = own
+        .execution
+        .ok_or_else(|| "its job belongs to no execution".to_string())?;
+    let agent = own
+        .agent
+        .ok_or_else(|| "its job names no agent".to_string())?;
+    let mut reach = definition_reach(&db, &execution, &agent)
+        .await?
+        .ok_or_else(|| format!("its agent '{agent}' is not in its execution snapshot"))?;
+
+    // WHY: a relay-only agent chooses which agent its task runs as, so the task's network is bounded
+    // by every agent above it. A child issue has no parent job and keeps its own.
+    let mut above = own.parent;
+    while let Some(parent) = above.filter(|id| !reach.is_relay_only() && seen.insert(id.clone())) {
+        let Some(ancestor) = seat(&db, &parent).await? else {
+            break;
+        };
+        if let (Some(execution), Some(agent)) = (&ancestor.execution, &ancestor.agent) {
+            match definition_reach(&db, execution, agent).await? {
+                Some(ancestor) => reach.network = ancestor.network,
+                None if crate::execution::jobs::is_workflow_agent_config(Some(agent)) => {}
+                None => {
+                    return Err(format!(
+                        "the agent '{agent}' above it is not in its execution snapshot"
+                    ))
+                }
+            }
+        }
+        above = ancestor.parent;
+    }
+    Ok(reach)
 }

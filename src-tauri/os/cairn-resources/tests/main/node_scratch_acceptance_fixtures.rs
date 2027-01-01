@@ -375,6 +375,7 @@ pub(crate) fn agent_snapshot() -> AgentSnapshot {
         model: None,
         skills: None,
         fence: Some(Fence::Allow),
+        network: None,
         sandbox: None,
         on_escape: None,
         resolved_backend: None,

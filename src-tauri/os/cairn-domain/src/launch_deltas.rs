@@ -187,6 +187,7 @@ mod tests {
             provider_account: None,
             skills: None,
             fence: Some(crate::Fence::Ask),
+            network: None,
             sandbox: None,
             on_escape: None,
             extras: None,

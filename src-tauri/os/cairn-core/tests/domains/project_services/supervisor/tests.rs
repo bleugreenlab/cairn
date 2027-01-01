@@ -1193,6 +1193,211 @@ async fn a_boot_error_keeps_the_previous_generation_serving() {
     assert_eq!(fixed.state, ServiceState::Running);
     assert_eq!(fixed.generation, Some(3));
 }
+const CONFINED: &str = r#"{"agent":"workspace:confined","triggers":[]}"#;
+fn define_confined(h: &Harness) {
+    let agents = h.orch.config_dir.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("confined.md"),
+        "---\nname: Confined\ndescription: Holds a topic\nmodels: [lg]\nfence: deny\nnetwork: relayOnly\n---\nHold it.\n",
+    )
+    .unwrap();
+}
+async fn tighten(h: &Harness) {
+    use cairn_core::threads::crud::{update_with_lifecycle, ThreadEditor};
+    let input = cairn_core::models::UpdateThread {
+        id: "t-1".into(),
+        name: None,
+        jurisdiction: None,
+        definition: Some(Some(CONFINED.into())),
+        status: None,
+        model: None,
+    };
+    update_with_lifecycle(&h.orch, &h.orch.db.local, input, ThreadEditor::Operator)
+        .await
+        .unwrap();
+}
+#[tokio::test]
+async fn tightening_a_thread_ends_a_replaced_generation_that_is_still_draining() {
+    let h = thread_harness().await;
+    define_confined(&h);
+    write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
+        .await
+        .unwrap();
+    let cell = tutor().cell(supervisor(&h.orch));
+    let draining = cell.serving().unwrap();
+    let orch = h.orch.clone();
+    let in_flight = cairn_common::task::spawn(async move {
+        call(&orch, tutor_request("slow", thread_page())).await
+    });
+    eventually("the first process to hold a call", || {
+        h.host.frames_of("call").len() == 1
+    })
+    .await;
+    write_tutor(
+        &h,
+        "spanish-session",
+        json!({"files": {"main.ts": "serve({ v: 2 })"}}),
+        true,
+    )
+    .await
+    .unwrap();
+    eventually("the first process to be asked to drain", || {
+        h.host.frames_of("drain").len() == 1
+    })
+    .await;
+    let current = cell.serving().unwrap();
+    assert_ne!(current.generation, draining.generation);
+    assert_eq!(draining.pending_len(), 1);
+    assert_eq!(cell.open_network().len(), 2);
+
+    tighten(&h).await;
+    assert_eq!(
+        in_flight.await.unwrap().unwrap_err().code,
+        "network_limited"
+    );
+    eventually("both open processes to exit", || {
+        cell.open_network().is_empty()
+    })
+    .await;
+    for ended in [draining, current] {
+        assert_eq!(
+            ended.phase(),
+            cairn_fleet::project_services::state::Phase::Exited
+        );
+    }
+    call(
+        &h.orch,
+        tutor_request("echo", thread_agent("cairn://p/cairn/t/spanish")),
+    )
+    .await
+    .unwrap();
+    assert!(cell.serving().unwrap().relay_only);
+}
+#[tokio::test]
+async fn tightening_a_thread_ends_a_process_that_is_still_starting() {
+    let h = thread_harness().await;
+    define_confined(&h);
+    *h.host.next_boot.lock().unwrap() = Some(Boot::Hang);
+    let start = write_tutor(&h, "spanish-session", main_ts("serve({})"), false);
+    let tightened = async {
+        eventually("the open process to be greeted", || {
+            h.host.frames_of("hello").len() == 1
+        })
+        .await;
+        tighten(&h).await;
+    };
+    let (status, ()) = tokio::join!(start, tightened);
+    let status = status.unwrap().unwrap();
+    assert_eq!(status.state, ServiceState::Running);
+    assert_eq!(status.generation, Some(2));
+    let cell = tutor().cell(supervisor(&h.orch));
+    assert!(cell.serving().unwrap().relay_only);
+    assert!(cell.open_network().is_empty());
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
+}
+#[tokio::test]
+async fn tightening_a_thread_waits_for_a_launch_in_flight_and_ends_it() {
+    let h = thread_harness().await;
+    define_confined(&h);
+    let launch = Arc::new(tokio::sync::Semaphore::new(0));
+    *h.host.held_launch.lock().unwrap() = Some(launch.clone());
+    let cell = tutor().cell(supervisor(&h.orch));
+    let start = write_tutor(&h, "spanish-session", main_ts("serve({})"), false);
+    let tightened = async {
+        eventually("the executor to be asked for an open process", || {
+            h.host.launches.load(Ordering::Acquire) == 1
+        })
+        .await;
+        assert!(cell.open_network().is_empty(), "nothing is tracked yet");
+        let mut update = Box::pin(tighten(&h));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut update)
+                .await
+                .is_err(),
+            "the update cannot return while an open launch is unanswered"
+        );
+        launch.add_permits(1);
+        update.await;
+        eventually("the open process to exit", || {
+            cell.open_network().is_empty()
+        })
+        .await;
+    };
+    let (started, ()) = tokio::join!(start, tightened);
+    started.unwrap();
+    call(
+        &h.orch,
+        tutor_request("echo", thread_agent("cairn://p/cairn/t/spanish")),
+    )
+    .await
+    .unwrap();
+    assert!(cell.serving().unwrap().relay_only);
+    assert_eq!(h.host.launches.load(Ordering::Acquire), 2);
+}
+#[tokio::test]
+async fn tightening_a_thread_ends_its_open_service_even_when_no_replacement_starts() {
+    for through_the_thread in [true, false] {
+        let h = thread_harness().await;
+        define_confined(&h);
+        write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
+            .await
+            .unwrap();
+        let cell = tutor().cell(supervisor(&h.orch));
+        let open = cell.serving().unwrap();
+        assert!(!open.relay_only);
+        let orch = h.orch.clone();
+        let in_flight = cairn_common::task::spawn(async move {
+            call(&orch, tutor_request("slow", thread_page())).await
+        });
+        eventually("the open process to hold a call", || {
+            h.host.frames_of("call").len() == 1
+        })
+        .await;
+        h.host
+            .refuse_placement
+            .lock()
+            .unwrap()
+            .push_back(LaunchError::Unplaced("no machine qualifies".into()));
+
+        if through_the_thread {
+            tighten(&h).await;
+            assert!(cell.serving().is_none(), "the update itself ends it");
+        } else {
+            h.orch
+                .db
+                .local
+                .execute(
+                    "UPDATE threads SET definition = ?1 WHERE id = 't-1'",
+                    (CONFINED,),
+                )
+                .await
+                .unwrap();
+        }
+
+        let echo = || {
+            call(
+                &h.orch,
+                tutor_request("echo", thread_agent("cairn://p/cairn/t/spanish")),
+            )
+        };
+        assert_eq!(echo().await.unwrap_err().code, PLACEMENT_UNAVAILABLE);
+        assert_eq!(
+            h.host.frames_of("call").len(),
+            1,
+            "the open process is sent nothing more"
+        );
+        assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
+        assert_eq!(
+            in_flight.await.unwrap().unwrap_err().code,
+            "network_limited"
+        );
+        assert!(open.retiring.load(Ordering::Acquire));
+
+        assert_ne!(echo().await.unwrap()["generation"], open.generation);
+        assert!(cell.serving().unwrap().relay_only);
+    }
+}
 #[tokio::test]
 async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
     let h = thread_harness().await;

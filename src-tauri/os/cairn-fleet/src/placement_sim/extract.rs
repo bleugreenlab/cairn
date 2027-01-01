@@ -2275,7 +2275,7 @@ mod tests {
         let started = std::time::Instant::now();
         const FIXTURE_PEER_PROTOCOL: u32 = 219;
         let primary = Machine {
-            peer_protocol_version: FIXTURE_PEER_PROTOCOL,
+            peer_protocol_version: cairn_common::executor_protocol::MIN_SUPPORTED_EXECUTOR_PROTOCOL,
             ..machine()
         };
         let secondary = Machine {
@@ -2322,6 +2322,9 @@ mod tests {
         // WHY: changes to the build's protocol and unused event vocabulary are not extraction changes.
         for corpus in [&mut result.tuning, &mut result.heldout] {
             corpus.header.peer_protocol_basis = FIXTURE_PEER_PROTOCOL;
+            for machine in &mut corpus.machines {
+                machine.peer_protocol_version = FIXTURE_PEER_PROTOCOL;
+            }
             corpus
                 .header
                 .runner_events

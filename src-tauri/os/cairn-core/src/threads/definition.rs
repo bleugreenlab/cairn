@@ -43,6 +43,121 @@ pub fn resolve_thread_definition(stored: Option<&str>) -> Result<ThreadDefinitio
     Ok(definition)
 }
 
+const DEFINITION_REFUSAL: &str = "Ask the operator, with a cairn:~/questions append, to change this thread's definition. Nothing changed.";
+
+pub(super) async fn refuse_widening(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    thread_id: &str,
+    next: Option<&str>,
+) -> Result<(), String> {
+    use cairn_config::agents::resolve_agent;
+    use cairn_config::library::{LibraryKind, LibraryRef};
+    use cairn_domain::{AgentReach, Fence};
+
+    let thread = cairn_core_base::threads::queries::get(db, thread_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("thread not found")?;
+    let next = resolve_thread_definition(next)?.agent;
+    // WHY: a definition that no longer resolves has no reach to read, so it counts as the narrowest.
+    let current = resolve_thread_definition(thread.definition.as_deref())
+        .map(|definition| definition.agent)
+        .ok();
+    if current.as_ref() == Some(&next) {
+        return Ok(());
+    }
+    let roots = orch.library_roots_async(Some(&thread.project_id)).await?;
+    let next_reach = resolve_agent(&roots, &next)
+        .map_err(|error| error.to_string())?
+        .item
+        .reach();
+    let library_reach = current
+        .as_deref()
+        .and_then(|agent| resolve_agent(&roots, agent).ok())
+        .map_or(AgentReach::NARROWEST, |agent| agent.item.reach());
+    let previous = match live_reach(db, thread_id).await? {
+        Some(live) => library_reach.narrowest(live),
+        None => library_reach,
+    };
+    if next_reach.widens(previous) {
+        return Err(format!(
+            "{} Agent `{next}` has fence `{}` and network `{}`, and this thread has fence `{}` and network `{}`. {DEFINITION_REFUSAL}",
+            Fence::WIDENING_RULE,
+            next_reach.fence.label(),
+            next_reach.network.label(),
+            previous.fence.label(),
+            previous.network.label(),
+        ));
+    }
+    // WHY: a merge can put a wider definition in front of a bare name, and an update can widen a
+    // pack's copy. Neither is judged as a save, so moving toward one is a later widening.
+    let hold = |agent: &str| match LibraryRef::parse(LibraryKind::Agent, agent) {
+        Ok(LibraryRef::Workspace(_)) => 2,
+        Ok(LibraryRef::Pack { .. }) => 1,
+        Ok(LibraryRef::Bare(_)) | Err(_) => 0,
+    };
+    if let Some(current) = current.filter(|agent| hold(&next) < hold(agent)) {
+        return Err(format!(
+            "{} This thread runs `{current}`, and `{next}` could later become a wider definition without the operator. {DEFINITION_REFUSAL}",
+            Fence::WIDENING_RULE,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn thread_network(
+    orch: &crate::orchestrator::Orchestrator,
+    thread_id: &str,
+) -> Result<cairn_domain::AgentNetwork, String> {
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, thread_id)
+        .await
+        .map_err(|error| format!("the thread's database could not be resolved ({error})"))?;
+    if let Some(reach) = live_reach(&db, thread_id).await? {
+        return Ok(reach.network);
+    }
+    let thread = cairn_core_base::threads::queries::get(&db, thread_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(thread) = thread else {
+        return Ok(cairn_domain::AgentNetwork::RelayOnly);
+    };
+    let agent = resolve_thread_definition(thread.definition.as_deref())?.agent;
+    let roots = orch.library_roots_async(Some(&thread.project_id)).await?;
+    cairn_config::agents::resolve_agent(&roots, &agent)
+        .map(|agent| agent.item.reach().network)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) async fn live_reach(
+    db: &cairn_core_base::storage::LocalDb,
+    thread_id: &str,
+) -> Result<Option<cairn_domain::AgentReach>, String> {
+    use cairn_core_base::storage::RowExt;
+    let Some(job_id) = super::crud::session_job_id(db, thread_id)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let seat = db
+        .query_opt(
+            "SELECT execution_id, agent_config_id FROM jobs WHERE id = ?1",
+            (job_id,),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((Some(execution_id), Some(agent))) = seat else {
+        return Ok(None);
+    };
+    Ok(
+        crate::execution::snapshot_edit::load_execution_snapshot(db, &execution_id)
+            .await?
+            .and_then(|snapshot| snapshot.agents.get(&agent).map(|agent| agent.reach())),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

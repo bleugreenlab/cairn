@@ -48,8 +48,30 @@ pub async fn update_with_lifecycle(
             .await?,
         );
     }
+    if let (ThreadEditor::Agent, Some(next)) = (editor, input.definition.as_ref()) {
+        super::definition::refuse_widening(orch, db, &input.id, next.as_deref())
+            .await
+            .map_err(CairnError::Internal)?;
+    }
+    let definition_written = input.definition.is_some();
     let selection = input.model.clone();
     let outcome = update_by(db, input, editor).await?;
+    if definition_written && outcome.thread.status.is_active() {
+        if let Some(job_id) = session_job_id(db, &outcome.thread.id).await? {
+            // WHY: until the snapshot holds the new agent, the session's runs are refused rather
+            // than judged by the old one, so a failure here leaves nothing wider in force.
+            if let Err(error) =
+                crate::execution::jobs::ensure_job_agent_snapshot(orch, &job_id).await
+            {
+                log::warn!(
+                    "thread {} changed its definition, and its runs are refused until it resolves: {error}",
+                    outcome.thread.id
+                );
+            }
+        }
+        cairn_fleet::project_services::network::hold_to_thread_network(orch, &outcome.thread.id)
+            .await;
+    }
     if outcome.thread.status == crate::models::ThreadStatus::Closed
         && outcome.previous.status != crate::models::ThreadStatus::Closed
     {
@@ -559,7 +581,18 @@ pub async fn update_by(
                 .await?;
             }
             if status.is_active() && (definition_written || reopening) {
-                super::ensure_thread_session_conn(conn, &id, None).await?;
+                let job_id = super::ensure_thread_session_conn(conn, &id, None).await?;
+                if definition_written {
+                    let stored = get_conn(conn, &id).await?.and_then(|thread| thread.definition);
+                    let agent = super::resolve_thread_definition(stored.as_deref())
+                        .map_err(DbError::Row)?
+                        .agent;
+                    conn.execute(
+                        "UPDATE jobs SET agent_config_id = ?1 WHERE id = ?2 AND agent_config_id IS NOT ?1",
+                        params![agent.as_str(), job_id.as_str()],
+                    )
+                    .await?;
+                }
             }
             let now = chrono::Utc::now().timestamp();
             if closing && editor == ThreadEditor::Operator {
@@ -792,115 +825,5 @@ async fn delete_thread_rows_conn(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_thread_model_edit_is_resolved_through_the_catalog() {
-        use crate::models::{Model, ModelSelection};
-        let local =
-            LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))
-                .await
-                .unwrap();
-        let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(
-                tempfile::tempdir().unwrap().keep(),
-            )
-            .unwrap(),
-        );
-        let orch = crate::orchestrator::OrchestratorBuilder::new(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
-                std::sync::Arc::new(local),
-                search,
-            )),
-            std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
-            ),
-            tempfile::tempdir().unwrap().keep(),
-            crate::surface_testing::surface_ports(),
-        )
-        .build();
-        crate::execution::provider_change::tests::seed_edit_catalog(&orch).await;
-        let agents = orch.config_dir.join("agents");
-        std::fs::create_dir_all(&agents).unwrap();
-        std::fs::write(
-            agents.join("thread.md"),
-            "---\nname: Thread\ndescription: Holds a topic\nmodels: [lg]\n---\nHold the topic.\n",
-        )
-        .unwrap();
-        let db = &orch.db.local;
-        db.execute_script(
-            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('project-a', 'default', 'project-a', 'project-a', '/tmp/project-a', 1, 1);",
-        )
-        .await
-        .unwrap();
-        let thread = create(
-            db,
-            CreateThread {
-                parent_thread_id: None,
-                project_id: "project-a".into(),
-                name: Some("roadmap".into()),
-                jurisdiction: None,
-                definition: None,
-                model: None,
-            },
-        )
-        .await
-        .unwrap();
-        let edit = |backend: &str, model: &str| UpdateThread {
-            id: thread.id.clone(),
-            name: None,
-            jurisdiction: None,
-            definition: None,
-            status: None,
-            model: Some(ModelSelection::new(backend, Model::new(model))),
-        };
-        let session_model = || async {
-            db.query_one(
-                format!(
-                    "SELECT j.model FROM jobs j WHERE j.thread_id = ?1 AND {}",
-                    crate::threads::SESSION_JOB_SHAPE
-                ),
-                params![thread.id.clone()],
-                |row| row.opt_text(0),
-            )
-            .await
-            .unwrap()
-        };
-
-        update_with_lifecycle(&orch, db, edit("claude", "Opus"), ThreadEditor::Agent)
-            .await
-            .unwrap();
-        assert_eq!(session_model().await.as_deref(), Some(Model::OPUS));
-
-        update_with_lifecycle(
-            &orch,
-            db,
-            edit("claude", "inference/Qwen/Qwen3.6-35B-A3B"),
-            ThreadEditor::Agent,
-        )
-        .await
-        .unwrap();
-        resolve_thread_model(
-            &orch,
-            db,
-            &thread.id,
-            None,
-            crate::execution::provider_change::tests::QWEN_SLUG,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            update_with_lifecycle(&orch, db, edit("claude", "opus-9"), ThreadEditor::Agent)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            session_model().await.as_deref(),
-            Some(crate::execution::provider_change::tests::QWEN_LOCAL),
-            "a refused edit leaves the session job's model as it was"
-        );
-    }
-}
+#[path = "crud_tests.rs"]
+mod tests;

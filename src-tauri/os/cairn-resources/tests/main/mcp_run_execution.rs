@@ -1801,6 +1801,7 @@ mod callback_surface {
         let agent = cairn_core::models::AgentSnapshot {
             name: "Explore".into(),
             fence: Some(cairn_core::models::Fence::Ask),
+            network: None,
             ..agent_snapshot()
         };
         let run_id = "run-javascript-explore";

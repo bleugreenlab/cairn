@@ -2,10 +2,10 @@ use crate::fleet::DispatchFleetInternal as _;
 use crate::fleet::ResidencyRoutesFleetExt as _;
 use crate::fleet::SelectionFleetInternal as _;
 use cairn_common::protocol::CallbackRequest;
-use cairn_domain::{Fence, NarrowMemoryClass};
+use cairn_domain::NarrowMemoryClass;
 use futures_util::future::BoxFuture;
 
-use crate::authorization::fence::{self, RunFenceResolution};
+use crate::authorization::fence;
 use crate::runs::batches::sandbox_policy::DeclaredChecks;
 use cairn_fleet::host::{DeclaredCheckPolicy, FleetHost, ResidencyHost};
 
@@ -118,16 +118,14 @@ impl FleetHost for Orchestrator {
         Orchestrator::output_access(self)
     }
 
-    fn run_fence<'a>(
+    fn run_reach<'a>(
         &'a self,
         request: &'a CallbackRequest,
-    ) -> BoxFuture<'a, Result<Option<Fence>, String>> {
+    ) -> BoxFuture<'a, Result<Option<cairn_domain::AgentReach>, String>> {
         Box::pin(async move {
-            match fence::resolve_run_fence(self, request).await {
-                RunFenceResolution::Resolved(_, fence) => Ok(Some(fence)),
-                RunFenceResolution::Ambient => Ok(None),
-                RunFenceResolution::Unavailable(diagnostic) => Err(diagnostic),
-            }
+            Ok(fence::resolve_run_reach(self, request)
+                .await?
+                .map(|(_, reach)| reach))
         })
     }
 
@@ -314,6 +312,14 @@ impl LeaseResidency for ResidencyPorts {
         process_key: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(residency::stop_with_ports(self, fence, process_key))
+    }
+
+    fn service_holders(&self) -> Vec<ResidencyHolder> {
+        self.fleet.service_holders()
+    }
+
+    fn live_processes(&self, holder: &ResidencyHolder) -> Option<(ResidencyFence, Vec<String>)> {
+        self.fleet.live_processes_of(holder)
     }
 
     fn route_executor(&self, holder: &ResidencyHolder) -> Option<String> {

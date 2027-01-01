@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::allotment::AllotmentEntry;
 use super::common::{ModelSelection, RuntimeExtras};
-use super::permissions::{Fence, LegacyOnEscape, LegacySandbox};
+use super::permissions::{AgentNetwork, Fence, LegacyOnEscape, LegacySandbox};
 use super::recipe::ConfirmPolicy;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -65,6 +65,8 @@ pub struct AgentConfig {
     pub skills: Option<Vec<String>>,
     pub fence: Option<Fence>,
     #[serde(default)]
+    pub network: Option<AgentNetwork>,
+    #[serde(default)]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ModelSelection>,
@@ -87,6 +89,8 @@ pub struct CreateAgentConfig {
     pub project_id: Option<String>,
     pub skills: Option<Vec<String>>,
     pub fence: Option<Fence>,
+    #[serde(default)]
+    pub network: Option<AgentNetwork>,
     #[serde(default, skip_serializing)]
     pub sandbox: Option<LegacySandbox>,
     #[serde(default, skip_serializing)]
@@ -107,5 +111,6 @@ pub struct UpdateAgentConfig {
     pub workspace_id: Option<Option<String>>,
     pub project_id: Option<Option<String>>,
     pub fence: Option<Option<Fence>>,
+    pub network: Option<Option<AgentNetwork>>,
     pub icon: Option<Option<String>>,
 }

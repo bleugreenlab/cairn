@@ -894,9 +894,10 @@ pub enum EdgeId {
     ExecutorScratchTransfer,
     LinuxBucketProjection,
     ScreenCaptureServiceReach,
+    RelayOnlyEgress,
 }
 impl EdgeId {
-    pub const COUNT: usize = 85;
+    pub const COUNT: usize = 86;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -3109,6 +3110,31 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    // WHY: one policy builder confines every carrier, so its evidence belongs to the machine and not
+    // to a process class.
+    EdgeDefinition {
+        id: EdgeId::RelayOnlyEgress,
+        key: EdgeKey {
+            source: TrustDomain::Cell,
+            destination: TrustDomain::ExternalNetwork,
+            direction: Direction::GuestToDest,
+            carrier: Carrier::Socket,
+            process_class: ProcessClass::ExecutorItself,
+            effect: EffectClass::Invoke,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::None,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::SandboxProfile,
+        scoping: EdgeScoping::Batch,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Process,
+        audit_evidence: AuditEvidence::NetworkProbe,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: FILESYSTEM_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3202,6 +3228,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::ExecutorScratchTransfer,
     EdgeId::LinuxBucketProjection,
     EdgeId::ScreenCaptureServiceReach,
+    EdgeId::RelayOnlyEgress,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -3716,6 +3743,22 @@ impl WorkloadEnvelope {
                 })
                 .collect(),
         }
+    }
+
+    pub fn relay_only() -> Self {
+        Self {
+            process_class: ProcessClass::BatchSpawn,
+            edges: vec![EdgeRequirement {
+                edge: EdgeId::RelayOnlyEgress,
+                maximum_disposition: MaximumDisposition::Refused,
+            }],
+        }
+    }
+
+    pub fn is_relay_only(&self) -> bool {
+        self.edges
+            .iter()
+            .any(|requirement| requirement.edge == EdgeId::RelayOnlyEgress)
     }
 
     pub fn is_page_call(&self) -> bool {
@@ -4582,6 +4625,8 @@ pub struct ResidentSandboxPolicy {
     pub worktree_writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_widening: Option<GrantWidening>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_only: bool,
 }
 
 // WHY: The detail field never carries a credential, grant URL or account error, because refusal
@@ -11868,9 +11913,10 @@ pub struct LearnedResourceEstimate {
 /// companion and cell-retention fields. An executor with this decoder cannot
 /// serve a runner that still sends the retired class, so it publishes under a
 /// new artifact version rather than replacing the v219 artifact.
-/// Older executors: compatible after a staged rollout, because a current
-/// runner never sends the retired class and v219 defaults the omitted fields.
-/// The current runner ignores the retired optional fields in v219 reports.
+/// Older executors: raises the minimum to this version, because cairn/11540's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v226 (`cairn://executors`, 12-30).
 ///
 /// Placement replay journal fields are runner-local database data. Peers on
 /// older supported versions send and receive the same frames and do not read
@@ -12321,7 +12367,15 @@ pub struct LearnedResourceEstimate {
 /// held for that work. Offers and releases keep their form, and an executor still
 /// admits each one by its own rules, so an older executor only sees a different
 /// choice of offers.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
+///
+/// Version 228 (cairn/11540) confines work to Cairn's relay. An executor measures
+/// [`EdgeId::RelayOnlyEgress`], and work that requires it runs with no other
+/// network: a batch by naming the edge in its containment envelope, a resident
+/// by `relayOnly` in its sandbox policy. An older executor cannot decode the edge
+/// and would ignore the resident's flag and start it with open network.
+/// Older executors: gated by [`PeerFeature::RelayOnlyNetwork`]. They keep taking
+/// all other work.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 228;
 
 #[cfg(test)]
 #[test]
@@ -12464,15 +12518,17 @@ pub enum PeerFeature {
     BucketProjections,
     EnrolledClientKeyFloor,
     AcceptedScratchSnapshots,
+    RelayOnlyNetwork,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::BucketTransfers,
         Self::ScratchCasSync,
         Self::BucketProjections,
         Self::EnrolledClientKeyFloor,
         Self::AcceptedScratchSnapshots,
+        Self::RelayOnlyNetwork,
     ];
 
     pub const fn since(self) -> u32 {
@@ -12486,6 +12542,7 @@ impl PeerFeature {
             Self::BucketProjections => "BucketProjections",
             Self::EnrolledClientKeyFloor => "EnrolledClientKeyFloor",
             Self::AcceptedScratchSnapshots => "AcceptedScratchSnapshots",
+            Self::RelayOnlyNetwork => "RelayOnlyNetwork",
         }
     }
 
@@ -12498,6 +12555,7 @@ impl PeerFeature {
             }
             Self::EnrolledClientKeyFloor => "outside-agent enrollment key isolation",
             Self::AcceptedScratchSnapshots => "retained accepted scratch snapshots",
+            Self::RelayOnlyNetwork => "commands with no network but Cairn's relay",
         }
     }
 }

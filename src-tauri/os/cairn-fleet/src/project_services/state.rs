@@ -2,6 +2,7 @@ use super::{
     declaration::{NativeLaunch, ServiceDeclaration, Transport},
     host::{LeaseHost, ServiceHost},
     machine::MachineCell,
+    network::NETWORK_LIMITED,
     protocol::RunnerFrame,
     sources::{OwnerSources, SourceProvider},
     types::{CallError, CallRecord, HostInput, PlacementRetry, ServiceState, ServiceStatus},
@@ -13,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex as StdMutex, RwLock,
+        Arc, Mutex as StdMutex, RwLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -42,6 +43,7 @@ pub struct Incarnation {
     pub stdout_sink: StdMutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     pub attached: AtomicBool,
     pub executor: String,
+    pub relay_only: bool,
     pub callback_audience: LeaseAudience,
     pub input: Arc<dyn HostInput>,
     pub pending: StdMutex<HashMap<String, Reply>>,
@@ -52,6 +54,7 @@ pub struct Incarnation {
     pub waiting: AtomicUsize,
     // WHY: Leave this unset for protocol violation kills so misbehavior spends crash budget.
     pub retiring: AtomicBool,
+    pub network_ended: AtomicBool,
     pub started_at: Instant,
 }
 
@@ -175,6 +178,8 @@ pub struct Cell {
     pub service: String,
     pub ops: tokio::sync::Mutex<()>,
     pub state: StdMutex<CellState>,
+    pub processes: StdMutex<Vec<Weak<Incarnation>>>,
+    pub launching: tokio::sync::Mutex<()>,
     pub in_flight: AtomicUsize,
     pub last_activity: StdMutex<Instant>,
     pub schedule_task: StdMutex<ScheduleTask>,
@@ -189,6 +194,22 @@ pub struct Cell {
 }
 
 impl Cell {
+    pub fn track(&self, incarnation: &Arc<Incarnation>) {
+        let mut processes = self.processes.lock().unwrap();
+        processes.retain(|process| process.strong_count() > 0);
+        processes.push(Arc::downgrade(incarnation));
+    }
+
+    pub fn open_network(&self) -> Vec<Arc<Incarnation>> {
+        self.processes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|process| !process.relay_only && process.phase() != Phase::Exited)
+            .collect()
+    }
+
     pub fn install(&self, incarnation: Arc<Incarnation>) -> (u64, Option<Duration>) {
         let idle = incarnation.declaration.idle_stop_after;
         let generation = incarnation.generation;
@@ -196,8 +217,14 @@ impl Cell {
         {
             let mut state = self.state.lock().unwrap();
             state.last_source_hash = Some(incarnation.source_hash.clone());
-            state.current = Some(incarnation);
-            state.status = ServiceState::Running;
+            if incarnation.network_ended.load(Ordering::Acquire) {
+                state.current = None;
+                state.status = ServiceState::Stopped;
+                state.last_error = Some(NETWORK_LIMITED.to_string());
+            } else {
+                state.current = Some(incarnation);
+                state.status = ServiceState::Running;
+            }
             state.backoff_until = None;
             state.placement_refusals = 0;
         }
@@ -212,7 +239,8 @@ impl Cell {
         executor_lost: bool,
     ) -> (bool, String) {
         let booting = incarnation.phase() == Phase::Booting;
-        let _ = incarnation.phase.send(Phase::Exited);
+        // WHY: `send` drops the value once boot has let go of the only receiver.
+        incarnation.phase.send_replace(Phase::Exited);
         incarnation.stdout_sink.lock().unwrap().take();
         let generation = incarnation.generation;
         let code_text = code.map_or("no exit code".to_string(), |code| {
@@ -321,6 +349,8 @@ impl ServiceSupervisor {
                     service: service.to_string(),
                     ops: tokio::sync::Mutex::new(()),
                     state: StdMutex::default(),
+                    processes: StdMutex::default(),
+                    launching: tokio::sync::Mutex::new(()),
                     in_flight: AtomicUsize::new(0),
                     last_activity: StdMutex::new(Instant::now()),
                     schedule_task: StdMutex::default(),

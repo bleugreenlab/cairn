@@ -294,6 +294,7 @@ async fn workspace_held_agent_writes_cannot_widen_the_fence_they_cover() {
                 project_id: Some(project_id.clone()),
                 skills: None,
                 fence: Some(fence),
+                network: None,
                 sandbox: None,
                 on_escape: None,
                 icon: None,

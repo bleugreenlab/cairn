@@ -1034,24 +1034,11 @@ mod tests {
     }
 
     #[test]
-    fn retired_requirements_keep_their_bytes_and_are_counted_as_derived() {
-        let mut corpus = fixture();
+    fn a_requirement_retired_below_the_minimum_is_refused_with_its_corpus() {
+        let corpus = fixture();
         assert_eq!(corpus.header.peer_protocol_basis, HISTORICAL);
-        let mut resident = corpus.traces[0].arrivals[0].clone();
-        resident.id = "retired-resident".into();
-        resident.required_peer_features =
-            vec!["ItemFiles".into(), "CrossLinuxVerdictTargets".into()];
-        corpus.traces[0].initial_running.push(InitialRunning {
-            arrival: resident,
-            machine: "m01".into(),
-            remaining_ms: 500,
-        });
-        corpus.traces[0].arrivals[0].required_peer_features = vec!["ItemFiles".into()];
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        let arrival = r#""required_peer_features":["ItemFiles"]"#;
-        let seeded = r#""required_peer_features":["ItemFiles","CrossLinuxVerdictTargets"]"#;
-        assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
         let inventory = parsed.peer_protocol_inventory().unwrap();
@@ -1061,20 +1048,12 @@ mod tests {
             BTreeMap::from([(HISTORICAL, 1)])
         );
         assert!(inventory.capacity_event_versions.is_empty());
-        assert!(inventory.derived_satisfaction());
+        assert!(!inventory.derived_satisfaction());
         for retired in RETIRED_PEER_FEATURES {
-            let expected = match retired.name {
-                "ItemFiles" => RetiredRequirementCounts {
-                    arrivals: 1,
-                    seeded_occupants: 1,
-                },
-                "CrossLinuxVerdictTargets" => RetiredRequirementCounts {
-                    arrivals: 0,
-                    seeded_occupants: 1,
-                },
-                _ => RetiredRequirementCounts::default(),
-            };
-            assert_eq!(inventory.retired_requirements[retired.name], expected);
+            let mut named = corpus.clone();
+            named.traces[0].arrivals[0].required_peer_features = vec![retired.name.into()];
+            let error = named.validate().unwrap_err();
+            assert!(error.contains(retired.name), "{error}");
         }
         let basis_field = format!("\"peer_protocol_basis\":{HISTORICAL}");
         let unbased = text.replacen(&format!("{basis_field},"), "", 1);
@@ -1083,10 +1062,6 @@ mod tests {
         let zero = text.replacen(&basis_field, "\"peer_protocol_basis\":0", 1);
         let error = Corpus::parse_jsonl(zero.as_bytes(), Split::Tuning).unwrap_err();
         assert!(error.contains("peer_protocol_basis 0"), "{error}");
-        let mut retired = corpus.clone();
-        retired.traces[0].arrivals[0].required_peer_features = vec!["HeldScratchInput".into()];
-        let error = retired.validate().unwrap_err();
-        assert!(error.contains("HeldScratchInput"), "{error}");
         let mut unknown = fixture();
         unknown.traces[0].arrivals[1].required_peer_features = vec!["Unknown".into()];
         let error = unknown.validate().unwrap_err();

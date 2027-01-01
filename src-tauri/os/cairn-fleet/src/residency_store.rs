@@ -295,6 +295,38 @@ impl<H> FleetRuntime<H> {
             })
     }
 
+    // WHY: a pending route is an acquisition nobody has answered, so it holds no process yet.
+    pub fn service_holders(&self) -> Vec<ResidencyHolder> {
+        let mut holders: Vec<ResidencyHolder> = Vec::new();
+        for route in self.residency_routes.lock().unwrap().values() {
+            if !route.pending
+                && matches!(route.holder, ResidencyHolder::Service { .. })
+                && !holders.contains(&route.holder)
+            {
+                holders.push(route.holder.clone());
+            }
+        }
+        holders
+    }
+
+    pub fn live_processes_of(
+        &self,
+        holder: &ResidencyHolder,
+    ) -> Option<(ResidencyFence, Vec<String>)> {
+        let routed = self.resolve_residency_operation_route(holder).ok()?;
+        let keys = routed
+            .occupancy
+            .live_processes()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let fence = ResidencyFence {
+            holder: routed.residency.holder,
+            incarnation_id: routed.residency.incarnation_id,
+            cell_epoch: routed.cell_epoch,
+        };
+        Some((fence, keys))
+    }
+
     #[allow(clippy::result_large_err)]
     pub fn resolve_residency_operation_route(
         &self,
@@ -717,6 +749,16 @@ impl HomePrices {
     pub fn placement(&self, acquisition: &ResidencyAcquireRequest) -> CellRequest {
         let mut request = residency_placement_request(acquisition);
         request.fenced_spawn = self.fenced_spawn;
+        let relay_only = request
+            .executor
+            .as_ref()
+            .and_then(|selector| selector.containment.as_ref())
+            .is_some_and(cairn_common::executor_protocol::WorkloadEnvelope::is_relay_only);
+        if relay_only {
+            request
+                .required_peer_features
+                .push(cairn_common::executor_protocol::PeerFeature::RelayOnlyNetwork);
+        }
         request
     }
 }

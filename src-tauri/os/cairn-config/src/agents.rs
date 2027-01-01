@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::agent_markdown::{
-    agent_to_markdown, parse_agent_markdown_in, stated_fence, validate_agent_id,
+    agent_to_markdown, parse_agent_markdown_in, stated_reach, validate_agent_id,
     validate_system_flag, AgentExportData,
 };
 use crate::agent_pins::{self, AgentPin};
@@ -13,7 +13,9 @@ use crate::library::{
     self, LibraryItem, LibraryKind, LibraryRef, LibraryRoots, Listed, Origin, ResolveError,
     Resolved,
 };
-use crate::models::Fence;
+use crate::models::{AgentNetwork, AgentReach, Fence};
+
+pub use crate::agent_markdown::StatedReach;
 
 use super::{id_from_path, ConfigResult};
 
@@ -27,6 +29,8 @@ pub struct FileAgent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<AllotmentEntry>,
     pub fence: Option<Fence>,
+    #[serde(default)]
+    pub network: Option<AgentNetwork>,
     pub skills: Option<Vec<String>>,
     pub hooks: Option<serde_json::Value>,
     #[serde(default)]
@@ -58,6 +62,7 @@ impl LibraryItem for FileAgent {
             prompt: _,
             models,
             fence,
+            network,
             skills,
             hooks,
             icon: _,
@@ -74,6 +79,12 @@ impl LibraryItem for FileAgent {
             fields.insert(
                 "fence".into(),
                 serde_json::to_value(fence).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(network) = network {
+            fields.insert(
+                "network".into(),
+                serde_json::to_value(network).unwrap_or(Value::Null),
             );
         }
         if let Some(skills) = skills {
@@ -99,6 +110,10 @@ impl LibraryItem for FileAgent {
 }
 
 impl FileAgent {
+    pub fn reach(&self) -> AgentReach {
+        AgentReach::new(self.fence, self.network)
+    }
+
     pub fn is_project_scoped(&self) -> bool {
         self.origin.is_project()
     }
@@ -125,6 +140,7 @@ impl FileAgent {
             updated_at: 0,
             skills: self.skills.clone(),
             fence: self.fence,
+            network: self.network,
             icon: self.icon.clone(),
             selection: None,
             extras: None,
@@ -146,6 +162,7 @@ impl FileAgent {
             seed_budget_tokens: self.seed_budget_tokens,
             seed_eras: self.seed_eras,
             fence: self.fence,
+            network: self.network,
             sandbox: None,
             on_escape: None,
             extras: None,
@@ -423,35 +440,57 @@ fn locate_for_write(
 pub struct AgentFenceWidening {
     pub id: String,
     pub layer: Origin,
-    pub previous: Option<Fence>,
-    pub next: Option<Fence>,
+    pub previous: StatedReach,
+    pub next: StatedReach,
     pub uncovers: Option<Origin>,
+}
+
+fn previous_setting<T: Copy + Default>(
+    replaced: Option<T>,
+    in_force: Option<Option<T>>,
+    widens: fn(T, T) -> bool,
+    narrowest: T,
+) -> Option<T> {
+    match (replaced, in_force) {
+        (Some(replaced), Some(active)) if widens(replaced, active.unwrap_or(narrowest)) => active,
+        (Some(replaced), _) => Some(replaced),
+        (None, Some(active)) => active,
+        (None, None) => Some(T::default()),
+    }
 }
 
 impl AgentFenceWidening {
     fn by_saving(
         id: &str,
         layer: &Origin,
-        replaced: Option<Fence>,
+        replaced: Option<AgentReach>,
         in_force: Option<(Origin, PathBuf)>,
-        next: Option<Fence>,
+        next: AgentReach,
     ) -> Option<Self> {
-        let in_force = in_force.map(|(_, path)| fence_in_file(&path));
-        let previous = match (replaced, in_force) {
-            (Some(replaced), Some(active)) if replaced.widens(active.unwrap_or(Fence::Deny)) => {
-                active
-            }
-            (Some(replaced), _) => Some(replaced),
-            (None, Some(active)) => active,
-            (None, None) => Some(Fence::default()),
+        let in_force = in_force.map(|(_, path)| reach_in_file(&path));
+        let previous = StatedReach {
+            fence: previous_setting(
+                replaced.map(|reach| reach.fence),
+                in_force.map(|reach| reach.fence),
+                Fence::widens,
+                AgentReach::NARROWEST.fence,
+            ),
+            network: previous_setting(
+                replaced.map(|reach| reach.network),
+                in_force.map(|reach| reach.network),
+                AgentNetwork::widens,
+                AgentReach::NARROWEST.network,
+            ),
         };
-        let next = next.unwrap_or_default();
-        next.widens(previous.unwrap_or(Fence::Deny))
+        next.widens(previous.at_narrowest())
             .then(|| AgentFenceWidening {
                 id: id.to_owned(),
                 layer: layer.clone(),
                 previous,
-                next: Some(next),
+                next: StatedReach {
+                    fence: Some(next.fence),
+                    network: Some(next.network),
+                },
                 uncovers: None,
             })
     }
@@ -459,12 +498,12 @@ impl AgentFenceWidening {
     fn by_uncovering(
         id: &str,
         layer: &Origin,
-        deleted: Option<Fence>,
+        deleted: StatedReach,
         (beneath, path): (Origin, PathBuf),
     ) -> Option<Self> {
-        let next = fence_in_file(&path);
-        next.unwrap_or(Fence::Allow)
-            .widens(deleted.unwrap_or(Fence::Deny))
+        let next = reach_in_file(&path);
+        next.at_widest()
+            .widens(deleted.at_narrowest())
             .then(|| AgentFenceWidening {
                 id: id.to_owned(),
                 layer: layer.clone(),
@@ -475,38 +514,42 @@ impl AgentFenceWidening {
     }
 
     fn refusal(&self) -> String {
-        let stated = |fence: Option<Fence>, counts_as: Fence| match fence {
-            Some(fence) => format!("fence `{}`", fence.label()),
-            None => format!(
-                "a fence that can't be read, which counts as `{}`",
-                counts_as.label()
-            ),
+        let stated = |reach: StatedReach, unread: AgentReach| {
+            let setting = |name: &str, label: Option<&str>, counts_as: &str| match label {
+                Some(label) => format!("{name} `{label}`"),
+                None => format!("a {name} that can't be read, which counts as `{counts_as}`"),
+            };
+            format!(
+                "{} and {}",
+                setting("fence", reach.fence.map(Fence::label), unread.fence.label()),
+                setting(
+                    "network",
+                    reach.network.map(AgentNetwork::label),
+                    unread.network.label()
+                ),
+            )
         };
+        let previous = stated(self.previous, AgentReach::NARROWEST);
+        let next = stated(self.next, AgentReach::WIDEST);
         let Some(beneath) = &self.uncovers else {
             return format!(
-                "{} The definition of agent `{}` now in force has {}, and this one would have {}, so nothing was saved.",
+                "{} The definition of agent `{}` now in force has {previous}, and this one would have {next}, so nothing was saved.",
                 Fence::WIDENING_REFUSAL,
                 self.id,
-                stated(self.previous, Fence::Deny),
-                stated(self.next, Fence::Allow),
             );
         };
         format!(
-            "{} Agent `{}` in {} has {}, and the definition beneath it in {} has {}, so nothing was deleted. Ask the operator, with a cairn:~/questions append, to delete it in the Library.",
+            "{} Agent `{}` in {} has {previous}, and the definition beneath it in {} has {next}, so nothing was deleted. Ask the operator, with a cairn:~/questions append, to delete it in the Library.",
             Fence::WIDENING_RULE,
             self.id,
             self.layer.place(),
-            stated(self.previous, Fence::Deny),
             beneath.place(),
-            stated(self.next, Fence::Allow),
         )
     }
 }
 
-fn fence_in_file(path: &Path) -> Option<Fence> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|content| stated_fence(&content))
+fn reach_in_file(path: &Path) -> StatedReach {
+    std::fs::read(path).map_or(StatedReach::UNREADABLE, |content| stated_reach(&content))
 }
 
 pub enum AgentFenceGate<'a> {
@@ -578,7 +621,7 @@ pub fn save_agent(
     };
     let previous = if path.is_file() {
         match load_agent_file(&path, target.clone()) {
-            ConfigResult::Ok(file) => Some(file.fence.unwrap_or_default()),
+            ConfigResult::Ok(file) => Some(file.reach()),
             ConfigResult::Err { error, .. } => return Err(error),
         }
     } else {
@@ -590,7 +633,7 @@ pub fn save_agent(
         target,
         previous,
         in_force,
-        agent.fence,
+        agent.reach(),
     ))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
@@ -668,7 +711,7 @@ fn same_definition(a: &FileAgent, b: &FileAgent) -> bool {
         && a.description.trim() == b.description.trim()
         && a.prompt.trim() == b.prompt.trim()
         && a.models == b.models
-        && a.fence.unwrap_or_default() == b.fence.unwrap_or_default()
+        && a.reach() == b.reach()
         && a.skills == b.skills
         && a.hooks == b.hooks
         && a.icon == b.icon
@@ -687,6 +730,7 @@ fn write_agent_file(path: &Path, agent: &FileAgent) -> Result<(), String> {
         models: &agent.models,
         prompt: &agent.prompt,
         fence: agent.fence,
+        network: agent.network,
         skills: agent.skills.as_deref(),
         hooks: agent.hooks.as_ref(),
         icon: agent.icon.as_deref(),
@@ -743,7 +787,7 @@ pub fn delete_agent(
         let active = locate_for_write(roots, &origin, id, None)?;
         if active.is_none_or(|(active, _)| active != beneath.0) {
             widening =
-                AgentFenceWidening::by_uncovering(id, &origin, fence_in_file(&path), beneath);
+                AgentFenceWidening::by_uncovering(id, &origin, reach_in_file(&path), beneath);
         }
     }
     gate.check(widening)?;
@@ -761,8 +805,8 @@ pub fn refuse_saving_a_wider_fence(
     beneath: Option<&LibraryRoots>,
     layer: &Origin,
     id: &str,
-    replaced: Option<Fence>,
-    next: Option<Fence>,
+    replaced: Option<AgentReach>,
+    next: AgentReach,
 ) -> Result<(), String> {
     let covered = match beneath {
         Some(roots) => locate_for_write(roots, &Origin::Workspace, id, None)?,
@@ -780,7 +824,7 @@ pub fn refuse_uncovering_a_wider_fence(
     deleted: &[u8],
 ) -> Result<(), String> {
     let widening = locate_for_write(beneath, &Origin::Workspace, id, None)?.and_then(|beneath| {
-        AgentFenceWidening::by_uncovering(id, layer, stated_fence(deleted), beneath)
+        AgentFenceWidening::by_uncovering(id, layer, stated_reach(deleted), beneath)
     });
     AgentFenceGate::Unverified.check(widening)
 }
@@ -814,6 +858,7 @@ fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
             prompt: parsed.prompt,
             models: parsed.models,
             fence: parsed.fence,
+            network: parsed.network,
             skills: parsed.skills,
             hooks: parsed.hooks,
             icon: parsed.icon,
@@ -1078,7 +1123,7 @@ mod tests {
         assert!(personal.exists(), "preview never removes the override");
         let approved = observed.get().unwrap().as_ref().unwrap();
         assert_eq!(
-            (approved.previous, approved.next),
+            (approved.previous.fence, approved.next.fence),
             (Some(Fence::Deny), Some(Fence::Ask))
         );
 
@@ -1099,7 +1144,7 @@ mod tests {
         delete_agent(&roots, "audit", None, AgentFenceGate::Inspect(&observed)).unwrap_err();
         let unreadable = observed.get().unwrap().as_ref().unwrap();
         assert_eq!(
-            (unreadable.previous, unreadable.next),
+            (unreadable.previous.fence, unreadable.next.fence),
             (None, Some(Fence::Allow))
         );
         delete_agent(&roots, "audit", None, AgentFenceGate::Verified(unreadable)).unwrap();
@@ -1149,7 +1194,7 @@ mod tests {
         let observed = OnceLock::new();
         save_agent(&roots, &agent, None, AgentFenceGate::Inspect(&observed)).unwrap_err();
         let widening = observed.get().unwrap().as_ref().unwrap();
-        assert_eq!((widening.previous, widening.next), (None, ask));
+        assert_eq!((widening.previous.fence, widening.next.fence), (None, ask));
         save_agent(&roots, &agent, None, AgentFenceGate::Verified(widening)).unwrap();
         assert!(path.exists());
 
@@ -1158,6 +1203,111 @@ mod tests {
         narrower.fence = deny;
         save_agent(&roots, &narrower, None, AgentFenceGate::Unverified).unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), unreadable);
+    }
+
+    #[test]
+    fn a_network_is_widened_only_by_the_operator_whatever_the_fence_does() {
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path();
+        install_pack_lock(config_dir, "core", &[]);
+        let roots = LibraryRoots::workspace(config_dir);
+        let body = |keys: &str| {
+            agent_body("Audit").replace("description: d", &format!("description: d\n{keys}"))
+        };
+        let confined = body("fence: ask\nnetwork: relayOnly");
+        let path = write_item(config_dir, LibraryKind::Agent, "audit", &confined);
+        let agent = |fence, network| {
+            let mut agent = get_agent(&roots, "audit").unwrap().unwrap();
+            assert_eq!(agent.network, Some(AgentNetwork::RelayOnly));
+            agent.fence = Some(fence);
+            agent.network = network;
+            agent
+        };
+        for network in [None, Some(AgentNetwork::Ambient)] {
+            for fence in [Fence::Deny, Fence::Ask] {
+                let error = save_agent(
+                    &roots,
+                    &agent(fence, network),
+                    None,
+                    AgentFenceGate::Unverified,
+                )
+                .unwrap_err();
+                assert!(Fence::is_widening_refusal(&error), "{error}");
+                assert!(error.contains("network `relayOnly`"), "{error}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), confined);
+            }
+        }
+
+        write_pack_item(
+            config_dir,
+            "core",
+            LibraryKind::Agent,
+            "audit",
+            &body("fence: deny"),
+        );
+        let error = delete_agent(&roots, "audit", None, AgentFenceGate::Unverified).unwrap_err();
+        assert!(Fence::is_widening_refusal(&error), "{error}");
+        assert!(path.exists());
+
+        let wider = agent(Fence::Ask, Some(AgentNetwork::Ambient));
+        let observed = OnceLock::new();
+        save_agent(&roots, &wider, None, AgentFenceGate::Inspect(&observed)).unwrap_err();
+        let widening = observed.get().unwrap().as_ref().unwrap();
+        assert_eq!(
+            (widening.previous.network, widening.next.network),
+            (Some(AgentNetwork::RelayOnly), Some(AgentNetwork::Ambient))
+        );
+        save_agent(&roots, &wider, None, AgentFenceGate::Verified(widening)).unwrap();
+        assert_eq!(
+            get_agent(&roots, "audit").unwrap().unwrap().network,
+            Some(AgentNetwork::Ambient)
+        );
+
+        std::fs::write(&path, "---\nname: [A\nnetwork: ambient\n---\n\np").unwrap();
+        let error = delete_agent(&roots, "audit", None, AgentFenceGate::Unverified).unwrap_err();
+        assert!(error.contains("a network that can't be read"), "{error}");
+    }
+
+    #[test]
+    fn a_workspace_reference_answers_only_from_the_workspace() {
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path().join("config");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".cairn")).unwrap();
+        install_pack_lock(&config_dir, "core", &[]);
+        write_pack_item(
+            &config_dir,
+            "core",
+            LibraryKind::Agent,
+            "audit",
+            &agent_body("Pack"),
+        );
+        write_item(
+            &project.join(".cairn"),
+            LibraryKind::Agent,
+            "audit",
+            &agent_body("Project"),
+        );
+        let roots = crate::library::test_support::trusted_roots(&config_dir, &project);
+        assert_eq!(get_agent(&roots, "audit").unwrap().unwrap().name, "Project");
+        assert!(get_agent(&roots, "workspace:audit").unwrap().is_none());
+        assert!(resolve_launch_agent(&roots, "workspace:audit").is_err());
+
+        let own = write_item(
+            &config_dir,
+            LibraryKind::Agent,
+            "audit",
+            &agent_body("Workspace"),
+        );
+        let found = resolve_agent(&roots, "workspace:audit").unwrap();
+        assert_eq!(
+            (found.item.name.as_str(), found.origin),
+            ("Workspace", Origin::Workspace)
+        );
+
+        std::fs::write(&own, "no frontmatter").unwrap();
+        assert!(get_agent(&roots, "workspace:audit").is_err());
+        assert!(resolve_agent(&roots, "workspace:").is_err());
     }
 
     #[test]

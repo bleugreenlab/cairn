@@ -67,6 +67,7 @@ mod snapshot_edit_guard_tests {
             provider_account: None,
             skills: None,
             fence: Some(fence),
+            network: None,
             sandbox: None,
             on_escape: None,
             model: None,

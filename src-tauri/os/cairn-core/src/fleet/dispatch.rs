@@ -1077,13 +1077,24 @@ impl DispatchFleetExt for Fleet {
         let sandbox_mode = if page_call {
             ProcessSandboxMode::PageCall
         } else {
-            let resolved = stop.until(orch.run_fence(&batch.request)).await;
+            let resolved = stop.until(orch.run_reach(&batch.request)).await;
             let Some(resolved) = resolved else {
                 self.settle_runner_context(&runner_context_id);
                 return cancelled().into();
             };
-            let resolved_fence = match resolved {
-                Ok(fence) => fence,
+            let requires_relay_edge = request
+                .executor
+                .as_ref()
+                .and_then(|selector| selector.containment.as_ref())
+                .is_some_and(cairn_common::executor_protocol::WorkloadEnvelope::is_relay_only);
+            let resolved = resolved.and_then(|reach| {
+                if reach.is_some_and(|reach| reach.is_relay_only()) && !requires_relay_edge {
+                    return Err("this run is relay-only, and its batch was placed without requiring a machine that can hold it to Cairn's relay".to_string());
+                }
+                Ok(reach)
+            });
+            let reach = match resolved {
+                Ok(reach) => reach,
                 Err(diagnostic) => {
                     self.end_runner_context(&runner_context_id);
                     return CellOutcome::Unavailable {
@@ -1093,7 +1104,7 @@ impl DispatchFleetExt for Fleet {
                     .into();
                 }
             };
-            batch_sandbox_mode(resolved_fence, &request.repository)
+            batch_sandbox_mode(reach, &request.repository)
         };
         let declared_checks = match batch.run_context.as_ref() {
             Some(run_context) if !page_call && !runs_in_live_checkout(&request.repository) => Some(

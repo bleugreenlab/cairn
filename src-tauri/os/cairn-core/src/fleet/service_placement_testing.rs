@@ -99,6 +99,7 @@ pub(crate) mod tests {
                 "flood",
                 &ResidentLaunch {
                     output_limit: Some(LIMIT),
+                    relay_only: false,
                     ..ResidentLaunch::command(
                         "/bin/sh",
                         vec!["-c".into(), "exec cat /dev/zero".into()],

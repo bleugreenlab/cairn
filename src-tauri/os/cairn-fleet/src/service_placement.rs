@@ -1,5 +1,6 @@
 use crate::lease_residency::{LeaseResidency, ResidentSubscriptionGuard};
 use crate::placement::PlacementRefusal;
+use crate::project_services::host::{generation_named, names_relay_only};
 use crate::unix_time_ms;
 use cairn_common::executor_protocol::{
     CellOutcome, ExecutorSelector, OwnerDeathPolicy, ProcessSandboxMode, RepositoryLocator,
@@ -139,6 +140,7 @@ pub struct ResidentLaunch {
     pub relay: Option<cairn_common::executor_protocol::ResidentRelayGrant>,
     pub stdout_framing: ResidentStreamFraming,
     pub output_limit: Option<usize>,
+    pub relay_only: bool,
 }
 
 impl ResidentLaunch {
@@ -164,6 +166,7 @@ impl ResidentLaunch {
             relay: None,
             stdout_framing: ResidentStreamFraming::Bytes,
             output_limit: None,
+            relay_only: false,
         }
     }
 
@@ -180,7 +183,17 @@ impl ResidentLaunch {
             cwd_root: self.cwd_root,
             env: self.env.clone(),
             sandbox_mode: self.sandbox_mode,
-            sandbox_policy: None,
+            sandbox_policy: self.relay_only.then(|| {
+                cairn_common::executor_protocol::ResidentSandboxPolicy {
+                    relay_only: true,
+                    worktree: String::new(),
+                    writable_extra: Vec::new(),
+                    deny_read: Vec::new(),
+                    writable_regex: Vec::new(),
+                    worktree_writable: true,
+                    grant_widening: None,
+                }
+            }),
             runtime_assets: self.runtime_assets.clone(),
             io: ResidentProcessIoMode::Pipe,
             node_scratch: None,
@@ -390,6 +403,14 @@ pub fn service_acquire_request(
 }
 
 impl ServiceLease {
+    pub fn is_relay_only(&self) -> bool {
+        self.acquire_request
+            .executor
+            .as_ref()
+            .and_then(|selector| selector.containment.as_ref())
+            .is_some_and(cairn_common::executor_protocol::WorkloadEnvelope::is_relay_only)
+    }
+
     pub fn spawn_renewal(&self) {
         // WHY: the task holds the core, never a handle, so an orphaned lease
         // stops renewing instead of reacquiring a holder someone else now owns.
@@ -749,7 +770,10 @@ impl LeaseCore {
         })
     }
 
-    pub async fn recover_services(&self) -> Result<Option<(u64, String)>, ServicePlacementError> {
+    pub async fn recover_services(
+        &self,
+        relay_only: bool,
+    ) -> Result<Option<(u64, String)>, ServicePlacementError> {
         let cell = match self
             .ports
             .operate(ResidencyOperation::Renew {
@@ -775,17 +799,18 @@ impl LeaseCore {
             if self.routes.lock().unwrap().contains_key(key) {
                 continue;
             }
-            let generation = key
-                .strip_prefix("svc-")
-                .and_then(|number| number.parse::<u64>().ok())
-                .unwrap_or(process.generation);
-            let reason = self
-                .recover_service(key, Some(process.generation))
-                .await?
-                .map_or_else(
-                    || "checking remaining service residents".into(),
-                    |(_, reason)| reason,
-                );
+            let generation = generation_named(key).unwrap_or(process.generation);
+            let reason = if relay_only && !names_relay_only(key) {
+                self.stop_resident(key).await?;
+                "stopping a process that has open network".into()
+            } else {
+                self.recover_service(key, Some(process.generation))
+                    .await?
+                    .map_or_else(
+                        || "checking remaining service residents".into(),
+                        |(_, reason)| reason,
+                    )
+            };
             if recovering
                 .as_ref()
                 .is_none_or(|(seen, _)| generation >= *seen)

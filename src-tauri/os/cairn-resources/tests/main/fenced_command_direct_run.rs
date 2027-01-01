@@ -209,6 +209,7 @@ async fn a_sandbox_none_declared_or_fenced_filing_is_filed_as_before() {
 fn fenced_agent() -> cairn_core::models::AgentSnapshot {
     cairn_core::models::AgentSnapshot {
         fence: Some(Fence::Ask),
+        network: None,
         ..agent_snapshot()
     }
 }

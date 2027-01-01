@@ -209,6 +209,7 @@ fn agent(
             prompt: parsed.prompt,
             models: parsed.models,
             fence: parsed.fence,
+            network: parsed.network,
             skills: parsed.skills,
             hooks: parsed.hooks,
             icon: parsed.icon,
@@ -228,6 +229,7 @@ fn agent(
             prompt: String::new(),
             models: Vec::new(),
             fence: None,
+            network: None,
             skills: None,
             hooks: None,
             icon: None,
@@ -243,14 +245,14 @@ fn agent(
     if let Some(name) = payload_trimmed_non_empty_str(payload, "name", &[]) {
         agent.name = name.to_string();
     }
-    let replaced = source.map(|_| agent.fence.unwrap_or_default());
+    let replaced = source.map(|_| agent.reach());
     super::super::agents::apply_fields(&mut agent, payload)?;
     cairn_core::config::agents::refuse_saving_a_wider_fence(
         beneath,
         layer,
         id,
         replaced,
-        agent.fence,
+        agent.reach(),
     )?;
     let markdown = agent_to_markdown(AgentExportData {
         id: &agent.id,
@@ -259,6 +261,7 @@ fn agent(
         models: &agent.models,
         prompt: &agent.prompt,
         fence: agent.fence,
+        network: agent.network,
         skills: agent.skills.as_deref(),
         hooks: agent.hooks.as_ref(),
         icon: agent.icon.as_deref(),

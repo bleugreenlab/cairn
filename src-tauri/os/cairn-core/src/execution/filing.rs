@@ -990,13 +990,14 @@ async fn enforce_self_edit_guard(
         return Ok(());
     }
 
-    let stored_fence =
-        load_stored_agent_fence(&orch.db.local, target_execution_id, agent_id).await?;
-    let fence_changed = stored_fence != agent_snapshot.fence;
+    let stored = load_agent_snapshot(&orch.db.local, target_execution_id, agent_id).await?;
+    let fence_changed = stored.is_none_or(|stored| {
+        (stored.fence, stored.network) != (agent_snapshot.fence, agent_snapshot.network)
+    });
 
     if caller_agent_config_id.as_deref() == Some(agent_id) {
         let note = if fence_changed {
-            " (a fence change here would self-escalate out of the sandbox)"
+            " (a fence or network change here would self-escalate out of the sandbox)"
         } else {
             ""
         };
@@ -1007,7 +1008,7 @@ async fn enforce_self_edit_guard(
 
     if fence_changed {
         return Err(format!(
-            "Refused: an agent cannot change the fence of any agent ('{agent_id}') in its own execution"
+            "Refused: an agent cannot change the fence or network of any agent ('{agent_id}') in its own execution"
         ));
     }
 
@@ -1043,23 +1044,4 @@ async fn caller_execution_and_agent(
     })
     .await
     .map_err(|e| e.to_string())
-}
-
-async fn load_stored_agent_fence(
-    db: &LocalDb,
-    execution_id: &str,
-    agent_id: &str,
-) -> Result<Option<crate::models::Fence>, String> {
-    let json = db
-        .query_opt_text(
-            "SELECT snapshot FROM executions WHERE id = ?1",
-            params![execution_id],
-        )
-        .await
-        .map_err(|e| format!("Failed to load execution snapshot: {e}"))?;
-    let Some(json) = json else {
-        return Ok(None);
-    };
-    let snapshot = crate::config::snapshot_migrate::load(&json)?;
-    Ok(snapshot.agents.get(agent_id).and_then(|a| a.fence))
 }

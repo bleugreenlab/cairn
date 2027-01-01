@@ -24,6 +24,8 @@ pub trait LeaseResidency: Send + Sync {
         fence: &'a ResidencyFence,
         process_key: &'a str,
     ) -> BoxFuture<'a, Result<(), String>>;
+    fn service_holders(&self) -> Vec<ResidencyHolder>;
+    fn live_processes(&self, holder: &ResidencyHolder) -> Option<(ResidencyFence, Vec<String>)>;
     fn route_executor(&self, holder: &ResidencyHolder) -> Option<String>;
     fn executor_name(&self, executor_id: &str) -> String;
     fn take_eviction(&self, holder: &ResidencyHolder) -> bool;

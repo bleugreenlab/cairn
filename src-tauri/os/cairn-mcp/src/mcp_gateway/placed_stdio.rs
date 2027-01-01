@@ -125,6 +125,7 @@ fn resident_launch(launch: StdioLaunch, unread_output_limit: usize) -> ResidentL
         cwd_root,
         stdout_framing: ResidentStreamFraming::Lines,
         output_limit: Some(unread_output_limit),
+        relay_only: false,
         ..ResidentLaunch::with_mode(
             launch.command,
             launch.args,

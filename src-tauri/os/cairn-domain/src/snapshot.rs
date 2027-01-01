@@ -5,7 +5,7 @@ use super::agent::OutputSchema;
 use super::allotment::AllotmentEntry;
 use super::common::{Model, ModelSelection, RuntimeExtras};
 use super::execution::TriggerType;
-use super::permissions::{Fence, LegacyOnEscape, LegacySandbox};
+use super::permissions::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox};
 use super::recipe::{BranchTarget, Continuity, RecipeEdge, RecipeNode, RecipeTrigger};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -160,6 +160,8 @@ pub struct AgentSnapshot {
     pub seed_eras: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<Fence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<AgentNetwork>,
     #[serde(default, skip_serializing)]
     pub sandbox: Option<LegacySandbox>,
     #[serde(default, skip_serializing)]
@@ -176,6 +178,10 @@ pub struct AgentSnapshot {
 }
 
 impl AgentSnapshot {
+    pub fn reach(&self) -> AgentReach {
+        AgentReach::new(self.fence, self.network)
+    }
+
     pub fn selection_for_node(
         &self,
         delegation: Option<&DelegatedWorkPacket>,
@@ -489,6 +495,7 @@ mod tests {
                     model: Some(Model::new(Model::SONNET)),
                     skills: Some(vec!["data-fetching".to_string()]),
                     fence: None,
+                    network: None,
                     sandbox: None,
                     on_escape: None,
                     resolved_backend: None,

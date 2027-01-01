@@ -440,7 +440,18 @@ pub(super) async fn prepare_and_run_batch(
         .cloned();
     // WHY: the shells' `CAIRN_BATCH_EXECUTOR` carries only the call-level selector, never a
     // default or affinity.
-    let selectors = selector::BatchSelectors::of(effective.as_ref());
+    let mut selectors = selector::BatchSelectors::of(effective.as_ref());
+    // WHY: a reach that cannot be read places as ordinary work, and dispatch, which reads it again
+    // before anything is sent, refuses the batch.
+    let reach = cairn_core::internal::authorization::fence::resolve_run_reach(orch, request)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, reach)| reach);
+    let relay_only = !page_call && reach.is_some_and(|reach| reach.is_relay_only());
+    if relay_only {
+        selectors.require_relay_only();
+    }
     let batch_residence = match if let Some(residence) = coordinate.detached_residence(page_call) {
         Ok(residence)
     } else {
@@ -584,18 +595,14 @@ pub(super) async fn prepare_and_run_batch(
             if page_call {
                 payload.executor = Some(page_call_selector(&resolved));
             }
-            let fenced_spawn = page_call
-                || matches!(
-                    cairn_core::internal::authorization::fence::resolve_run_fence(orch, request).await,
-                    cairn_core::internal::authorization::fence::RunFenceResolution::Resolved(_, fence)
-                        if cairn_core_base::services::sandbox::sandbox_applies(fence)
-                );
+            let fenced_spawn = page_call || reach.is_some_and(|reach| reach.is_sandboxed());
             // WHY: an allowlist, so work whose limits rest on more than the worktree fence keeps
             // its sandbox or is refused.
             let unfenced = match run_context.as_ref() {
                 Some(ctx)
                     if fenced_spawn
                         && !page_call
+                        && !relay_only
                         && !wants_projection
                         && !contained
                         && cited.is_none()
@@ -756,6 +763,11 @@ pub(super) async fn prepare_and_run_batch(
                 required_peer_features: wants_projection
                     .then_some(cairn_common::executor_protocol::PeerFeature::BucketProjections)
                     .into_iter()
+                    .chain(
+                        relay_only.then_some(
+                            cairn_common::executor_protocol::PeerFeature::RelayOnlyNetwork,
+                        ),
+                    )
                     .collect(),
                 fenced_spawn,
             };

@@ -90,6 +90,7 @@ pub(crate) fn agent_snapshot() -> AgentSnapshot {
         skills: None,
         // WHY: an Allow fence applies no OS confinement, keeping these tests platform-independent.
         fence: Some(Fence::Allow),
+        network: None,
         sandbox: None,
         on_escape: None,
         resolved_backend: None,

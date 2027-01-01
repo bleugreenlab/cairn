@@ -30,6 +30,49 @@ fn holder_id(project_id: &str, owner: &ServiceOwner, service: &str) -> String {
     }
 }
 
+pub(super) fn holds_service_of_thread(
+    holder: &cairn_common::executor_protocol::ResidencyHolder,
+    thread_id: &str,
+) -> bool {
+    let cairn_common::executor_protocol::ResidencyHolder::Service { service_id } = holder else {
+        return false;
+    };
+    let mut parts = service_id.splitn(4, ':');
+    parts.next() == Some("thread") && parts.nth(1) == Some(thread_id)
+}
+
+// WHY: a machine's report leaves out how a process was sandboxed, and the name is what outlives a
+// restart of the orchestrator, so the name carries it.
+fn process_key(spec: &LaunchSpec) -> String {
+    match spec.relay_only {
+        true => format!("{RELAY_ONLY_KEY}{}", spec.generation),
+        false => format!("svc-{}", spec.generation),
+    }
+}
+
+const RELAY_ONLY_KEY: &str = "svc-relay-";
+
+pub fn names_relay_only(process_key: &str) -> bool {
+    process_key.starts_with(RELAY_ONLY_KEY)
+}
+
+pub fn generation_named(process_key: &str) -> Option<u64> {
+    process_key
+        .strip_prefix(RELAY_ONLY_KEY)
+        .or_else(|| process_key.strip_prefix("svc-"))?
+        .parse()
+        .ok()
+}
+
+const OWNER_DEATH: OwnerDeathPolicy = OwnerDeathPolicy {
+    heartbeat_timeout_ms: 90_000,
+    reclaim_grace_ms: 30_000,
+};
+
+pub(super) const OWNER_RECLAIM: std::time::Duration = std::time::Duration::from_millis(
+    OWNER_DEATH.heartbeat_timeout_ms + OWNER_DEATH.reclaim_grace_ms,
+);
+
 fn holder_label(spec: &LaunchSpec) -> String {
     match &spec.owner {
         ServiceOwner::Project => format!("{}/{}", spec.project_key, spec.service),
@@ -115,6 +158,7 @@ fn process_for(spec: &LaunchSpec) -> ResidentLaunch {
         relay: None,
         stdout_framing: ResidentStreamFraming::Lines,
         output_limit: None,
+        relay_only: spec.relay_only,
     }
 }
 
@@ -132,8 +176,15 @@ fn service_selector(spec: &LaunchSpec) -> cairn_common::executor_protocol::Execu
         name: declared.name,
         os: declared.os,
         required_toolchains,
+        containment: spec
+            .relay_only
+            .then(cairn_common::executor_protocol::WorkloadEnvelope::relay_only),
         ..ExecutorSelector::default()
     }
+}
+
+fn serves(lease: &ServiceLease, spec: &LaunchSpec) -> bool {
+    lease.is_relay_only() || !spec.relay_only
 }
 
 const FIRST_COLOCATED_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -154,8 +205,9 @@ impl LeaseHost {
         spec: &LaunchSpec,
     ) -> Result<Arc<ServiceLease>, LaunchError> {
         let id = holder_id(&spec.project_id, &spec.owner, &spec.service);
-        if let Some(lease) = self.leases.lock().await.get(&id) {
-            return Ok(lease.clone());
+        let held = self.leases.lock().await.get(&id).cloned();
+        if let Some(lease) = held.filter(|lease| serves(lease, spec)) {
+            return Ok(lease);
         }
         let selector = service_selector(spec);
         // WHY: Wait outside the lease-map lock so services wait for the executor concurrently.
@@ -164,8 +216,13 @@ impl LeaseHost {
                 .await;
         }
         let mut leases = self.leases.lock().await;
-        if let Some(lease) = leases.get(&id) {
+        if let Some(lease) = leases.get(&id).filter(|lease| serves(lease, spec)) {
             return Ok(lease.clone());
+        }
+        // WHY: a home chosen before the thread became relay-only can be a machine that cannot hold the
+        // service to that.
+        if let Some(unfit) = leases.remove(&id) {
+            unfit.release().await.map_err(launch_error)?;
         }
         let label = holder_label(spec);
         let footprint = if spec.native.is_some() {
@@ -188,10 +245,7 @@ impl LeaseHost {
                 },
                 selector,
                 footprint,
-                OwnerDeathPolicy {
-                    heartbeat_timeout_ms: 90_000,
-                    reclaim_grace_ms: 30_000,
-                },
+                OWNER_DEATH,
                 spawns_fenced(spec),
             )
             .await
@@ -215,7 +269,10 @@ impl ServiceHost for LeaseHost {
             return Ok(None);
         }
         let lease = self.lease(host, spec).await?;
-        lease.recover_services().await.map_err(launch_error)
+        lease
+            .recover_services(spec.relay_only)
+            .await
+            .map_err(launch_error)
     }
 
     async fn callback(
@@ -236,7 +293,7 @@ impl ServiceHost for LeaseHost {
         let lease = self.lease(host, spec).await?;
         // WHY: Settle placement before registering the relay so its grant names the final executor.
         lease.settle_home(&launch).await.map_err(launch_error)?;
-        let key = format!("svc-{}", spec.generation);
+        let key = process_key(spec);
         let relayed = match spec.native {
             Some(_) => None,
             None => match resident_callback(host, lease.executor_id().as_deref()) {
@@ -508,6 +565,7 @@ pub mod testing {
             files: package.files,
             env: vec![("CAIRN_SERVICE".into(), "echo".into())],
             native: None,
+            relay_only: false,
         }
     }
 }
@@ -516,6 +574,53 @@ pub mod testing {
 mod tests {
     use super::*;
     use cairn_common::executor_protocol::ResidentProcessIoMode;
+    #[test]
+    fn a_relay_only_service_requires_the_measured_edge_wherever_it_is_placed() {
+        use crate::residency_store::HomePrices;
+        use cairn_common::executor_protocol::{PeerFeature, WorkloadEnvelope};
+        for relay_only in [false, true] {
+            let spec = LaunchSpec {
+                relay_only,
+                ..testing::echo_spec()
+            };
+            let key = process_key(&spec);
+            assert_eq!(names_relay_only(&key), relay_only);
+            assert_eq!(generation_named(&key), Some(spec.generation));
+            let policy = process_for(&spec).spec().sandbox_policy;
+            assert_eq!(policy.is_some_and(|policy| policy.relay_only), relay_only);
+            let acquisition = crate::service_placement::service_acquire_request(
+                "echo",
+                service_selector(&spec),
+                ResidencyFootprint {
+                    memory_bytes: 1,
+                    disk_growth_bytes: 1,
+                },
+                OwnerDeathPolicy {
+                    heartbeat_timeout_ms: 1,
+                    reclaim_grace_ms: 1,
+                },
+            );
+            let placed = HomePrices {
+                fenced_spawn: spawns_fenced(&spec),
+                ..HomePrices::default()
+            }
+            .placement(&acquisition);
+            assert!(placed.fenced_spawn);
+            assert_eq!(
+                placed.required_peer_features.as_slice(),
+                if relay_only {
+                    &[PeerFeature::RelayOnlyNetwork][..]
+                } else {
+                    &[]
+                }
+            );
+            assert_eq!(
+                placed.executor.and_then(|selector| selector.containment),
+                relay_only.then(WorkloadEnvelope::relay_only)
+            );
+        }
+    }
+
     #[test]
     fn a_machine_service_holder_round_trips_through_its_storage_key() {
         use cairn_common::executor_protocol::{RepositoryLocator, ResidencyHolder};
@@ -572,6 +677,7 @@ mod tests {
             files: package.files,
             env: vec![("CAIRN_SERVICE".into(), "echo".into())],
             native: None,
+            relay_only: false,
         };
         let selector = service_selector(&spec);
         assert_eq!(
@@ -648,6 +754,7 @@ mod tests {
             files: package.files,
             env: vec![("CAIRN_SERVICE".into(), "echo".into())],
             native: None,
+            relay_only: false,
         };
 
         use crate::project_services::declaration::NativeLaunch;

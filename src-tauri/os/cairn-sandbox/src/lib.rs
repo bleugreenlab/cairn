@@ -20,6 +20,8 @@ pub mod operator_credential;
 pub mod page_call;
 mod profile_refusal;
 pub mod read_guard;
+#[cfg(all(test, unix))]
+mod relay_only_tests;
 pub mod scratch_refusal;
 pub mod screen_capture;
 mod sensitive_reads;
@@ -138,8 +140,10 @@ pub enum ReadScope {
 pub enum NetworkScope {
     #[default]
     Ambient,
+    // WHY: a port of None leaves the callback socket as the only way out, which is how Linux agent
+    // work runs: Landlock's port rule admits that port on every host.
     RelayOnly {
-        port: u16,
+        port: Option<u16>,
     },
 }
 
@@ -525,11 +529,26 @@ impl SandboxPolicy {
             violation_tag: ViolationTag::fresh(),
             reach: PolicyReach {
                 reads: ReadScope::Allowlist { roots },
-                network: NetworkScope::RelayOnly { port: relay_port },
+                network: NetworkScope::RelayOnly {
+                    port: Some(relay_port),
+                },
                 own_thread_names: false,
             },
             withheld_logins: withheld_from_fenced_runs(),
         }
+    }
+
+    pub fn confine_to_relay(&mut self, port: Option<u16>) {
+        self.reach.network = NetworkScope::RelayOnly {
+            port: port.filter(|_| !cfg!(target_os = "linux")),
+        };
+    }
+
+    // WHY: ordinary work and cell setup run what these folders hold with open network, so confined
+    // work that could write them could leave something behind to act for it.
+    pub fn withhold_shared_caches(&mut self) {
+        let shared = shared_write_dirs();
+        self.writable_extra.retain(|path| !shared.contains(path));
     }
 
     pub fn lift_login(&mut self, tool: &SignedInTool) {
@@ -1051,7 +1070,12 @@ pub fn default_writable_extra() -> Vec<PathBuf> {
 
 pub fn default_direct_write_extra() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = account_temp_grant().into_iter().collect();
-    dirs.extend(toolchain_writable_dirs());
+    dirs.extend(shared_write_dirs());
+    dirs
+}
+
+fn shared_write_dirs() -> Vec<PathBuf> {
+    let mut dirs = toolchain_writable_dirs();
     if let Some(uv_cache) = std::env::var_os("UV_CACHE_DIR").map(PathBuf::from) {
         if uv_cache.exists() {
             dirs.push(uv_cache);

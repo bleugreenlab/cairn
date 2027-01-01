@@ -36,6 +36,14 @@ pub struct InstallationKey {
     pub organization_id: String,
 }
 
+// WHY: `connected_at` identifies the sign-in, so every completed one raises it past the last even
+// within a second or after the clock moves back, and a disconnect keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignIn {
+    pub installation: InstallationKey,
+    pub connected_at: Option<i64>,
+}
+
 impl Connection {
     pub fn is_installation(&self, key: &InstallationKey) -> bool {
         self.client_id.as_deref() == Some(key.client_id.as_str())
@@ -103,6 +111,34 @@ pub async fn set_status(
     .await
     .map(|_| ())
     .map_err(|error| error.to_string())
+}
+
+// WHY: a request can outlive the sign-in it was sent under, and its result says nothing about the
+// one that replaced it.
+pub async fn set_send_error_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    sign_in: &SignIn,
+    error: Option<&str>,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE project_linear_connections
+            SET last_error = ?4, last_error_at = CASE WHEN ?4 IS NULL THEN NULL ELSE ?5 END,
+                updated_at = ?5
+          WHERE project_id = ?1 AND client_id = ?2 AND organization_id = ?3
+            AND connected_at IS ?6 AND status = 'connected'
+            AND (?4 IS NOT NULL OR last_error IS NOT NULL)",
+        params![
+            project_id,
+            sign_in.installation.client_id.as_str(),
+            sign_in.installation.organization_id.as_str(),
+            error,
+            now(),
+            sign_in.connected_at
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn set_token_expiry(

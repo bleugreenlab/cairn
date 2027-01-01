@@ -112,10 +112,14 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
     };
     let network = match &policy.reach.network {
         NetworkScope::Ambient => "ambient".to_string(),
-        NetworkScope::RelayOnly { port } => format!(
-            "tcp-connect-only={port} enforced={}",
-            version.is_some_and(|v| v >= NET_TCP_ABI)
+        NetworkScope::RelayOnly { port: Some(port) } => format!(
+            "tcp-connect-only={port} enforced={} sockets={}",
+            version.is_some_and(|v| v >= NET_TCP_ABI),
+            seccomp::Sockets::UnixAndTcp.describe()
         ),
+        NetworkScope::RelayOnly { port: None } => {
+            format!("sockets={}", seccomp::Sockets::UnixOnly.describe())
+        }
     };
     let write_globs = if policy.writable_regex.is_empty() {
         "none".to_string()
@@ -223,7 +227,7 @@ fn install_pre_exec_given(
             _ => None,
         }
     };
-    let _ = seccomp::kernel_floor();
+    let _ = seccomp::floor_with(sockets(&fence));
     // SAFETY: the closure uses prepared mask data and installs the kernel fence.
     unsafe {
         cmd.pre_exec(move || {
@@ -340,15 +344,16 @@ fn resolve_fence_given(
             Some(roots)
         }
     };
-    let relay = match policy.reach.network {
-        NetworkScope::Ambient => None,
-        NetworkScope::RelayOnly { port } => Some(port),
+    let (relay, unix_only) = match policy.reach.network {
+        NetworkScope::Ambient => (None, false),
+        NetworkScope::RelayOnly { port } => (port, port.is_none()),
     };
     Ok(LinuxFence {
         writable,
         resolvable,
         readable,
         relay,
+        unix_only,
         runtime_mask_roots: Vec::new(),
         projection: None,
         node_scratch: None,
@@ -377,8 +382,16 @@ pub fn apply_linux_launcher_fence(
     apply_linux_fence(fence, mounted_scratch)
 }
 
+fn sockets(fence: &LinuxFence) -> seccomp::Sockets {
+    match (fence.unix_only, fence.relay) {
+        (true, _) => seccomp::Sockets::UnixOnly,
+        (false, Some(_)) => seccomp::Sockets::UnixAndTcp,
+        (false, None) => seccomp::Sockets::Any,
+    }
+}
+
 fn apply_linux_fence(fence: &LinuxFence, mounted_scratch: Option<std::fs::File>) -> io::Result<()> {
-    let kernel_floor = seccomp::kernel_floor();
+    let kernel_floor = seccomp::floor_with(sockets(fence));
     restrict(
         &fence.writable,
         &fence.resolvable,
@@ -507,6 +520,60 @@ mod tests {
                 assert!(command
                     .get_envs()
                     .any(|(key, value)| key == OsStr::new(name) && value.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_relay_only_process_opens_no_socket_off_its_list_live() {
+        const MPTCP: libc::c_int = 262;
+        const SCTP: libc::c_int = 132;
+        let (stream, dgram, raw) = (libc::SOCK_STREAM, libc::SOCK_DGRAM, libc::SOCK_RAW);
+        let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+        let cases = [
+            ("unix stream", libc::AF_UNIX, stream | flags, 0, true, true),
+            ("unix datagram", libc::AF_UNIX, dgram, 0, true, true),
+            ("tcp", libc::AF_INET, stream | flags, 0, false, true),
+            (
+                "tcp6",
+                libc::AF_INET6,
+                stream,
+                libc::IPPROTO_TCP,
+                false,
+                true,
+            ),
+            ("udp", libc::AF_INET, dgram | flags, 0, false, false),
+            ("udp6", libc::AF_INET6, dgram, 0, false, false),
+            ("mptcp", libc::AF_INET, stream, MPTCP, false, false),
+            ("sctp", libc::AF_INET, stream, SCTP, false, false),
+            ("netlink", libc::AF_NETLINK, raw, 0, false, false),
+            ("vsock", libc::AF_VSOCK, stream, 0, false, false),
+        ];
+        for port in [None, Some(4321)] {
+            for (name, domain, kind, protocol, unix_only, with_tcp) in cases {
+                let allowed = if port.is_none() { unix_only } else { with_tcp };
+                let mut policy = SandboxPolicy::for_run(Path::new("/tmp"), &[], Vec::new());
+                policy.reach.network = NetworkScope::RelayOnly { port };
+                let mut command = std::process::Command::new("/bin/true");
+                install_pre_exec(&mut command, &policy).unwrap();
+                // SAFETY: the hook runs after the fence and makes only the socket call.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::socket(domain, kind, protocol) >= 0 {
+                            return Ok(());
+                        }
+                        Err(io::Error::last_os_error())
+                    });
+                }
+                let refused = command
+                    .status()
+                    .err()
+                    .and_then(|error| error.raw_os_error());
+                if allowed {
+                    assert_eq!(refused, None, "{name} with port {port:?}");
+                } else {
+                    assert_eq!(refused, Some(libc::EPERM), "{name} with port {port:?}");
+                }
             }
         }
     }

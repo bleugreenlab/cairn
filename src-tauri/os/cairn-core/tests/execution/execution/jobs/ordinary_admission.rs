@@ -6669,6 +6669,7 @@ pub(super) mod tests {
                     updated_at: 0,
                     skills: None,
                     fence: None,
+                    network: None,
                     icon: None,
                     selection: None,
                     extras: None,

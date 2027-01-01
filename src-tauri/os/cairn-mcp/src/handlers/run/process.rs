@@ -377,6 +377,17 @@ async fn run_mcp_call(
             config,
         } => (credential_key, *config),
         McpRoute::MachineService { key, machine } => {
+            // WHY: a machine service acts on the host itself, outside every sandbox: desktop control can
+            // type into the operator's own terminal.
+            match cairn_core::internal::authorization::fence::resolve_run_reach(orch, request).await
+            {
+                Ok(reach) if !reach.as_ref().is_some_and(|(_, reach)| reach.is_relay_only()) => {}
+                Ok(_) => return ItemOutcome::failed(
+                    header,
+                    format!("{key} acts on a machine directly, outside the sandbox, so a relay-only agent cannot call it; file a child issue for work that needs it"),
+                ),
+                Err(error) => return ItemOutcome::failed(header, error),
+            }
             return run_machine_service_call(
                 orch,
                 gateway.as_ref(),
@@ -392,7 +403,7 @@ async fn run_mcp_call(
                 interrupt,
                 &progress,
             )
-            .await
+            .await;
         }
     };
 
@@ -871,6 +882,16 @@ async fn run_repl_send(
             "A REPL send needs a node context and cannot run without an execution run context.",
         );
     };
+
+    if let Err(error) = cairn_core::internal::authorization::fence::refuse_relay_only(
+        orch,
+        Some(&ctx.run_id),
+        "A REPL",
+    )
+    .await
+    {
+        return ItemOutcome::failed(header, error);
+    }
 
     let timeout_ms =
         super::clamp_host_item_timeout_ms(timeout).unwrap_or(super::MAX_HOST_ITEM_TIMEOUT_MS);

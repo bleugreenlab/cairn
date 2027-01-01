@@ -14,6 +14,21 @@ pub(super) async fn dispatch(
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
+    if matches!(
+        resource,
+        CairnResource::NodeTerminal { .. }
+            | CairnResource::ProjectTerminal { .. }
+            | CairnResource::TaskTerminal { .. }
+    ) && matches!(item.mode, ChangeMode::Create | ChangeMode::Append)
+    {
+        cairn_core::internal::authorization::fence::refuse_relay_only(
+            orch,
+            request.run_id.as_deref(),
+            "A terminal",
+        )
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
+    }
     let summary = match (resource, item.mode) {
         (
             CairnResource::NodeTerminal { slug, .. }

@@ -1,5 +1,5 @@
 use cairn_common::protocol::CallbackRequest;
-use cairn_domain::{Fence, NarrowMemoryClass};
+use cairn_domain::NarrowMemoryClass;
 use futures_util::future::BoxFuture;
 
 use super::callback_sink::CallbackSink;
@@ -100,10 +100,10 @@ pub trait FleetHost: CallbackSink {
 
     fn output_access(&self) -> cairn_core_base::execution_outputs::OutputAccess<'_>;
 
-    fn run_fence<'a>(
+    fn run_reach<'a>(
         &'a self,
         request: &'a CallbackRequest,
-    ) -> BoxFuture<'a, Result<Option<Fence>, String>>;
+    ) -> BoxFuture<'a, Result<Option<cairn_domain::AgentReach>, String>>;
 
     fn declared_checks<'a>(
         &'a self,

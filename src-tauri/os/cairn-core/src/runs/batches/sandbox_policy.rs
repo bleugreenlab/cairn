@@ -220,6 +220,7 @@ pub fn resident_sandbox_policy(
     policy: &sandbox::SandboxPolicy,
 ) -> cairn_common::executor_protocol::ResidentSandboxPolicy {
     cairn_common::executor_protocol::ResidentSandboxPolicy {
+        relay_only: false,
         grant_widening: None,
         worktree: policy.worktree.to_string_lossy().into_owned(),
         writable_extra: policy

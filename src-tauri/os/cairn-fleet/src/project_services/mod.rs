@@ -5,6 +5,7 @@ pub mod declaration;
 pub mod host;
 pub mod log;
 pub mod machine;
+pub mod network;
 pub mod pack_source;
 pub mod protocol;
 pub mod rows;

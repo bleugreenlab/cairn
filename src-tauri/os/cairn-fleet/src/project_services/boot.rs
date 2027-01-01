@@ -2,6 +2,7 @@ use super::{
     calls::{greet, idle_watch, read_events, retire, IdleStopHost, IncarnationEventHost},
     declaration::{Callback, ServicePackage, Transport},
     host::LeaseLaunchHost,
+    network::{held_to_relay, permitted},
     state::{Cell, Incarnation, Phase, ServiceRef, ServiceSupervisor, CRASH_LIMIT, CRASH_WINDOW},
     types::{CallError, LaunchSpec, ServiceState, PLACEMENT_UNAVAILABLE},
     ServiceOwner,
@@ -21,6 +22,7 @@ pub trait ServiceBootHost:
     IncarnationEventHost + IdleStopHost + LeaseLaunchHost + Clone + 'static
 {
     async fn mint_standing_run(&self, cell: &Cell) -> Result<String, CallError>;
+    async fn thread_is_relay_only(&self, thread_id: &str) -> Result<bool, String>;
     fn standing_credential(
         &self,
         run_id: &str,
@@ -83,6 +85,13 @@ async fn boot_incarnation(
             state.recovering_generation,
         )
     };
+    let relay_only = held_to_relay(host, cell).await?;
+    if relay_only && package.launch.is_some() {
+        return Err(CallError::new(
+            "start_failed",
+            "a relay-only thread's service runs its own code in the sandbox, and this one launches a program outside it",
+        ));
+    }
     let mut spec = LaunchSpec {
         project_id: cell.project_id.clone(),
         project_key: cell.project_key.clone(),
@@ -93,6 +102,7 @@ async fn boot_incarnation(
         files: package.files.clone(),
         env: Vec::new(),
         native: package.launch.clone(),
+        relay_only,
     };
     if cold {
         match host
@@ -132,6 +142,27 @@ async fn boot_incarnation(
         Callback::None => None,
     };
 
+    let audience = match &standing {
+        Some(standing) => standing.audience.clone(),
+        None => host.inactive_callback_audience()?,
+    };
+
+    // WHY: held from this read until the process is tracked. Tightening the thread waits for it, so a
+    // launch either reads the tighter setting here or is ended before the tightening returns.
+    let launching = cell.launching.lock().await;
+    let tightened = match relay_only {
+        true => Ok(false),
+        false => held_to_relay(host, cell).await,
+    };
+    if !matches!(tightened, Ok(false)) {
+        drop(launching);
+        if let Some(standing) = &standing {
+            host.finalize_standing_run(&cell.project_id, &standing.run_id, "start failed")
+                .await;
+        }
+        tightened?;
+        return boot(host, cell, package, actor).await;
+    }
     let process = match host.service_host().launch(host, &spec).await {
         Ok(process) => process,
         Err(error) => {
@@ -143,10 +174,6 @@ async fn boot_incarnation(
             host.log_boot(cell, generation, &error.message, actor).await;
             return Err(error);
         }
-    };
-    let audience = match &standing {
-        Some(standing) => standing.audience.clone(),
-        None => host.inactive_callback_audience()?,
     };
 
     let limits = package.declaration.limits;
@@ -161,6 +188,7 @@ async fn boot_incarnation(
         stdout_sink: StdMutex::new(None),
         attached: AtomicBool::new(false),
         executor: process.executor.clone(),
+        relay_only,
         callback_audience: audience,
         input: process.input.clone(),
         pending: StdMutex::default(),
@@ -170,8 +198,11 @@ async fn boot_incarnation(
         gate: Arc::new(Semaphore::new(limits.concurrency as usize)),
         waiting: AtomicUsize::new(0),
         retiring: AtomicBool::new(false),
+        network_ended: AtomicBool::new(false),
         started_at: Instant::now(),
     });
+    cell.track(&incarnation);
+    drop(launching);
     cairn_common::task::spawn(read_events(
         (*host).clone(),
         cell.clone(),
@@ -194,6 +225,9 @@ async fn boot_incarnation(
             short(&package.source_hash)
         );
         host.log_boot(cell, generation, &message, actor).await;
+        if !relay_only && matches!(held_to_relay(host, cell).await, Ok(true)) {
+            return boot(host, cell, package, actor).await;
+        }
         return Err(CallError::new("start_failed", message));
     }
     host.log_boot(
@@ -207,6 +241,9 @@ async fn boot_incarnation(
         actor,
     )
     .await;
+    if incarnation.network_ended.load(Ordering::Acquire) {
+        return boot(host, cell, package, actor).await;
+    }
     Ok(incarnation)
 }
 
@@ -434,11 +471,11 @@ async fn ensure_serving_once(
     actor: &str,
     limit: &mut Option<Duration>,
 ) -> Result<Arc<Incarnation>, CallError> {
-    if let Some(incarnation) = cell.serving() {
+    if let Some(incarnation) = permitted(host, cell).await? {
         return Ok(incarnation);
     }
     let _ops = cell.ops.lock().await;
-    if let Some(incarnation) = cell.serving() {
+    if let Some(incarnation) = permitted(host, cell).await? {
         return Ok(incarnation);
     }
     {

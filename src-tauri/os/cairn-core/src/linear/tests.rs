@@ -34,6 +34,9 @@ struct Linear {
     hold_token: Mutex<bool>,
     token_asked: tokio::sync::Notify,
     token_released: tokio::sync::Notify,
+    hold_send: Mutex<bool>,
+    send_asked: tokio::sync::Notify,
+    send_released: tokio::sync::Notify,
 }
 
 impl Linear {
@@ -82,6 +85,10 @@ fn refused(code: &str) -> Value {
     json!({ "errors": [{ "message": "no", "extensions": { "code": code } }] })
 }
 
+fn scope_refusal() -> Value {
+    json!({ "errors": [{ "message": "Invalid scope: `write` required" }] })
+}
+
 async fn linear() -> (LinearUrls, Arc<Linear>) {
     use axum::{body::Bytes, http::HeaderMap, http::StatusCode, http::Uri, Router};
     let state = Arc::new(Linear::default());
@@ -111,6 +118,11 @@ async fn linear() -> (LinearUrls, Arc<Linear>) {
             if held {
                 served.token_asked.notify_one();
                 served.token_released.notified().await;
+            }
+            let held = session.is_some() && *served.hold_send.lock().unwrap();
+            if held {
+                served.send_asked.notify_one();
+                served.send_released.notified().await;
             }
             let query = body["query"].as_str().unwrap_or_default();
             let (status, reply) = match path.as_str() {
@@ -860,6 +872,140 @@ async fn only_a_rejected_major_activity_becomes_a_comment() {
     let comment = linear.inputs().pop().unwrap();
     assert_eq!(comment["issueId"], "lin-issue");
     assert_eq!(comment["body"], "Merged: Target");
+
+    let connection = store::connection(&db, "p").await.unwrap().unwrap();
+    assert_eq!(connection.status, store::CONNECTED);
+    assert_eq!(
+        connection.last_error.as_deref(),
+        Some("Linear refused the request (400): no"),
+        "the comment sent in its place does not hide the rejection"
+    );
+    assert!(connection.last_error_at.is_some());
+
+    store::enqueue(&db, "p", SESSION, Outgoing::thought("next", "next"))
+        .await
+        .unwrap();
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    let connection = store::connection(&db, "p").await.unwrap().unwrap();
+    assert_eq!(
+        (connection.last_error, connection.last_error_at),
+        (None, None)
+    );
+}
+
+#[tokio::test]
+async fn a_missing_scope_asks_for_sign_in_and_keeps_the_message_for_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    db.execute("UPDATE linear_outbound SET major = 1", ())
+        .await
+        .unwrap();
+    linear.graphql(400, scope_refusal());
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+
+    let connection = store::connection(&db, "p").await.unwrap().unwrap();
+    assert_eq!(connection.status, store::NEEDS_SIGN_IN);
+    assert_eq!(
+        connection.last_error.as_deref(),
+        Some("Linear refused the request (400): Invalid scope: `write` required")
+    );
+    assert!(connection.last_error_at.is_some());
+    let only = |state: &str| [("activity".to_string(), state.to_string())];
+    assert_eq!(states(&db).await, only("pending"));
+
+    sign_in(&orch, &urls).await;
+    let connection = store::connection(&db, "p").await.unwrap().unwrap();
+    assert_eq!(connection.status, store::CONNECTED);
+    assert_eq!(
+        (connection.last_error, connection.last_error_at),
+        (None, None)
+    );
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(states(&db).await, only("sent"));
+}
+
+async fn send_across(
+    orch: &Orchestrator,
+    urls: &LinearUrls,
+    linear: &Linear,
+    meanwhile: impl std::future::Future<Output = ()>,
+) {
+    *linear.hold_send.lock().unwrap() = true;
+    let meanwhile = async {
+        linear.send_asked.notified().await;
+        *linear.hold_send.lock().unwrap() = false;
+        meanwhile.await;
+        linear.send_released.notify_one();
+    };
+    let (sent, ()) = tokio::join!(outbound::send_waiting(orch, urls), meanwhile);
+    sent.unwrap();
+}
+
+#[tokio::test]
+async fn a_send_from_before_a_new_sign_in_does_not_change_its_error() {
+    for (reply, newer, row) in [
+        ((400, refused("INVALID_INPUT")), None, "failed"),
+        ((502, Value::Null), None, "failed"),
+        (accepted(), Some("a newer failure"), "sent"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = orchestrator(temp.path(), &[]).await;
+        let (urls, linear) = linear().await;
+        opened(&orch, &db).await;
+        sign_in(&orch, &urls).await;
+        let ahead_of_the_clock = store::now() + 3600;
+        db.execute(
+            "UPDATE project_linear_connections SET connected_at = ?1",
+            (ahead_of_the_clock,),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE linear_outbound SET attempts = ?1",
+            (outbound::MAX_ATTEMPTS - 1,),
+        )
+        .await
+        .unwrap();
+        let case = format!("{reply:?}");
+        linear.graphql(reply.0, reply.1);
+        send_across(&orch, &urls, &linear, async {
+            sign_in(&orch, &urls).await;
+            if let Some(error) = newer {
+                store::set_status(&db, "p", store::CONNECTED, Some(error))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+        assert_eq!(states(&db).await[0].1, row, "{case}");
+        let connection = store::connection(&db, "p").await.unwrap().unwrap();
+        assert_eq!(connection.status, store::CONNECTED, "{case}");
+        assert_eq!(connection.last_error.as_deref(), newer, "{case}");
+        assert_eq!(
+            connection.connected_at,
+            Some(ahead_of_the_clock + 1),
+            "{case}: a new sign-in is told apart without the clock"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_scope_refused_to_a_replaced_token_does_not_undo_the_new_sign_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    linear.graphql(400, scope_refusal());
+    send_across(&orch, &urls, &linear, sign_in(&orch, &urls)).await;
+
+    let connection = store::connection(&db, "p").await.unwrap().unwrap();
+    assert_eq!(connection.status, store::CONNECTED);
+    assert_eq!(connection.last_error, None);
+    assert_eq!(states(&db).await[0].1, "sent");
+    assert_eq!(linear.inputs().len(), 2);
 }
 
 #[tokio::test]
@@ -997,7 +1143,8 @@ async fn setup_sign_in_and_disconnect_keep_every_secret_out_of_the_status() {
     let authorize = reqwest::Url::parse(&authorize).unwrap();
     let query: std::collections::HashMap<_, _> = authorize.query_pairs().into_owned().collect();
     assert_eq!(query["actor"], "app");
-    assert!(query["scope"].contains("app:assignable"));
+    assert_eq!(query["scope"], "read,write,app:assignable,app:mentionable");
+    assert_eq!(query["prompt"], "consent");
     assert!(setup::complete_sign_in(&orch, &urls, "forged", "code")
         .await
         .is_err());
@@ -1047,6 +1194,14 @@ async fn setup_sign_in_and_disconnect_keep_every_secret_out_of_the_status() {
     let after = setup::status(&orch, project).await.unwrap();
     assert_eq!(after.status, store::DISCONNECTED);
     assert_eq!(after.webhook_url, None);
+    let kept = store::connection(&orch.db.local, "p")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        kept.connected_at.is_some(),
+        "the next sign-in still counts up from this one"
+    );
 }
 
 #[tokio::test]

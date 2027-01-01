@@ -210,6 +210,7 @@ fn sample_resident_process(kind: ResidentProcessKind) -> ResidentProcess {
             env: vec![("CAIRN_HOME".into(), "/home".into())],
             sandbox_mode: ProcessSandboxMode::ReadOnlyCheckout,
             sandbox_policy: Some(ResidentSandboxPolicy {
+                relay_only: false,
                 grant_widening: None,
                 worktree: "/cell".into(),
                 writable_extra: vec!["/tmp".into()],

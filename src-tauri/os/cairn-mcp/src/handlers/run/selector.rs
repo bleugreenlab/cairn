@@ -54,6 +54,15 @@ impl BatchSelectors {
         self.declared.as_ref()?.name.as_deref()
     }
 
+    // WHY: never the shell's pin. A nested call resolves its own run's network and requires its own
+    // machine.
+    pub(super) fn require_relay_only(&mut self) {
+        for selector in [&mut self.placement, &mut self.declared] {
+            selector.get_or_insert_with(Default::default).containment =
+                Some(cairn_common::executor_protocol::WorkloadEnvelope::relay_only());
+        }
+    }
+
     pub(super) fn of(effective: Option<&EffectiveSelector>) -> Self {
         let Some(effective) = effective else {
             return Self::default();

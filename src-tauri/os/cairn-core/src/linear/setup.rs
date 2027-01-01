@@ -12,7 +12,7 @@ use crate::orchestrator::Orchestrator;
 use crate::security::mcp_oauth::{exchange_code, generate_pkce, generate_state};
 
 pub const CALLBACK_PATH: &str = "/linear/callback";
-pub const SCOPES: &str = "read,comments:create,app:assignable,app:mentionable";
+pub const SCOPES: &str = "read,write,app:assignable,app:mentionable";
 
 pub(super) const SIGN_IN_MAX_AGE_SECS: i64 = 600;
 const MAX_BODY_BYTES: i64 = 1024 * 1024;
@@ -347,6 +347,7 @@ pub async fn begin_sign_in(
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("scope", SCOPES)
         .append_pair("actor", "app")
+        .append_pair("prompt", "consent")
         .append_pair("state", &state)
         .append_pair("code_challenge", &pkce.challenge)
         .append_pair("code_challenge_method", pkce.method);
@@ -424,7 +425,8 @@ pub async fn complete_sign_in(
                 "UPDATE project_linear_connections
                     SET status = 'connected', organization_id = ?2, organization_name = ?3,
                         organization_url_key = ?4, app_user_id = ?5, token_expires_at = ?6,
-                        last_error = NULL, last_error_at = NULL, connected_at = ?7, updated_at = ?7
+                        last_error = NULL, last_error_at = NULL,
+                        connected_at = MAX(?7, COALESCE(connected_at, 0) + 1), updated_at = ?7
                   WHERE project_id = ?1",
                 params![
                     project_id.as_str(),
@@ -531,7 +533,7 @@ pub async fn disconnect(
                 "UPDATE project_linear_connections
                     SET client_id = NULL, webhook_secret_set = 0, organization_id = NULL,
                         organization_name = NULL, organization_url_key = NULL, app_user_id = NULL,
-                        token_expires_at = NULL, connected_at = NULL, updated_at = ?2,
+                        token_expires_at = NULL, updated_at = ?2,
                         endpoint_id = CASE WHEN ?3 = 1 THEN NULL ELSE endpoint_id END
                   WHERE project_id = ?1",
                 params![project_id.as_str(), now(), i64::from(endpoint_gone)],

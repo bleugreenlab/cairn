@@ -5881,7 +5881,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
 
 #[test]
 fn an_unfenced_batch_drops_only_the_plain_worktree_fence() {
-    let mode = |runs_unfenced, asked| {
+    let contained = |runs_unfenced, asked, containment| {
         serialize_process_batch(
             ResolvedRunBatch {
                 runs_unfenced,
@@ -5902,12 +5902,15 @@ fn an_unfenced_batch_drops_only_the_plain_worktree_fence() {
             "runner-context".into(),
             asked,
             None,
-            None,
+            containment,
         )
         .unwrap()
         .sandbox_mode
     };
+    let mode = |runs_unfenced, asked| contained(runs_unfenced, asked, None);
     use ProcessSandboxMode::{Confined, CredentialFloor, PageCall, ReadOnlyCheckout};
+    let relay_only = cairn_common::executor_protocol::WorkloadEnvelope::relay_only();
+    assert_eq!(contained(true, Confined, Some(relay_only)), Confined);
     assert_eq!(mode(true, Confined), CredentialFloor);
     assert_eq!(mode(false, Confined), Confined);
     assert_eq!(mode(true, ReadOnlyCheckout), ReadOnlyCheckout);

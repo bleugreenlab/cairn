@@ -42,6 +42,8 @@ pub struct LinuxFence {
     pub resolvable: Vec<PathBuf>,
     pub readable: Option<Vec<PathBuf>>,
     pub relay: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unix_only: bool,
     pub runtime_mask_roots: Vec<PathBuf>,
     pub projection: Option<ProjectionView>,
     pub node_scratch: Option<NodeScratchView>,
@@ -490,6 +492,7 @@ mod tests {
                 resolvable: vec![],
                 readable: None,
                 relay: None,
+                unix_only: false,
                 runtime_mask_roots: vec![],
                 projection: None,
                 node_scratch: None,

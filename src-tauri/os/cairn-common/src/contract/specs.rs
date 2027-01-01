@@ -660,6 +660,11 @@ pub(crate) const AGENT_MODELS: KeySpec = KeySpec::new(
 );
 pub(crate) const AGENT_FENCE: KeySpec =
     KeySpec::new("fence", KeyType::Str, "deny | ask (default) | allow");
+pub(crate) const AGENT_NETWORK: KeySpec = KeySpec::new(
+    "network",
+    KeyType::Str,
+    "ambient (default) | relayOnly: relayOnly commands always run in the OS sandbox and reach nothing but Cairn's relay",
+);
 pub(crate) const AGENT_SKILLS: KeySpec = KeySpec::new(
     "skills",
     KeyType::Array(&KeyType::Str),

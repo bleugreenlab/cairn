@@ -277,6 +277,12 @@ async fn read_package(orch: &Orchestrator, cell: &Cell) -> Result<ServicePackage
 
 #[async_trait]
 impl ServiceBootHost for Orchestrator {
+    async fn thread_is_relay_only(&self, thread_id: &str) -> Result<bool, String> {
+        crate::threads::thread_network(self, thread_id)
+            .await
+            .map(|network| network == cairn_domain::AgentNetwork::RelayOnly)
+    }
+
     async fn mint_standing_run(&self, cell: &Cell) -> Result<String, CallError> {
         let db = cell_db(self, &cell.project_id)
             .await
@@ -897,6 +903,7 @@ pub mod testing {
     pub enum Boot {
         Ready,
         Exit,
+        Hang,
     }
 
     #[derive(Default)]
@@ -905,6 +912,7 @@ pub mod testing {
         pub recovering_generation: AtomicU64,
         pub envs: StdMutex<Vec<Vec<(String, String)>>>,
         pub next_boot: StdMutex<Option<Boot>>,
+        pub held_launch: StdMutex<Option<Arc<tokio::sync::Semaphore>>>,
         pub frames: StdMutex<Vec<Value>>,
         // WHY: a watch rather than a `Notify`: each host loop keeps its own last-seen version, so
         // a release sent while the loop handles a frame, or in the same poll as one, is still seen
@@ -1076,6 +1084,10 @@ pub mod testing {
             }
             self.0.launches.fetch_add(1, Ordering::AcqRel);
             self.0.envs.lock().unwrap().push(spec.env.clone());
+            let held = self.0.held_launch.lock().unwrap().take();
+            if let Some(held) = held {
+                held.acquire().await.unwrap().forget();
+            }
             let boot = self
                 .0
                 .next_boot
@@ -1110,6 +1122,7 @@ pub mod testing {
                             host.frames.lock().unwrap().push(frame.clone());
                             let id = frame["id"].clone();
                             match frame["type"].as_str().unwrap() {
+                                "hello" if boot == Boot::Hang => {}
                                 "hello" if boot == Boot::Exit => {
                                     let _ = events.send(HostEvent::Stderr(b"boot failed: syntax error\n".to_vec()));
                                     finish(&events, Some(1));
@@ -1317,6 +1330,13 @@ pub mod testing {
     pub const ECHO: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 5\n";
 
     pub fn install_fakes(orch: &Orchestrator) -> (Arc<FakeHost>, Arc<FakeSource>) {
+        let agents = orch.config_dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("thread.md"),
+            "---\nname: Thread\ndescription: Holds a topic\nmodels: [lg]\n---\nHold the topic.\n",
+        )
+        .unwrap();
         let host = Arc::new(FakeHost::default());
         let source = Arc::new(FakeSource::default());
         source.put("echo", ECHO, "serve({})");
@@ -1355,13 +1375,7 @@ pub mod testing {
 
     pub async fn harness_on(orch: Orchestrator, config: tempfile::TempDir) -> Harness {
         cairn_fleet::project_services::testing::seed_project(&orch.db.local).await;
-        let host = Arc::new(FakeHost::default());
-        let source = Arc::new(FakeSource::default());
-        source.put("echo", ECHO, "serve({})");
-        orch.project_services.supervisor.install_for_test(
-            Arc::new(FakeServiceHost(host.clone())),
-            Arc::new(FakeProvider(source.clone())),
-        );
+        let (host, source) = install_fakes(&orch);
         Harness {
             orch,
             host,

@@ -25,6 +25,7 @@ pub enum TokenError {
     NeedsSignIn(String),
     Unavailable(String),
     Replaced,
+    SignedInAgain,
 }
 
 impl std::fmt::Display for TokenError {
@@ -34,6 +35,7 @@ impl std::fmt::Display for TokenError {
             Self::Replaced => {
                 f.write_str("the project is connected to another Linear app or workspace")
             }
+            Self::SignedInAgain => f.write_str("Linear was signed in to again"),
         }
     }
 }
@@ -151,7 +153,7 @@ pub async fn access_token(
     orch: &Orchestrator,
     urls: &LinearUrls,
     project_id: &str,
-    installation: &store::InstallationKey,
+    sign_in: &store::SignIn,
     rejected: Option<&str>,
 ) -> Result<Zeroizing<String>, TokenError> {
     let lock = orch.linear.refresh_lock(project_id);
@@ -161,8 +163,11 @@ pub async fn access_token(
         .await
         .map_err(TokenError::Unavailable)?
         .ok_or_else(|| TokenError::NeedsSignIn("Linear is not connected".into()))?;
-    if !connection.is_installation(installation) {
+    if !connection.is_installation(&sign_in.installation) {
         return Err(TokenError::Replaced);
+    }
+    if connection.connected_at != sign_in.connected_at {
+        return Err(TokenError::SignedInAgain);
     }
     if connection.status != store::CONNECTED {
         return Err(TokenError::NeedsSignIn("Linear needs a new sign-in".into()));
@@ -215,6 +220,32 @@ async fn refresh(
             Err(TokenError::Unavailable(error))
         }
     }
+}
+
+// WHY: a refusal can arrive after a new sign-in replaced the token it was about. Ok means the
+// token was replaced and the request is worth sending again.
+pub async fn scope_refused(
+    orch: &Orchestrator,
+    project_id: &str,
+    installation: &store::InstallationKey,
+    token: &str,
+    reason: &str,
+) -> Result<(), TokenError> {
+    let lock = orch.linear.refresh_lock(project_id);
+    let _guard = lock.lock().await;
+    let connection = store::connection(&orch.db.local, project_id)
+        .await
+        .map_err(TokenError::Unavailable)?
+        .filter(|connection| connection.is_installation(installation))
+        .ok_or(TokenError::Replaced)?;
+    if connection.status != store::CONNECTED {
+        return Err(TokenError::NeedsSignIn("Linear needs a new sign-in".into()));
+    }
+    let current = read(project_id, TOKENS, ACCESS_TOKEN).map_err(TokenError::Unavailable)?;
+    if current.is_some_and(|current| current.as_str() != token) {
+        return Ok(());
+    }
+    needs_sign_in(orch, project_id, reason).await
 }
 
 async fn needs_sign_in<T>(

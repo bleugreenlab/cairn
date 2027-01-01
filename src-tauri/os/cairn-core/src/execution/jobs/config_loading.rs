@@ -157,6 +157,7 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
             updated_at: 0,
             skills: snapshot.skills,
             fence: snapshot.fence,
+            network: snapshot.network,
             icon: fa.icon.clone(),
             selection: snapshot.selection,
             extras: snapshot.extras,

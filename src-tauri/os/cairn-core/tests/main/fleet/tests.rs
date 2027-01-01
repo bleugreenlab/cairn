@@ -6154,6 +6154,122 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
 }
 
 #[tokio::test]
+async fn tightening_a_thread_ends_the_open_service_a_restart_left_on_a_machine_that_returns_later()
+{
+    use cairn_common::executor_protocol::{
+        ResidentProcess, ResidentProcessKind, ResidentProcessStatus,
+    };
+    use cairn_fleet::project_services::network::hold_to_thread_network;
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let survivor = |service_id: &str, keys: &[&str]| {
+            let mut cell = materialization_read_cell(service_id, "unused");
+            cell.executor_id = "remote".into();
+            cell.residency.as_mut().unwrap().holder = ResidencyHolder::Service {
+                service_id: service_id.into(),
+            };
+            for key in keys {
+                cell.occupancy.processes.insert(
+                    key.to_string(),
+                    ResidentProcess {
+                        recorded_descendants: Vec::new(),
+                        generation: 1,
+                        kind: ResidentProcessKind::Service {
+                            name: "bugs".into(),
+                            role: "project service".into(),
+                        },
+                        spec: None,
+                        status: ResidentProcessStatus::Running {
+                            started_at_unix_ms: 1,
+                            process_group_id: None,
+                            ownership: None,
+                        },
+                        reservation: None,
+                        live_usage: None,
+                        charge: None,
+                    },
+                );
+            }
+            cell
+        };
+        let cells = [
+            survivor("thread:p:t-1:bugs", &["svc-3", "svc-relay-4"]),
+            survivor("thread:p:t-2:bugs", &["svc-5"]),
+        ];
+        orch.fleet
+            .update_residency_routes(|routes| {
+                for cell in &cells {
+                    let residency = cell.residency.as_ref().unwrap();
+                    routes.insert(
+                        ("remote".into(), residency.holder.storage_key()),
+                        ResidencyRoute {
+                            holder: residency.holder.clone(),
+                            repository: residency.repository.clone(),
+                            executor_id: "remote".into(),
+                            pending: false,
+                        },
+                    );
+                }
+            })
+            .unwrap();
+
+        hold_to_thread_network(&orch, "t-1").await;
+        let routes = orch.fleet.residency_routes.lock().unwrap().clone();
+        let (generation, mut remote) = residency_queue_attach(&orch.fleet, "remote");
+        Arc::make_mut(
+            &mut orch
+                .fleet
+                .lock_connections()
+                .get_mut("remote")
+                .unwrap()
+                .snapshot,
+        )
+        .cells
+        .extend(cells.clone());
+        orch.fleet
+            .update_residency_routes(|known| *known = routes)
+            .unwrap();
+
+        let ExecutorMessage::ResidencyRequest {
+            correlation_id,
+            operation: ResidencyOperation::StopProcess { fence, process_key },
+            ..
+        } = residency_queue_frame(&mut remote).await
+        else {
+            panic!("the returned machine is told to stop the open process");
+        };
+        assert_eq!(fence, residency_fence_of(&cells[0]));
+        assert_eq!(process_key, "svc-3");
+        orch.fleet.handle_executor_message(
+            "remote",
+            generation,
+            ExecutorMessage::ResidencyResponse {
+                correlation_id,
+                result: ResidencyResult::State {
+                    cell: survivor("thread:p:t-1:bugs", &["svc-relay-4"]),
+                },
+            },
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(ExecutorMessage::ResidencyRequest { operation, .. }) =
+                        remote.recv().await
+                    {
+                        return operation;
+                    }
+                }
+            })
+            .await
+            .is_err(),
+            "a confined process and another thread's process are left alone"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_operation_right_after_its_grant_routes_to_the_granting_link() {
     residency_queue_scenario(async {
         let temp = tempfile::tempdir().unwrap();

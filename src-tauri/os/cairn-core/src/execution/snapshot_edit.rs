@@ -11,7 +11,7 @@ pub async fn update_execution_agent(
     agent_id: &str,
     agent_patch: serde_json::Value,
     actor: Option<&str>,
-    verified_fence: Option<(crate::models::Fence, crate::models::Fence)>,
+    verified_fence: Option<(crate::models::AgentReach, crate::models::AgentReach)>,
 ) -> Result<(), String> {
     let owning = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     let db: &LocalDb = owning.as_ref();
@@ -98,6 +98,17 @@ pub async fn update_execution_agent(
     }
     update_agent_snapshot(db, execution_id, &updated_json, edit, &thread_pins).await?;
     drop(snapshot_guard);
+    let thread_id = db
+        .query_opt_text(
+            "SELECT thread_id FROM jobs
+              WHERE execution_id = ?1 AND thread_id IS NOT NULL AND parent_job_id IS NULL LIMIT 1",
+            params![execution_id],
+        )
+        .await
+        .map_err(|error| format!("Failed to read the execution's thread: {error}"))?;
+    if let Some(thread_id) = thread_id {
+        cairn_fleet::project_services::network::hold_to_thread_network(orch, &thread_id).await;
+    }
 
     if let Some(selection) = model_edit.as_ref() {
         for job_id in &job_ids {
@@ -153,7 +164,7 @@ pub async fn inspect_fence_edit(
     execution_id: &str,
     agent_id: &str,
     agent_patch: &serde_json::Value,
-) -> Result<(crate::models::Fence, crate::models::Fence), String> {
+) -> Result<(crate::models::AgentReach, crate::models::AgentReach), String> {
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     let snapshot = load_execution_snapshot(&db, execution_id)
         .await?
@@ -169,10 +180,10 @@ pub async fn inspect_fence_edit(
 fn fence_edit(
     stored: Option<&AgentSnapshot>,
     edited: &AgentSnapshot,
-) -> (crate::models::Fence, crate::models::Fence) {
+) -> (crate::models::AgentReach, crate::models::AgentReach) {
     (
-        stored.and_then(|agent| agent.fence).unwrap_or_default(),
-        edited.fence.unwrap_or_default(),
+        stored.map(AgentSnapshot::reach).unwrap_or_default(),
+        edited.reach(),
     )
 }
 

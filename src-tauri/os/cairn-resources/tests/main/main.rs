@@ -86,6 +86,7 @@ mod queued_direct_messages;
 mod queued_direct_messages_fixtures;
 mod read_fence_grep_parity;
 mod recorded_calls;
+mod relay_only_refusals;
 mod repeat_reads;
 mod run_fence_suspend_resume;
 mod run_fence_suspend_resume_fixtures;

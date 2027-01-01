@@ -100,6 +100,7 @@ pub struct LaunchSpec {
     pub files: Vec<(String, Vec<u8>)>,
     pub env: Vec<(String, String)>,
     pub native: Option<NativeLaunch>,
+    pub relay_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

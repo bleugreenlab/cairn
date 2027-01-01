@@ -288,6 +288,7 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
                 ("CAIRN_SERVICE".into(), "probe".into()),
             ],
             native: None,
+            relay_only: false,
         };
         let host = LeaseHost::default();
         let mut process = host

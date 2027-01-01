@@ -51,12 +51,23 @@ pub async fn seed_parkable_run(orch: &Orchestrator) {
         "INSERT OR IGNORE INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES ('p','w','P','prj','{}',1,1)",
         tempfile::tempdir().unwrap().keep().join("repo").display()
     );
+    let execution = format!(
+        "INSERT INTO executions (id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot) VALUES ('e','recipe','i','p','running',1,1,'{}')",
+        serde_json::json!({
+            "recipe": {"id": "recipe", "name": "r", "trigger": "manual", "nodes": [], "edges": []},
+            "agents": {"builder": {"id": "builder", "name": "Builder", "description": "",
+                "prompt": "", "tools": [], "models": [], "fence": "allow"}},
+            "skills": {},
+            "triggerContext": {"projectId": "p", "triggerType": "manual"},
+            "createdAt": 1
+        })
+    );
     for sql in [
         "INSERT OR IGNORE INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1)",
         project.as_str(),
         "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at) VALUES ('i','p',1,'T','active',1,1)",
-        "INSERT INTO executions (id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES ('e','recipe','i','p','running',1,1)",
-        "INSERT INTO jobs (id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES ('job-1','e','i','p','Builder','running',1,1,'builder')",
+        execution.as_str(),
+        "INSERT INTO jobs (id,execution_id,agent_config_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES ('job-1','e','builder','i','p','Builder','running',1,1,'builder')",
         "INSERT INTO sessions (id,job_id,status,backend_id,backend,created_at,updated_at) VALUES ('session-1','job-1','open','handle-1','claude',1,1)",
         "INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at) VALUES ('run-1','i','p','job-1','live','session-1',1,1)",
         "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES ('pred-turn','session-1','run-1','job-1',1,'running','initial',1,1)",

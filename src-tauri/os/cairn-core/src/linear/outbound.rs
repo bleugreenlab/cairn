@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::api::{self, ApiError, LinearUrls};
 use super::custody::{self, TokenError};
-use super::store::{self, now, InstallationKey, OutboundRow};
+use super::store::{self, now, InstallationKey, OutboundRow, SignIn};
 use crate::orchestrator::Orchestrator;
 
 const POLL: Duration = Duration::from_secs(5);
@@ -100,22 +100,29 @@ async fn send_session(
         if row.next_attempt_at.is_some_and(|at| at > now()) {
             break;
         }
-        match attempt(orch, urls, target, &row).await {
+        let Some(connection) = store::connection(db, &target.project_id).await? else {
+            break;
+        };
+        let sign_in = SignIn {
+            installation: target.installation.clone(),
+            connected_at: connection.connected_at,
+        };
+        match attempt(orch, urls, target, &sign_in, &row).await {
             Ok(()) => {
-                mark_sent(db, &row.id).await?;
+                mark_sent(db, target, &sign_in, &row).await?;
                 sent = true;
             }
             Err(Failure::NoToken) => break,
-            Err(Failure::Withdrawn) => {}
+            Err(Failure::Withdrawn | Failure::TokenReplaced) => {}
             Err(Failure::Later(error)) if row.attempts + 1 < MAX_ATTEMPTS => {
                 postpone(db, &row, &error).await?;
                 break;
             }
             Err(Failure::Later(error)) => {
-                give_up(db, target, &row, &error, Outcome::Unknown).await?;
+                give_up(db, target, &sign_in, &row, &error, Outcome::Unknown).await?;
             }
             Err(Failure::Never(error)) => {
-                give_up(db, target, &row, &error, Outcome::Rejected).await?;
+                give_up(db, target, &sign_in, &row, &error, Outcome::Rejected).await?;
             }
         }
     }
@@ -131,6 +138,7 @@ enum Outcome {
 enum Failure {
     NoToken,
     Withdrawn,
+    TokenReplaced,
     Later(String),
     Never(String),
 }
@@ -139,6 +147,7 @@ impl From<TokenError> for Failure {
     fn from(error: TokenError) -> Self {
         match error {
             TokenError::NeedsSignIn(_) | TokenError::Replaced => Self::NoToken,
+            TokenError::SignedInAgain => Self::TokenReplaced,
             TokenError::Unavailable(error) => Self::Later(error),
         }
     }
@@ -158,14 +167,15 @@ async fn attempt(
     orch: &Orchestrator,
     urls: &LinearUrls,
     target: &Target,
+    sign_in: &SignIn,
     row: &OutboundRow,
 ) -> Result<(), Failure> {
-    let (project_id, installation) = (&target.project_id, &target.installation);
-    let mut token = custody::access_token(orch, urls, project_id, installation, None).await?;
+    let project_id = &target.project_id;
+    let mut token = custody::access_token(orch, urls, project_id, sign_in, None).await?;
     ensure_waiting(&orch.db.local, row).await?;
     let mut outcome = post(urls, &token, target, row).await;
     if matches!(outcome, Err(ApiError::Unauthorized(_))) {
-        token = custody::access_token(orch, urls, project_id, installation, Some(&token)).await?;
+        token = custody::access_token(orch, urls, project_id, sign_in, Some(&token)).await?;
         ensure_waiting(&orch.db.local, row).await?;
         outcome = post(urls, &token, target, row).await;
     }
@@ -173,6 +183,10 @@ async fn attempt(
         Ok(()) => Ok(()),
         Err(ApiError::Retryable(error) | ApiError::Unauthorized(error)) => {
             Err(Failure::Later(error))
+        }
+        Err(ApiError::InsufficientScope(error)) => {
+            custody::scope_refused(orch, project_id, &sign_in.installation, &token, &error).await?;
+            Err(Failure::TokenReplaced)
         }
         // WHY: an earlier attempt may have landed, and Linear then rejects the reused id. The
         // attempt count cannot rule that out: Cairn may have stopped before recording it.
@@ -211,14 +225,30 @@ async fn post(
     api::create_comment(urls, token, issue, &row.id, body).await
 }
 
-async fn mark_sent(db: &LocalDb, id: &str) -> Result<(), String> {
-    db.execute(
-        "UPDATE linear_outbound SET state = 'sent', attempts = attempts + 1, last_error = NULL,
-                next_attempt_at = NULL, sent_at = ?2 WHERE id = ?1",
-        params![id, now()],
-    )
+// WHY: a comment is sent only in place of a rejected activity, so its delivery does not show that
+// activities are accepted again.
+async fn mark_sent(
+    db: &LocalDb,
+    target: &Target,
+    sign_in: &SignIn,
+    row: &OutboundRow,
+) -> Result<(), String> {
+    db.write(|conn| {
+        let (target, sign_in, row) = (target.clone(), sign_in.clone(), row.clone());
+        Box::pin(async move {
+            conn.execute(
+                "UPDATE linear_outbound SET state = 'sent', attempts = attempts + 1,
+                        last_error = NULL, next_attempt_at = NULL, sent_at = ?2 WHERE id = ?1",
+                params![row.id.as_str(), now()],
+            )
+            .await?;
+            if row.kind != "comment" {
+                store::set_send_error_conn(conn, &target.project_id, &sign_in, None).await?;
+            }
+            Ok(())
+        })
+    })
     .await
-    .map(|_| ())
     .map_err(|error| error.to_string())
 }
 
@@ -254,6 +284,7 @@ fn comment_body(content: &Value) -> String {
 async fn give_up(
     db: &LocalDb,
     target: &Target,
+    sign_in: &SignIn,
     row: &OutboundRow,
     error: &str,
     outcome: Outcome,
@@ -266,7 +297,7 @@ async fn give_up(
         && target.linear_issue_id.is_some())
     .then(|| serde_json::json!({ "body": comment_body(&content) }).to_string());
     db.write(|conn| {
-        let (target, row) = (target.clone(), row.clone());
+        let (target, sign_in, row) = (target.clone(), sign_in.clone(), row.clone());
         let (error, fallback) = (error.to_string(), fallback.clone());
         Box::pin(async move {
             conn.execute(
@@ -275,6 +306,7 @@ async fn give_up(
                 params![row.id.as_str(), error.as_str()],
             )
             .await?;
+            store::set_send_error_conn(conn, &target.project_id, &sign_in, Some(&error)).await?;
             let Some(body) = fallback else {
                 return Ok(());
             };

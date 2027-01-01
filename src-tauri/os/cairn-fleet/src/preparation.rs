@@ -839,12 +839,12 @@ impl PreparedExecution {
 }
 
 pub fn batch_sandbox_mode(
-    fence: Option<cairn_domain::Fence>,
+    reach: Option<cairn_domain::AgentReach>,
     repository: &RepositoryLocator,
 ) -> cairn_common::executor_protocol::ProcessSandboxMode {
     use cairn_common::executor_protocol::ProcessSandboxMode;
-    match fence {
-        Some(fence) if cairn_core_base::services::sandbox::sandbox_applies(fence) => {
+    match reach {
+        Some(reach) if reach.is_sandboxed() => {
             if runs_in_live_checkout(repository) {
                 ProcessSandboxMode::ReadOnlyCheckout
             } else {
@@ -1240,13 +1240,15 @@ pub fn native_process_batch(
     } = input;
     let declared_check_mode = CHECK_CADENCE_SANDBOX_MODE;
     // WHY: A declared check can override confinement only when the envelope describes that policy.
+    // Relay-only evidence speaks for every policy mode, so it is refused the override by name.
     let declared_checks = declared_checks.filter(|_| {
         containment.as_ref().is_none_or(|envelope| {
-            envelope
-                .matches_policy_mode(cairn_common::executor_protocol::PolicyMode::of(
-                    declared_check_mode,
-                ))
-                .is_ok()
+            !envelope.is_relay_only()
+                && envelope
+                    .matches_policy_mode(cairn_common::executor_protocol::PolicyMode::of(
+                        declared_check_mode,
+                    ))
+                    .is_ok()
         })
     });
     let mut items = Vec::with_capacity(commands.len());
@@ -1473,7 +1475,7 @@ mod batch_preparation_tests {
 
         for repository in [&live, &cell] {
             assert_eq!(
-                crate::preparation::batch_sandbox_mode(Some(Fence::Allow), repository),
+                crate::preparation::batch_sandbox_mode(Some(Fence::Allow.into()), repository),
                 ProcessSandboxMode::CredentialFloor,
                 "allow means no fence profile, on every repository shape, and \
                      never an agent batch that can read the operator credential"
@@ -1485,20 +1487,34 @@ mod batch_preparation_tests {
             );
         }
 
+        for fence in [Fence::Deny, Fence::Ask, Fence::Allow] {
+            let relay_only = Some(cairn_domain::AgentReach {
+                fence,
+                network: cairn_domain::AgentNetwork::RelayOnly,
+            });
+            assert_eq!(
+                crate::preparation::batch_sandbox_mode(relay_only, &live),
+                ProcessSandboxMode::ReadOnlyCheckout
+            );
+            assert_eq!(
+                crate::preparation::batch_sandbox_mode(relay_only, &cell),
+                ProcessSandboxMode::Confined
+            );
+        }
         assert_eq!(
-            crate::preparation::batch_sandbox_mode(Some(Fence::Ask), &live),
+            crate::preparation::batch_sandbox_mode(Some(Fence::Ask.into()), &live),
             ProcessSandboxMode::ReadOnlyCheckout
         );
         assert_eq!(
-            crate::preparation::batch_sandbox_mode(Some(Fence::Deny), &live),
+            crate::preparation::batch_sandbox_mode(Some(Fence::Deny.into()), &live),
             ProcessSandboxMode::ReadOnlyCheckout
         );
         assert_eq!(
-            crate::preparation::batch_sandbox_mode(Some(Fence::Ask), &cell),
+            crate::preparation::batch_sandbox_mode(Some(Fence::Ask.into()), &cell),
             ProcessSandboxMode::Confined
         );
         assert_eq!(
-            crate::preparation::batch_sandbox_mode(Some(Fence::Deny), &cell),
+            crate::preparation::batch_sandbox_mode(Some(Fence::Deny.into()), &cell),
             ProcessSandboxMode::Confined
         );
     }

@@ -9,7 +9,7 @@ use cairn_core::config::agents::{self as config_agents, FileAgent};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::slugify;
-use cairn_core::models::{AgentClassification, Fence, LegacyOnEscape, LegacySandbox};
+use cairn_core::models::{AgentClassification, AgentNetwork, Fence, LegacyOnEscape, LegacySandbox};
 
 fn payload_string_array(
     payload: &serde_json::Value,
@@ -80,6 +80,9 @@ pub(super) fn apply_fields(
             agent.fence = Some(Fence::from_legacy(legacy_sandbox, legacy_on_escape));
         }
     }
+    if let Some(network) = parse_enum::<AgentNetwork>(payload, "network", None)? {
+        agent.network = Some(network);
+    }
     if let Some(skills) = payload_string_array(payload, "skills", None)? {
         agent.skills = Some(skills);
     }
@@ -105,6 +108,7 @@ fn validate_roundtrip(agent: &FileAgent) -> Result<(), String> {
         models: &agent.models,
         prompt: &agent.prompt,
         fence: agent.fence,
+        network: agent.network,
         skills: agent.skills.as_deref(),
         hooks: agent.hooks.as_ref(),
         icon: agent.icon.as_deref(),
@@ -169,6 +173,7 @@ pub(super) async fn apply_agent_create(
         prompt: String::new(),
         models: Vec::new(),
         fence: None,
+        network: None,
         skills: None,
         hooks: None,
         icon: None,

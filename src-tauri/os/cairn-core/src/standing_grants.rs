@@ -37,6 +37,12 @@ pub async fn cite(orch: &Orchestrator, run_id: &str, labels: &[String]) -> Resul
     if labels.len() > MAX_CITED {
         return Err(format!("a run cites at most {MAX_CITED} grants"));
     }
+    if crate::authorization::fence::run_reach(orch, run_id)
+        .await?
+        .is_relay_only()
+    {
+        return Err("a relay-only agent's commands take no standing grant; file a child issue for work that needs one".into());
+    }
     let facts = crate::authorization::holder::holder_facts_for_run(orch, run_id).await?;
     let project_id = facts.project_id.clone();
     let all = store::reach_grants_for_project(

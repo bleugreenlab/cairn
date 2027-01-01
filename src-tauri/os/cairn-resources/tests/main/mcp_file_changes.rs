@@ -1121,6 +1121,7 @@ async fn seed_change_run(
             model: None,
             skills: None,
             fence: Some(Fence::default()),
+            network: None,
             sandbox: None,
             on_escape: None,
             resolved_backend: None,
