@@ -12443,6 +12443,12 @@ pub struct LearnedResourceEstimate {
 /// Older executors: compatible after a staged rollout, because they never send
 /// the edge. Their page says this read is not reported, and a fenced command
 /// there keeps the reads it had.
+///
+/// An executor sends its HTTP requests to the address its WebSocket connected to
+/// instead of resolving the runner's name again. The URLs, headers, TLS server
+/// name and certificate pin are the same, and no message or field changes. An
+/// older executor still resolves the name for each new connection, and the runner
+/// serves both alike.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
