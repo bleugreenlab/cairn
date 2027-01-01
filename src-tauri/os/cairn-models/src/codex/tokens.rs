@@ -3,10 +3,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use crate::accounts::{
-    account_lease_scope, ApiProvider, CredentialAccess, LoginError, ProviderAuth,
-    ProviderSlotVersion, OAUTH_FIELD,
+    account_lease_scope, ApiProvider, CredentialAccess, LoginError, ProviderSlotVersion,
 };
-use crate::subscription::ModelHost;
+use crate::subscription::{ModelHost, Subscriptions};
 
 pub const GENERATION_FIELD: &str = "cairn_refresh_generation";
 
@@ -84,61 +83,12 @@ impl CodexAuthState {
 
     pub fn open(
         host: &dyn ModelHost,
+        subscriptions: &dyn Subscriptions,
         account_id: &str,
         access: CredentialAccess,
     ) -> Result<Self, LoginError> {
-        let not_connected =
-            || format!("Cairn account {account_id} is no longer a connected OpenAI OAuth account");
-        let metadata = host
-            .store()
-            .metadata()
-            .map_err(LoginError::Unavailable)?
-            .ok_or_else(not_connected)?;
-        let account = metadata
-            .accounts
-            .iter()
-            .find(|account| account.id == account_id)
-            .ok_or_else(not_connected)?;
-        let (ApiProvider::OpenAI, ProviderAuth::OAuthToken { value: slot }) =
-            (&account.api_provider, &account.auth)
-        else {
-            return Err(not_connected().into());
-        };
-        let (stored, mut fields) = host
-            .account_secrets()
-            .ok_or_else(|| {
-                LoginError::Unavailable(
-                    "The secret store is not available in this process".to_string(),
-                )
-            })?
-            .read_slot_with_access(
-                slot,
-                &[OAUTH_FIELD],
-                account.api_provider.as_str(),
-                account_id,
-                "Codex session",
-                access,
-            )?
-            .ok_or_else(|| format!("The sealed login for Cairn account {account_id} is missing"))?;
-        let sealed = fields.remove(OAUTH_FIELD).ok_or_else(|| {
-            format!("The sealed login for Cairn account {account_id} is incomplete")
-        })?;
-        let tokens = parse_codex_oauth_tokens(sealed.expose())?;
-        // WHY: the broker registers the sealed JSON as one value, so each token in
-        // it is registered here before anything can print one on its own.
-        let Ok(()) = tokens.visit_secret_values(|name, value| {
-            register_codex_token(host, account_id, name, value);
-            Ok::<_, std::convert::Infallible>(())
-        });
-        let slot = ProviderSlotVersion {
-            slot_ref: stored.slot_ref,
-            generation: stored.generation,
-        };
-        Ok(Self::new(
-            host,
-            account_id.to_string(),
-            CodexSessionLogin::new(slot, &tokens)?,
-        ))
+        let login = subscriptions.current_codex_login(host, account_id, access)?;
+        Ok(Self::new(host, account_id.to_string(), login))
     }
 
     fn register_login(&self, host: &dyn ModelHost) {
@@ -188,17 +138,15 @@ impl CodexAuthState {
     }
 }
 
-// WHY: a renewed token that is still being saved arrives under the version it was
-// minted from, so an answer to the version still held replaces it. A recreated slot
-// restarts its generations, so versions of different slots have no order: whichever
-// slot differs from the one asked about is the later one.
+// WHY: a recreated slot restarts its generations, so versions of different slots have no
+// order: whichever slot differs from the one asked about is the later one.
 fn supersedes(
     answer: &ProviderSlotVersion,
     asked: &ProviderSlotVersion,
     held: &ProviderSlotVersion,
 ) -> bool {
     if answer.slot_ref == held.slot_ref {
-        answer.generation > held.generation || (answer == held && held == asked)
+        answer.generation > held.generation
     } else {
         held.slot_ref == asked.slot_ref
     }

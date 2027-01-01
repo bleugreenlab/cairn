@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::accounts::{ApiProvider, CredentialAccess, ProviderAuth, OAUTH_FIELD};
-use crate::claude::tokens::{ClaudeOAuth, ClaudeSessionCredential};
+use crate::accounts::CredentialAccess;
+use crate::claude::tokens::ClaudeSessionCredential;
 use crate::interface::session::{SecretEnv, SharedControl, NO_SESSION_CONTROL};
 use crate::session::events::SessionEvent;
 use crate::subscription::{ModelHost, Subscriptions};
@@ -19,65 +19,20 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
-fn sealed_login(
+fn current_credential(
     host: &dyn ModelHost,
+    subscriptions: &dyn Subscriptions,
     account_id: &str,
     access: CredentialAccess,
-) -> Result<Option<ClaudeOAuth>, String> {
-    let Some(metadata) = host.store().metadata()? else {
-        return Ok(None);
-    };
-    let slot = metadata
-        .accounts
-        .iter()
-        .find(|account| account.id == account_id)
-        .and_then(|account| match (account.api_provider, &account.auth) {
-            (ApiProvider::Anthropic, ProviderAuth::ClaudeProfile { oauth }) => oauth.as_ref(),
-            _ => None,
-        });
-    let Some(slot) = slot else {
-        return Ok(None);
-    };
-    let provider = ApiProvider::Anthropic.as_str();
-    let (_, mut fields) = host
-        .account_secrets()
-        .ok_or("the secret store is not available in this process")?
-        .read_slot_with_access(
-            slot,
-            &[OAUTH_FIELD],
-            provider,
-            account_id,
-            "Claude session",
-            access,
-        )
-        .map_err(|unavailable| unavailable.to_string())?
-        .ok_or("its sign-in is missing from the secret store")?;
-    let sealed = fields
-        .remove(OAUTH_FIELD)
-        .ok_or("its secret store slot holds no sign-in")?;
-    let oauth = ClaudeOAuth::parse(sealed.expose())
-        .map_err(|_| "its sealed sign-in is not a Claude credential")?;
-    // WHY: the broker registers the sealed JSON as one value, so the token a session is
-    // given is registered here before that session can print it on its own.
-    host.register_secret(
-        provider,
-        &format!("{account_id}/access"),
-        oauth.access_token(),
-    );
-    Ok(Some(oauth))
-}
-
-fn published_login(
-    host: &dyn ModelHost,
-    account_id: &str,
-    access: CredentialAccess,
-) -> Option<ClaudeOAuth> {
-    sealed_login(host, account_id, access).unwrap_or_else(|error| {
-        log::warn!(
-            "Claude account {account_id}: running sessions keep their current credential because the published one cannot be read: {error}"
-        );
-        None
-    })
+) -> Option<ClaudeSessionCredential> {
+    subscriptions
+        .current_claude_credential(host, account_id, access)
+        .unwrap_or_else(|error| {
+            log::warn!(
+                "Claude account {account_id}: running sessions keep their credential because the account's current one cannot be read: {error}"
+            );
+            None
+        })
 }
 
 #[derive(Debug)]
@@ -220,16 +175,16 @@ impl ClaudeCredentialFeeds {
     pub fn reconcile(
         &self,
         host: &dyn ModelHost,
+        subscriptions: &dyn Subscriptions,
         account_id: Option<&str>,
         access: CredentialAccess,
     ) {
-        let mut published = HashMap::new();
+        let mut credentials = HashMap::new();
         for session in self.fed(account_id) {
-            let current = published
+            let current = credentials
                 .entry(session.account_id.clone())
                 .or_insert_with(|| {
-                    published_login(host, &session.account_id, access)
-                        .map(|oauth| ClaudeSessionCredential::for_push(&oauth))
+                    current_credential(host, subscriptions, &session.account_id, access)
                 });
             if let Some(current) = current {
                 session.deliver(current);
@@ -248,23 +203,22 @@ impl ClaudeCredentialFeeds {
         };
         let access = CredentialAccess::PromptAllowed;
         let held = session.feed.acknowledged();
-        if let Some(current) = published_login(host, &session.account_id, access) {
-            if current.generation() > held {
+        if let Some(current) = current_credential(host, subscriptions, &session.account_id, access)
+        {
+            if current.generation > held {
                 log::info!(
                     "Claude account {}: run {} was refused on superseded generation {held}, {} ms after generation {} was published",
                     session.account_id,
                     short(session_id),
-                    current
-                        .published_at_ms()
-                        .map_or(-1, |at| now_ms() - at),
-                    current.generation()
+                    current.published_at_ms.map_or(-1, |at| now_ms() - at),
+                    current.generation
                 );
             }
         }
         match subscriptions.claude_credential_rejected(host, &session.account_id, held) {
             Ok(credential) if credential.generation > held => {
                 session.deliver(&credential);
-                self.reconcile(host, Some(&session.account_id), access);
+                self.reconcile(host, subscriptions, Some(&session.account_id), access);
             }
             Ok(_) => log::warn!(
                 "Claude account {}: run {} was refused on its current credential and there is no newer one to give it",
@@ -301,16 +255,27 @@ impl ClaudeCredentialFeeds {
         if !advanced.is_empty() {
             log::info!("Renewed Claude credentials for {}", advanced.join(", "));
         }
-        self.reconcile(host, None, CredentialAccess::NoPrompt);
+        self.reconcile(host, subscriptions, None, CredentialAccess::NoPrompt);
     }
 
-    pub fn published<H: ModelHost + Clone + 'static>(&self, host: &H) {
+    pub fn published<H: ModelHost + Clone + 'static>(
+        &self,
+        host: &H,
+        subscriptions: Arc<dyn Subscriptions>,
+    ) {
         if self.fed(None).is_empty() {
             return;
         }
         let feeds = self.clone();
         let host = host.clone();
-        std::thread::spawn(move || feeds.reconcile(&host, None, CredentialAccess::NoPrompt));
+        std::thread::spawn(move || {
+            feeds.reconcile(
+                &host,
+                subscriptions.as_ref(),
+                None,
+                CredentialAccess::NoPrompt,
+            )
+        });
     }
 
     pub fn migrate_homes(&self, host: &dyn ModelHost, subscriptions: &dyn Subscriptions) {

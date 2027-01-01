@@ -31,7 +31,8 @@ impl Orchestrator {
     }
 
     pub(crate) fn claude_credentials_published(&self) {
-        self.claude_feeds.published(self);
+        self.claude_feeds
+            .published(self, self.subscriptions.clone());
     }
 
     pub(crate) fn migrate_claude_homes(&self) {

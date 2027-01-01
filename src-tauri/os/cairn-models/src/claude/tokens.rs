@@ -233,6 +233,7 @@ pub fn stored_claude_oauth(account: &ProviderAccount) -> Option<Result<ClaudeOAu
 pub struct ClaudeSessionCredential {
     pub env: SecretEnv,
     pub generation: u64,
+    pub published_at_ms: Option<i64>,
 }
 
 impl ClaudeSessionCredential {
@@ -243,6 +244,7 @@ impl ClaudeSessionCredential {
                 .with("CLAUDE_CONFIG_DIR", home.to_string_lossy())
                 .with(OAUTH_401_WAIT_ENV, OAUTH_401_WAIT_MS.to_string()),
             generation: oauth.generation(),
+            published_at_ms: oauth.published_at_ms(),
         }
     }
 
@@ -250,6 +252,7 @@ impl ClaudeSessionCredential {
         Self {
             env: SecretEnv::new().with(OAUTH_TOKEN_ENV, oauth.access_token()),
             generation: oauth.generation(),
+            published_at_ms: oauth.published_at_ms(),
         }
     }
 }

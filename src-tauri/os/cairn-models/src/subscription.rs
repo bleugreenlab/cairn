@@ -102,6 +102,20 @@ pub trait Subscriptions: Send + Sync {
         account_id: &str,
         access: CredentialAccess,
     ) -> Result<ClaudeSessionCredential, LoginError>;
+    // WHY: a renewed login can be waiting to be saved, and only the implementation that renewed
+    // it holds that copy, so nothing outside it reads a subscription's slot for a session.
+    fn current_claude_credential(
+        &self,
+        host: &dyn ModelHost,
+        account_id: &str,
+        access: CredentialAccess,
+    ) -> Result<Option<ClaudeSessionCredential>, LoginError>;
+    fn current_codex_login(
+        &self,
+        host: &dyn ModelHost,
+        account_id: &str,
+        access: CredentialAccess,
+    ) -> Result<CodexSessionLogin, LoginError>;
     fn renew_claude_credentials(
         &self,
         host: &dyn ModelHost,
@@ -227,7 +241,30 @@ impl Subscriptions for Unsubscribed {
         Ok(ClaudeSessionCredential {
             env: SecretEnv::new(),
             generation: 0,
+            published_at_ms: None,
         })
+    }
+
+    fn current_claude_credential(
+        &self,
+        _host: &dyn ModelHost,
+        _account_id: &str,
+        _access: CredentialAccess,
+    ) -> Result<Option<ClaudeSessionCredential>, LoginError> {
+        Err(LoginError::Other(format!(
+            "Managed Claude accounts are unavailable: {NO_SUBSCRIPTION_SUPPORT}."
+        )))
+    }
+
+    fn current_codex_login(
+        &self,
+        _host: &dyn ModelHost,
+        _account_id: &str,
+        _access: CredentialAccess,
+    ) -> Result<CodexSessionLogin, LoginError> {
+        Err(LoginError::Other(format!(
+            "Codex subscription accounts are unavailable: {NO_SUBSCRIPTION_SUPPORT}."
+        )))
     }
 
     fn renew_claude_credentials(
@@ -372,7 +409,9 @@ pub mod testing {
         OAUTH_FIELD,
     };
     use crate::claude::tokens::ClaudeOAuth;
-    use crate::codex::tokens::{CodexAccountRef, CodexRefreshFailureKind};
+    use crate::codex::tokens::{
+        parse_codex_oauth_tokens, CodexAccountRef, CodexRefreshFailureKind,
+    };
 
     #[derive(Debug, Clone)]
     pub struct TempHomes {
@@ -406,7 +445,8 @@ pub mod testing {
         pub fn rotate(host: &dyn ModelHost, account_id: &str) -> ClaudeOAuth {
             let now = chrono::Utc::now().timestamp_millis();
             let (version, current) =
-                Self::sealed(host, account_id).expect("read a sealed Claude credential");
+                sealed_claude_login(host, account_id, CredentialAccess::PromptAllowed)
+                    .expect("read a sealed Claude credential");
             let next = current.rotated(
                 &format!("at-{}", current.generation() + 1),
                 None,
@@ -430,35 +470,81 @@ pub mod testing {
             host.credentials_published();
             next
         }
+    }
 
-        fn sealed(
-            host: &dyn ModelHost,
-            account_id: &str,
-        ) -> Result<(Expected, ClaudeOAuth), String> {
-            let metadata = host.store().metadata()?.ok_or("no provider accounts")?;
-            let account = metadata
-                .accounts
-                .iter()
-                .find(|account| account.id == account_id)
-                .ok_or("no such account")?;
-            let ProviderAuth::ClaudeProfile { oauth: Some(slot) } = &account.auth else {
-                return Err("not signed in".to_string());
-            };
-            let (version, fields) = host
-                .account_secrets()
-                .ok_or("no secret store")?
-                .read_slot(
-                    slot,
-                    &[OAUTH_FIELD],
-                    ApiProvider::Anthropic.as_str(),
-                    account_id,
-                    "test rotation",
-                )
-                .map_err(|error| error.to_string())?
-                .ok_or("the slot is missing")?;
-            let sealed = fields.get(OAUTH_FIELD).ok_or("the slot has no login")?;
-            Ok((version, ClaudeOAuth::parse(sealed.expose())?))
-        }
+    fn sealed_login(
+        host: &dyn ModelHost,
+        provider: ApiProvider,
+        account_id: &str,
+        access: CredentialAccess,
+    ) -> Result<(Expected, String), LoginError> {
+        let metadata = host.store().metadata().map_err(LoginError::Unavailable)?;
+        let slot = metadata
+            .iter()
+            .flat_map(|metadata| &metadata.accounts)
+            .find(|account| account.id == account_id && account.api_provider == provider)
+            .and_then(|account| match &account.auth {
+                ProviderAuth::ClaudeProfile { oauth } => oauth.as_ref(),
+                ProviderAuth::OAuthToken { value } => Some(value),
+                _ => None,
+            })
+            .ok_or_else(|| format!("{account_id} is no longer a connected subscription"))?;
+        let (version, fields) = host
+            .account_secrets()
+            .ok_or_else(|| LoginError::Unavailable("no secret store".to_string()))?
+            .read_slot_with_access(
+                slot,
+                &[OAUTH_FIELD],
+                provider.as_str(),
+                account_id,
+                "test session",
+                access,
+            )?
+            .ok_or_else(|| "the slot is missing".to_string())?;
+        let sealed = fields
+            .get(OAUTH_FIELD)
+            .ok_or_else(|| "the slot has no login".to_string())?;
+        Ok((version, sealed.expose().to_string()))
+    }
+
+    fn sealed_claude_login(
+        host: &dyn ModelHost,
+        account_id: &str,
+        access: CredentialAccess,
+    ) -> Result<(Expected, ClaudeOAuth), LoginError> {
+        let (version, json) = sealed_login(host, ApiProvider::Anthropic, account_id, access)?;
+        let oauth = ClaudeOAuth::parse(&json)?;
+        host.register_secret(
+            ApiProvider::Anthropic.as_str(),
+            &format!("{account_id}/access"),
+            oauth.access_token(),
+        );
+        Ok((version, oauth))
+    }
+
+    fn sealed_claude_credential(
+        host: &dyn ModelHost,
+        account_id: &str,
+        access: CredentialAccess,
+    ) -> Result<Option<ClaudeSessionCredential>, LoginError> {
+        let (_, oauth) = sealed_claude_login(host, account_id, access)?;
+        Ok(Some(ClaudeSessionCredential::for_push(&oauth)))
+    }
+
+    fn sealed_codex_login(
+        host: &dyn ModelHost,
+        account_id: &str,
+        access: CredentialAccess,
+    ) -> Result<CodexSessionLogin, LoginError> {
+        let (version, json) = sealed_login(host, ApiProvider::OpenAI, account_id, access)?;
+        let slot = ProviderSlotVersion {
+            slot_ref: version.slot_ref,
+            generation: version.generation,
+        };
+        Ok(CodexSessionLogin::new(
+            slot,
+            &parse_codex_oauth_tokens(&json)?,
+        )?)
     }
 
     impl Subscriptions for RotatingClaude {
@@ -497,6 +583,24 @@ pub mod testing {
             )))
         }
 
+        fn current_claude_credential(
+            &self,
+            host: &dyn ModelHost,
+            account_id: &str,
+            access: CredentialAccess,
+        ) -> Result<Option<ClaudeSessionCredential>, LoginError> {
+            sealed_claude_credential(host, account_id, access)
+        }
+
+        fn current_codex_login(
+            &self,
+            host: &dyn ModelHost,
+            account_id: &str,
+            access: CredentialAccess,
+        ) -> Result<CodexSessionLogin, LoginError> {
+            Unsubscribed.current_codex_login(host, account_id, access)
+        }
+
         fn renew_claude_credentials(
             &self,
             host: &dyn ModelHost,
@@ -522,7 +626,8 @@ pub mod testing {
             account_id: &str,
             generation: u64,
         ) -> Result<ClaudeSessionCredential, String> {
-            let (_, current) = Self::sealed(host, account_id)?;
+            let (_, current) =
+                sealed_claude_login(host, account_id, CredentialAccess::PromptAllowed)?;
             let current = if current.generation() == generation {
                 Self::rotate(host, account_id)
             } else {
@@ -673,6 +778,24 @@ pub mod testing {
             access: CredentialAccess,
         ) -> Result<ClaudeSessionCredential, LoginError> {
             Unsubscribed.claude_session_credential(host, account_id, access)
+        }
+
+        fn current_claude_credential(
+            &self,
+            host: &dyn ModelHost,
+            account_id: &str,
+            access: CredentialAccess,
+        ) -> Result<Option<ClaudeSessionCredential>, LoginError> {
+            Unsubscribed.current_claude_credential(host, account_id, access)
+        }
+
+        fn current_codex_login(
+            &self,
+            host: &dyn ModelHost,
+            account_id: &str,
+            access: CredentialAccess,
+        ) -> Result<CodexSessionLogin, LoginError> {
+            sealed_codex_login(host, account_id, access)
         }
 
         fn renew_claude_credentials(
@@ -981,7 +1104,26 @@ pub mod testing {
             Ok(ClaudeSessionCredential {
                 env: SecretEnv::new().with("CLAUDE_CONFIG_DIR", home.to_string_lossy()),
                 generation: 0,
+                published_at_ms: None,
             })
+        }
+
+        fn current_claude_credential(
+            &self,
+            host: &dyn ModelHost,
+            account_id: &str,
+            access: CredentialAccess,
+        ) -> Result<Option<ClaudeSessionCredential>, LoginError> {
+            sealed_claude_credential(host, account_id, access)
+        }
+
+        fn current_codex_login(
+            &self,
+            host: &dyn ModelHost,
+            account_id: &str,
+            access: CredentialAccess,
+        ) -> Result<CodexSessionLogin, LoginError> {
+            sealed_codex_login(host, account_id, access)
         }
 
         fn renew_claude_credentials(

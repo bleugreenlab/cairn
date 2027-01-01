@@ -149,15 +149,7 @@ mod tests {
 
     use cairn_platform::services::process::{ProcessSpawner, RealProcessSpawner};
 
-    use std::collections::BTreeMap;
-
-    use cairn_common::security::{BrokeredSecret, SecretId};
-
-    use crate::accounts::{
-        AccountInfo, AccountSecrets, AccountSource, ApiProvider, CredentialAccess, CredentialStore,
-        CredentialStoreHandle, Expected, Locator, LoginError, Provenance, ProviderAccount,
-        ProviderAuth, RoutedProvider, SecretRef, SlotMeta, SlotValue, StoreError, Unavailable,
-    };
+    use crate::accounts::{AccountInfo, CredentialAccess, CredentialStoreHandle, RoutedProvider};
     use crate::codex::tokens::{CodexRefreshRequest, CodexSessionLogin};
     use crate::subscription::testing::{codex_slot, RenewingCodex};
     use crate::subscription::{SignInOutcome, SignInRecordError, SignInTarget};
@@ -166,16 +158,12 @@ mod tests {
         store: CredentialStoreHandle,
         spawner: RealProcessSpawner,
         secrets: Mutex<Vec<String>>,
-        account_secrets: Option<Arc<dyn AccountSecrets>>,
         _root: tempfile::TempDir,
     }
 
     impl ModelHost for Host {
         fn store(&self) -> &CredentialStoreHandle {
             &self.store
-        }
-        fn account_secrets(&self) -> Option<Arc<dyn AccountSecrets>> {
-            self.account_secrets.clone()
         }
         fn process_spawner(&self) -> &dyn ProcessSpawner {
             &self.spawner
@@ -231,7 +219,6 @@ mod tests {
             store: CredentialStoreHandle::new(root.path().to_path_buf(), None),
             spawner: RealProcessSpawner,
             secrets: Mutex::default(),
-            account_secrets: None,
             _root: root,
         }
     }
@@ -515,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_session_adopts_a_renewal_whose_refresh_token_did_not_rotate() {
+    fn a_waiting_session_adopts_the_renewal_another_session_asked_for() {
         let host = host();
         let stored = Mutex::new(login(1, 1, "at-1"));
         let spends = std::sync::atomic::AtomicUsize::new(0);
@@ -590,177 +577,6 @@ mod tests {
             Err(CodexRefreshFailure::unrecoverable(None, "spent elsewhere")),
         );
         assert_eq!(kept, "at-newer");
-    }
-
-    #[test]
-    fn a_renewed_token_still_being_saved_is_adopted_under_the_version_asked_about() {
-        let host = host();
-        let auth = session_auth(&host);
-
-        refresh_session_tokens(&host, &auth, |_| Ok(login(1, 1, "at-unsaved"))).unwrap();
-        assert_eq!(access_token(&auth), "at-unsaved");
-
-        refresh_session_tokens(&host, &auth, |request| {
-            assert_eq!(request.slot, codex_slot(1, 1));
-            Ok(login(1, 2, "at-saved"))
-        })
-        .unwrap();
-        assert_eq!(access_token(&auth), "at-saved");
-    }
-
-    fn signed_in(host: &Host) {
-        let metadata = CredentialStore {
-            user_id: "user".to_string(),
-            accounts: vec![ProviderAccount {
-                id: "acct-cairn".to_string(),
-                label: "ChatGPT".to_string(),
-                api_provider: ApiProvider::OpenAI,
-                source: AccountSource::Configured,
-                auth: ProviderAuth::OAuthToken {
-                    value: codex_slot(1, 4).slot_ref,
-                },
-                project_id: None,
-                sort_order: 0,
-                created_at: 0,
-                last_used_at: None,
-                email: None,
-                plan: None,
-                plan_choice: None,
-                health: None,
-            }],
-            git_identities: Vec::new(),
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir: Default::default(),
-        };
-        host.store
-            .update_metadata(|| Ok(metadata.into()), |_| Ok(((), true)))
-            .unwrap();
-    }
-
-    struct SealedLogin(Result<Option<(u64, String)>, Unavailable>);
-
-    impl AccountSecrets for SealedLogin {
-        fn open_without_prompting(&self) -> Result<(), Unavailable> {
-            Ok(())
-        }
-
-        fn resolve(
-            &self,
-            _slot: &SecretRef,
-            _field: &str,
-            _provider: &str,
-            _account_id: &str,
-            _purpose: &str,
-        ) -> Result<Option<BrokeredSecret>, Unavailable> {
-            panic!("a session reads its login and version together")
-        }
-        fn put(
-            &self,
-            _provider: &str,
-            _locator: Locator,
-            _label: String,
-            _value: SlotValue,
-            _provenance: Provenance,
-        ) -> Result<SlotMeta, StoreError> {
-            panic!("a session never writes a slot")
-        }
-        fn read_slot(
-            &self,
-            slot: &SecretRef,
-            fields: &[&str],
-            _provider: &str,
-            account_id: &str,
-            _purpose: &str,
-        ) -> Result<Option<crate::accounts::AccountSlotSnapshot>, Unavailable> {
-            assert_eq!(
-                (slot, account_id),
-                (&codex_slot(1, 4).slot_ref, "acct-cairn")
-            );
-            Ok(self.0.clone()?.map(|(generation, json)| {
-                let value = BrokeredSecret::registered(json, SecretId::new("sealed-login"));
-                (
-                    Expected {
-                        slot_ref: slot.clone(),
-                        generation,
-                    },
-                    BTreeMap::from([(fields[0].to_string(), value)]),
-                )
-            }))
-        }
-        fn ready_to_replace(
-            &self,
-            _locator: &Locator,
-            _expected: &Expected,
-        ) -> Result<bool, StoreError> {
-            panic!("a session never writes a slot")
-        }
-        fn put_if(
-            &self,
-            _provider: &str,
-            _locator: Locator,
-            _label: String,
-            _value: SlotValue,
-            _provenance: Provenance,
-            _expected: &Expected,
-        ) -> Result<Option<SlotMeta>, StoreError> {
-            panic!("a session never writes a slot")
-        }
-        fn remove_if(&self, _locator: &Locator, _expected: &Expected) -> Result<bool, StoreError> {
-            panic!("a session never writes a slot")
-        }
-    }
-
-    #[test]
-    fn a_session_opens_on_the_sealed_login_and_the_version_read_with_it() {
-        let sealed = json!({"tokens": {
-            "id_token": "id-1",
-            "access_token": "at-1",
-            "refresh_token": "rt-1",
-            "account_id": "chatgpt-1",
-        }});
-        let mut host = host();
-        host.account_secrets = Some(Arc::new(SealedLogin(Ok(Some((4, sealed.to_string()))))));
-        signed_in(&host);
-
-        let state =
-            CodexAuthState::open(&host, "acct-cairn", CredentialAccess::PromptAllowed).unwrap();
-
-        assert_eq!(state.login().access_token, "at-1");
-        assert_eq!(state.login().chatgpt_account_id, "chatgpt-1");
-        assert_eq!(
-            state.refresh_request(),
-            CodexRefreshRequest {
-                cairn_account_id: "acct-cairn".to_string(),
-                slot: codex_slot(1, 4),
-            }
-        );
-        let registered = host.secrets.lock().unwrap();
-        for token in ["id-1", "at-1", "rt-1"] {
-            assert!(registered.iter().any(|secret| secret == token), "{token}");
-        }
-    }
-
-    #[test]
-    fn an_unavailable_store_is_not_reported_as_a_missing_account() {
-        let mut host = host();
-        host.account_secrets = Some(Arc::new(SealedLogin(Err(Unavailable::new("locked")))));
-        let error = |account| {
-            CodexAuthState::open(&host, account, CredentialAccess::PromptAllowed)
-                .err()
-                .unwrap()
-        };
-        let not_connected = |error: LoginError| matches!(error, LoginError::Other(reason) if reason.contains("no longer a connected"));
-        assert!(not_connected(error("acct-cairn")));
-
-        signed_in(&host);
-
-        let unavailable = error("acct-cairn");
-        assert!(
-            matches!(&unavailable, LoginError::Unavailable(reason) if reason.contains("locked")),
-            "{unavailable:?}"
-        );
-        assert!(not_connected(error("acct-other")));
     }
 
     fn access_token_expiring_in(secs_from_now: i64) -> String {
@@ -891,29 +707,5 @@ mod tests {
 
         renew_for_launch(&host, &closed, &auth, CredentialAccess::PromptAllowed)
             .expect("a person's launch goes ahead on the tokens it holds");
-    }
-
-    #[test]
-    fn a_session_opened_without_prompting_never_uses_the_prompting_read() {
-        let mut host = host();
-        host.account_secrets = Some(Arc::new(SealedLogin(Ok(None))));
-        signed_in(&host);
-        let opened = |access| {
-            CodexAuthState::open(&host, "acct-cairn", access)
-                .err()
-                .unwrap()
-        };
-
-        assert!(matches!(
-            opened(CredentialAccess::NoPrompt),
-            LoginError::Unavailable(_)
-        ));
-        assert!(
-            matches!(
-                opened(CredentialAccess::PromptAllowed),
-                LoginError::Other(_)
-            ),
-            "only the prompting read reaches the empty slot"
-        );
     }
 }

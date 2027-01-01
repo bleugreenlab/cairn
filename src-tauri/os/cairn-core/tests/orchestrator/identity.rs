@@ -95,6 +95,26 @@ impl cairn_models::subscription::Subscriptions for Generations {
     > {
         Unsubscribed.claude_session_credential(host, id, access)
     }
+    fn current_claude_credential(
+        &self,
+        host: &dyn ModelHost,
+        id: &str,
+        access: cairn_core::credentials::CredentialAccess,
+    ) -> Result<
+        Option<cairn_models::subscription::ClaudeSessionCredential>,
+        cairn_core::credentials::LoginError,
+    > {
+        Unsubscribed.current_claude_credential(host, id, access)
+    }
+    fn current_codex_login(
+        &self,
+        host: &dyn ModelHost,
+        id: &str,
+        access: cairn_core::credentials::CredentialAccess,
+    ) -> Result<cairn_models::codex::tokens::CodexSessionLogin, cairn_core::credentials::LoginError>
+    {
+        Unsubscribed.current_codex_login(host, id, access)
+    }
     fn renew_claude_credentials(
         &self,
         host: &dyn ModelHost,

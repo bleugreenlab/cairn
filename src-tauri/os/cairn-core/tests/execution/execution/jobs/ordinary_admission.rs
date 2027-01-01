@@ -7671,6 +7671,8 @@ pub(super) mod tests {
         cairn_core::security::secret_store::open_for_test();
         let (mut orch, _, _) = keyless_lifecycle_fixture(name).await;
         orch.startup_readiness = cairn_core::internal::orchestrator::StartupReadiness::pending();
+        orch.subscriptions =
+            Arc::new(cairn_models::subscription::testing::RenewingCodex::default());
         orch.db
             .local
             .execute_script(

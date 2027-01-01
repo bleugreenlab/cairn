@@ -5,9 +5,11 @@ use std::time::Instant;
 use cairn_platform::services::process::{ProcessSpawner, RealProcessSpawner};
 
 use crate::accounts::{
-    AccountInfo, AccountSecrets, AccountSource, CredentialStore, CredentialStoreHandle, Provenance,
-    ProviderAccount, ProviderMetadata, RoutedProvider, SecretRef, Via,
+    AccountInfo, AccountSecrets, AccountSource, ApiProvider, CredentialStore,
+    CredentialStoreHandle, Provenance, ProviderAccount, ProviderAuth, ProviderMetadata,
+    RoutedProvider, SecretRef, Via, OAUTH_FIELD,
 };
+use crate::claude::tokens::ClaudeOAuth;
 use crate::interface::session::{SessionControl, SessionInput};
 use crate::subscription::testing::RotatingClaude;
 use crate::subscription::{SignInOutcome, SignInRecordError, SignInTarget};
@@ -120,7 +122,7 @@ impl ModelHost for Host {
         Err("no CLI in this test".into())
     }
     fn credentials_published(&self) {
-        self.feeds.published(self);
+        self.feeds.published(self, Arc::new(rotating(&[])));
     }
     fn register_secret(&self, _provider: &str, _key: &str, value: &str) {
         self.registered.lock().unwrap().push(value.to_string());
@@ -319,10 +321,11 @@ fn a_401_on_a_superseded_generation_is_answered_without_renewing() {
     assert_eq!(pushed(&pushes), vec![(2, "at-2".to_string())]);
     assert_eq!(registration.feed().pushed(), 2);
     assert_eq!(
-        sealed_login(&host, ACCOUNT, CredentialAccess::NoPrompt)
+        rotating(&[])
+            .current_claude_credential(&host, ACCOUNT, CredentialAccess::NoPrompt)
             .unwrap()
             .unwrap()
-            .generation(),
+            .generation,
         2,
         "nothing was spent"
     );
@@ -358,14 +361,14 @@ fn an_unavailable_broker_pushes_nothing_until_it_answers_again() {
 
     host.broker().set_unavailable(true);
     host.feeds
-        .reconcile(&host, None, CredentialAccess::NoPrompt);
+        .reconcile(&host, &rotating(&[]), None, CredentialAccess::NoPrompt);
     host.feeds.rejected(&host, &rotating(&[]), "run-locked");
     assert!(pushed(&pushes).is_empty());
     assert_eq!(registration.feed().pushed(), 1);
 
     host.broker().set_unavailable(false);
     host.feeds
-        .reconcile(&host, None, CredentialAccess::NoPrompt);
+        .reconcile(&host, &rotating(&[]), None, CredentialAccess::NoPrompt);
     assert_eq!(pushed(&pushes), vec![(2, "at-2".to_string())]);
 }
 
@@ -381,12 +384,16 @@ fn a_missing_slot_or_store_pushes_nothing_and_leaves_other_accounts_fed() {
         broker: None,
         ..host.clone()
     };
-    host.feeds
-        .reconcile(&without_store, None, CredentialAccess::NoPrompt);
+    host.feeds.reconcile(
+        &without_store,
+        &rotating(&[]),
+        None,
+        CredentialAccess::NoPrompt,
+    );
     assert!(pushed(&other).is_empty());
 
     host.feeds
-        .reconcile(&host, None, CredentialAccess::NoPrompt);
+        .reconcile(&host, &rotating(&[]), None, CredentialAccess::NoPrompt);
     assert!(pushed(&missing).is_empty());
     assert_eq!(pushed(&other), vec![(2, "at-2".to_string())]);
 }
@@ -441,7 +448,7 @@ fn sweeps_and_publications_on_a_locked_broker_ask_nobody_and_catch_up_when_it_op
 
     for _ in 0..3 {
         host.feeds.sweep(&host, &rotating(&[]));
-        host.feeds.published(&host);
+        host.feeds.published(&host, Arc::new(rotating(&[])));
     }
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(host.broker().prompts(), 0);

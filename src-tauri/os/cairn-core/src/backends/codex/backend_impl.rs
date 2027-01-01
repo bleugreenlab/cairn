@@ -200,7 +200,8 @@ fn open_oauth_state(
     let CodexAuth::ManagedLogin { account_id } = auth else {
         return Ok(None);
     };
-    CodexAuthState::open(orch, account_id, access).map(|state| Some(Arc::new(Mutex::new(state))))
+    CodexAuthState::open(orch, orch.subscriptions(), account_id, access)
+        .map(|state| Some(Arc::new(Mutex::new(state))))
 }
 
 fn refused_login(
