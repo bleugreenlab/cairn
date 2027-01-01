@@ -61,7 +61,7 @@ impl Spending {
     }
 }
 
-fn record_path(home: &Path, scope: &str) -> PathBuf {
+pub fn record_path(home: &Path, scope: &str) -> PathBuf {
     let name = hex::encode(Sha256::digest(scope.as_bytes()));
     home.join(UNSAVED_RENEWALS_DIR).join(format!("{name}.json"))
 }
@@ -93,9 +93,11 @@ pub fn begin(lease: &CredentialLease, login: &str) -> std::io::Result<Spending> 
 }
 
 pub fn is_recorded(lease: &CredentialLease) -> bool {
-    record_path(lease.home(), lease.scope())
-        .symlink_metadata()
-        .is_ok()
+    is_recorded_for(lease.home(), lease.scope())
+}
+
+pub fn is_recorded_for(home: &Path, scope: &str) -> bool {
+    record_path(home, scope).symlink_metadata().is_ok()
 }
 
 pub fn clear(lease: &CredentialLease) -> std::io::Result<()> {
@@ -135,6 +137,18 @@ pub fn outstanding(home: &Path) -> Result<Vec<Outstanding>, String> {
         });
     }
     Ok(found)
+}
+
+pub fn refuse_outstanding(home: &Path) -> Result<(), String> {
+    let unsaved = outstanding(home)?;
+    if unsaved.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<_> = unsaved.iter().map(ToString::to_string).collect();
+    Err(format!(
+        "A renewed sign-in may not have been saved for: {}",
+        names.join(", ")
+    ))
 }
 
 #[cfg(all(test, any(unix, windows)))]

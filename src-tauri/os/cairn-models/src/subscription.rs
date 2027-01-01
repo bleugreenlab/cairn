@@ -126,6 +126,9 @@ pub trait Subscriptions: Send + Sync {
         host: &dyn ModelHost,
         access: CredentialAccess,
     ) -> Vec<String>;
+    // WHY: nothing is returned, because the record that stays in the home is what says a login is
+    // still in doubt.
+    fn retry_unsaved_renewals(&self, _host: &dyn ModelHost) {}
     fn claude_credential_rejected(
         &self,
         host: &dyn ModelHost,
@@ -422,6 +425,7 @@ pub mod testing {
         probes: Arc<Mutex<Vec<CredentialAccess>>>,
         reset_outcome: Arc<Mutex<Option<String>>>,
         resets_spent: Arc<Mutex<Vec<String>>>,
+        renewals_retried: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     type ScriptedUsage = (ProviderUsageSnapshot, Option<String>);
@@ -948,7 +952,13 @@ pub mod testing {
                 probes: Arc::default(),
                 reset_outcome: Arc::default(),
                 resets_spent: Arc::default(),
+                renewals_retried: Arc::default(),
             }
+        }
+
+        pub fn renewals_retried(&self) -> usize {
+            self.renewals_retried
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
 
         pub fn script_reset(&self, outcome: &str) {
@@ -1064,6 +1074,11 @@ pub mod testing {
     }
 
     impl Subscriptions for TempHomes {
+        fn retry_unsaved_renewals(&self, _host: &dyn ModelHost) {
+            self.renewals_retried
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
         fn claude_home(&self, _host: &dyn ModelHost, account_id: &str) -> Option<PathBuf> {
             Some(self.home(account_id))
         }

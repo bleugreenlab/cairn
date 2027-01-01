@@ -189,35 +189,35 @@ impl Relocation {
 }
 
 // WHY: one ordinary renewal settles the doubt. Either a new token is saved, or the provider refuses the
-// old one and the login has to be made again. What is still in doubt afterwards is returned by name.
-pub async fn retry_unsaved_renewals() -> Result<Vec<String>, String> {
+// old one and the login has to be made again. What is still in doubt afterwards is returned.
+pub async fn retry_unsaved_renewals() -> Result<Vec<unsaved_renewal::Outstanding>, String> {
     let home = secret_store::home()?;
-    let doubtful: Vec<String> = unsaved_renewal::outstanding(&home)?
-        .into_iter()
-        .filter_map(|unsaved| match unsaved {
-            unsaved_renewal::Outstanding::Login(renewal) => Some(renewal.scope),
-            unsaved_renewal::Outstanding::Unreadable { .. } => None,
-        })
-        .collect();
-    if doubtful.is_empty() {
+    if unsaved_renewal::outstanding(&home)?.is_empty() {
         return Ok(Vec::new());
     }
+    let recorded_in = home.clone();
     let keys = off_the_runtime(move || {
-        let mut logins = logins()?;
-        Ok(doubtful
-            .iter()
-            .filter_map(|scope| logins.remove(scope))
-            .filter_map(|login| key_of(&login).ok())
+        Ok(logins()?
+            .into_iter()
+            .filter(|(scope, _)| unsaved_renewal::is_recorded_for(&recorded_in, scope))
+            .filter_map(|(_, login)| key_of(&login).ok())
             .collect::<Vec<_>>())
     })
     .await?;
     for key in keys {
         super::store::renew_now(&key).await;
     }
-    Ok(unsaved_renewal::outstanding(&home)?
-        .iter()
-        .map(ToString::to_string)
-        .collect())
+    unsaved_renewal::outstanding(&home)
+}
+
+pub(crate) async fn login_scopes() -> Result<Vec<(String, String)>, String> {
+    off_the_runtime(|| {
+        Ok(logins()?
+            .into_iter()
+            .map(|(scope, login)| (scope, login_name(&login)))
+            .collect())
+    })
+    .await
 }
 
 pub fn drain_renewals(wait: Duration) -> Result<(), String> {
@@ -229,13 +229,5 @@ pub fn drain_renewals(wait: Duration) -> Result<(), String> {
     for locator in logins()?.values() {
         drop(LoginLease::at(locator, wait)?);
     }
-    let unsaved = unsaved_renewal::outstanding(&home)?;
-    if unsaved.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<_> = unsaved.iter().map(ToString::to_string).collect();
-    Err(format!(
-        "A renewed sign-in may not have been saved for: {}",
-        names.join(", ")
-    ))
+    unsaved_renewal::refuse_outstanding(&home)
 }

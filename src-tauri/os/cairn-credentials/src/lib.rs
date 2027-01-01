@@ -8,8 +8,8 @@ pub mod sign_in;
 pub mod store;
 
 pub use cairn_secret_store::{
-    lease, CredentialAccess, Expected, Locator, Provenance, SecretRef, SlotKind, SlotMeta,
-    SlotState, SlotValue, StoreError, Unavailable, Via,
+    lease, unsaved_renewal, CredentialAccess, Expected, Locator, Provenance, SecretRef, SlotKind,
+    SlotMeta, SlotState, SlotValue, StoreError, Unavailable, Via,
 };
 
 pub use account_secrets::{
@@ -365,6 +365,15 @@ pub fn account_lease_scope(provider: ApiProvider, account_id: &str) -> String {
         ApiProvider::OpenAI => format!("openai-oauth-{account_id}"),
         _ => format!("provider-account-{account_id}"),
     }
+}
+
+pub fn login_name<S>(account: &ProviderAccount<S>) -> String {
+    let product = match account.api_provider {
+        ApiProvider::Anthropic => "Claude",
+        ApiProvider::OpenAI => "Codex",
+        other => other.as_str(),
+    };
+    format!("{product} account {}", account.label)
 }
 
 // WHY: held for the whole of a Codex sign-in's save, because a new account has no lease of its own yet.

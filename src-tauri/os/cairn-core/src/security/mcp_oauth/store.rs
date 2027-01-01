@@ -1460,6 +1460,7 @@ mod tests {
         save(&ours, &lost.login()).unwrap();
         drop(LoginLease::of(&ours).unwrap().begin_spend().unwrap());
         let still = retry_unsaved_renewals().await.unwrap();
+        let still: Vec<_> = still.iter().map(ToString::to_string).collect();
         assert_eq!(still, ["linear (project p-1)"]);
     }
 

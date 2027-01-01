@@ -1,5 +1,9 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use cairn_common::installation_move::{ordinary_start_refusal, ExportChoices};
-use cairn_models::accounts::ProviderAuth;
+use cairn_models::accounts::{account_lease_scope, login_name, ProviderAuth};
+use cairn_secret_store::unsaved_renewal::{record_path, Outstanding};
 use serde::Serialize;
 
 use super::export::blocking;
@@ -7,7 +11,7 @@ use super::BuildIdentity;
 use crate::backup::migrate::{self, PreflightRequest, Severity};
 use crate::orchestrator::Orchestrator;
 use crate::security::local_verification::operator_scope;
-use crate::security::mcp_oauth::retry_unsaved_renewals;
+use crate::security::mcp_oauth::{login_lease::login_scopes, retry_unsaved_renewals};
 use crate::security::secret_store;
 use crate::security::security_key_acts::{active_mac_key, now_ms};
 
@@ -69,8 +73,67 @@ pub(super) fn refuse_open_sign_ins(orch: &Orchestrator) -> Result<(), String> {
     }
 }
 
+// WHY: the provider logins go first, because the MCP retry then lists every record that is left.
+async fn retry_recorded_renewals(orch: &Orchestrator) -> Result<Vec<String>, String> {
+    let held = orch.clone();
+    blocking(move || {
+        held.subscriptions().retry_unsaved_renewals(&held);
+        Ok(())
+    })
+    .await?;
+    let left = retry_unsaved_renewals().await?;
+    if left.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = record_owners(orch).await?;
+    let home = secret_store::home()?;
+    let mut logins = Vec::new();
+    let mut refusals = Vec::new();
+    for unsaved in left {
+        let path = match &unsaved {
+            Outstanding::Login(renewal) => record_path(&home, &renewal.scope),
+            Outstanding::Unreadable { path, .. } => path.clone(),
+        };
+        match owners.get(&path) {
+            Some(name) => logins.push(name.as_str()),
+            None => refusals.push(format!(
+                "The record of a sign-in's last renewal is left over from a sign-in that Cairn no longer has. Delete this file, then check again: {}",
+                path.display()
+            )),
+        }
+    }
+    if !logins.is_empty() {
+        refusals.push(format!(
+            "The last renewal of these sign-ins may not have been saved. Sign in to them again, or remove them: {}",
+            logins.join(", ")
+        ));
+    }
+    Ok(refusals)
+}
+
+// WHY: a record's file is named after its login, so its owner is known even when it cannot be read. A
+// working sign-in is no evidence: its refresh token may be spent while its access token still works.
+async fn record_owners(orch: &Orchestrator) -> Result<HashMap<PathBuf, String>, String> {
+    let home = secret_store::home()?;
+    let accounts = orch
+        .provider_metadata()?
+        .map(|metadata| metadata.store.accounts)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|account| {
+            let scope = account_lease_scope(account.api_provider, &account.id);
+            (scope, login_name(&account))
+        });
+    Ok(login_scopes()
+        .await?
+        .into_iter()
+        .chain(accounts)
+        .map(|(scope, name)| (record_path(&home, &scope), name))
+        .collect())
+}
+
 // WHY: this changes nothing about the installation, so it can run as often as the operator likes. Its
-// one network call is an ordinary renewal of a login whose last renewal may not have been saved.
+// only network calls are ordinary renewals of logins whose last renewal may not have been saved.
 pub async fn check(
     orch: &Orchestrator,
     choices: &ExportChoices,
@@ -107,13 +170,7 @@ pub async fn check(
 
     let left = secret_store::credentials_left()?;
     refusals.extend(refuse_open_sign_ins(orch).err());
-    let unsaved = retry_unsaved_renewals().await?;
-    if !unsaved.is_empty() {
-        refusals.push(format!(
-            "The last renewal of these sign-ins may not have been saved. Sign in to them again: {}",
-            unsaved.join(", ")
-        ));
-    }
+    refusals.extend(retry_recorded_renewals(orch).await?);
 
     let db = &orch.db.local;
     let scope = operator_scope(orch)?;
@@ -174,6 +231,62 @@ pub async fn check(
 mod tests {
     use super::*;
     use crate::backup::migrate::MoveSize;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_logins_are_retried_and_every_record_left_is_named() {
+        use cairn_models::accounts::ApiProvider;
+        use cairn_models::subscription::testing::TempHomes;
+        use cairn_secret_store::{lease::acquire_credential_lease, unsaved_renewal};
+
+        secret_store::open_for_test();
+        let homes = TempHomes::new(tempfile::tempdir().unwrap().keep());
+        let (orch, _) = crate::operator_requests::testing::capturing_fixture_with_model_tools(
+            std::sync::Arc::new(homes.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(retry_recorded_renewals(&orch).await, Ok(Vec::new()));
+        assert_eq!(homes.renewals_retried(), 1);
+
+        let account = orch
+            .add_account(
+                ApiProvider::Anthropic,
+                "Work".into(),
+                ProviderAuth::ClaudeProfile { oauth: None },
+                None,
+            )
+            .unwrap();
+        let home = secret_store::home().unwrap();
+        let record = |scope: &str| {
+            let lease = acquire_credential_lease(&home, scope, std::time::Duration::ZERO).unwrap();
+            drop(unsaved_renewal::begin(&lease, "recorded").unwrap());
+            record_path(&home, scope)
+        };
+        let owned = record(&account_lease_scope(ApiProvider::Anthropic, &account.id));
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(&owned, "{").unwrap();
+            }
+            let refusals = retry_recorded_renewals(&orch).await.unwrap();
+            assert_eq!(refusals.len(), 1, "{refusals:?}");
+            assert!(
+                refusals[0].ends_with("or remove them: Claude account Work"),
+                "{refusals:?}"
+            );
+        }
+        std::fs::remove_file(&owned).unwrap();
+
+        let orphan = record("claude-oauth-gone");
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(&orphan, "{").unwrap();
+            }
+            let refusals = retry_recorded_renewals(&orch).await.unwrap();
+            assert_eq!(refusals.len(), 1, "{refusals:?}");
+            assert!(refusals[0].contains("Delete this file"), "{refusals:?}");
+            assert!(refusals[0].ends_with(&orphan.display().to_string()));
+        }
+    }
 
     #[test]
     fn a_copy_needs_the_database_twice_only_where_it_cannot_be_cloned() {
