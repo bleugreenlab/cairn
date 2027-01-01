@@ -617,6 +617,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_web_refusal_reason_is_recorded() {
+        use super::super::outbound::Refusal;
+
+        let config = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(config.path().join("refusals.db"))
+            .await
+            .unwrap();
+        let mut lost = Vec::new();
+        for (id, refusal) in (1..).zip(Refusal::ALL) {
+            let mut timing = SearchTiming::starting_at(Instant::now());
+            timing.web.status = Some("refused");
+            timing.web.refusal = Some(refusal.name());
+            let search = SearchRecord {
+                id,
+                created_at: 1,
+                scope_kind: "project",
+                mode: Mode::Lexical,
+                timing,
+                total_ms: 1,
+                hits: 0,
+                run_id: None,
+                project_id: None,
+                scope_uri: "cairn://p/a".to_string(),
+                query: "quill".to_string(),
+                filters: String::new(),
+                results: Vec::new(),
+                section: Vec::new(),
+                tree: None,
+            };
+            if let Err(error) = insert(&db, search).await {
+                lost.push(format!("{}: {error}", refusal.name()));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+        let stored = db
+            .query_all(
+                "SELECT web_refusal FROM search_reads ORDER BY id",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        let names: Vec<_> = Refusal::ALL.iter().map(|refusal| refusal.name()).collect();
+        assert_eq!(stored, names);
+    }
+
+    #[tokio::test]
     async fn the_earliest_open_stands_whichever_write_lands_first() {
         let config = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(config.path().join("opens.db"))

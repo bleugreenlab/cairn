@@ -8,44 +8,44 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::run_context::lookup_run_routed;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Refusal {
-    Principal,
-    Setting,
-    ProjectConfigUnavailable,
-    Scope,
-    Filter,
-    LocalFlag,
-    Scrubber,
-    Address,
-    Path,
-    Id,
-    Hash,
-    IssueRef,
-    Email,
-    Identifier,
+macro_rules! refusals {
+    ($($variant:ident => $name:literal,)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum Refusal {
+            $($variant,)+
+        }
+
+        impl Refusal {
+            #[cfg(test)]
+            pub(super) const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            pub(super) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
+}
+
+refusals! {
+    Principal => "principal",
+    Setting => "setting",
+    ProjectConfigUnavailable => "project_config_unavailable",
+    Scope => "scope",
+    Filter => "filter",
+    LocalFlag => "local_flag",
+    Scrubber => "scrubber",
+    Address => "address",
+    Path => "path",
+    Id => "id",
+    Hash => "hash",
+    IssueRef => "issue_ref",
+    Email => "email",
+    Identifier => "identifier",
 }
 
 impl Refusal {
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Principal => "principal",
-            Self::Setting => "setting",
-            Self::ProjectConfigUnavailable => "project_config_unavailable",
-            Self::Scope => "scope",
-            Self::Filter => "filter",
-            Self::LocalFlag => "local_flag",
-            Self::Scrubber => "scrubber",
-            Self::Address => "address",
-            Self::Path => "path",
-            Self::Id => "id",
-            Self::Hash => "hash",
-            Self::IssueRef => "issue_ref",
-            Self::Email => "email",
-            Self::Identifier => "identifier",
-        }
-    }
-
     pub(super) fn hint(self) -> Option<&'static str> {
         Some(match self {
             Self::Principal | Self::Setting | Self::Scope | Self::Filter | Self::LocalFlag => {

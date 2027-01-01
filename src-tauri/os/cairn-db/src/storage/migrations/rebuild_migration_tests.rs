@@ -497,6 +497,110 @@ async fn operator_act_migration_preserves_ceremony_receipts() {
     );
 }
 
+async fn search_read_values(db: &LocalDb) -> Vec<(String, Option<String>)> {
+    let columns = db
+        .query_all("PRAGMA table_info(search_reads)", (), |row| row.text(1))
+        .await
+        .unwrap();
+    let mut values = Vec::new();
+    for column in columns {
+        let value = text(
+            db,
+            &format!(
+                "SELECT CAST({column} AS TEXT) FROM search_reads
+                 WHERE id = 1 AND {column} IS NOT NULL"
+            ),
+        )
+        .await;
+        values.push((column, value));
+    }
+    values
+}
+
+#[tokio::test]
+async fn search_refusal_reasons_rebuild_keeps_searches_and_their_outbound_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = LocalDb::open_unsynced_for_test(temp.path().join("search-reads.turso.db"))
+        .await
+        .unwrap();
+    let name = "search_refusal_reasons";
+    let before: Vec<_> = TURSO_MIGRATIONS
+        .iter()
+        .take_while(|migration| migration.name() != name)
+        .copied()
+        .collect();
+    let target = *TURSO_MIGRATIONS
+        .iter()
+        .find(|migration| migration.name() == name)
+        .expect("search_refusal_reasons is in the private lineage");
+    MigrationRunner::new(before).run(&db).await.unwrap();
+    db.execute_script(
+        "INSERT INTO search_reads(id, created_at, scope_kind, mode, lexical_ms, embed_wait_ms,
+               embed_ms, vector_load_ms, scan_ms, resolve_ms, fuse_ms, total_ms, cold,
+               background_in_flight, decline, hits, caller, run_id, job_id, project_id, scope_uri,
+               query, query_key, filters, stored, rereads, last_reread_at, query_vector,
+               vector_model, vector_dims, web, web_refusal, web_hits, web_ms, redirected_from,
+               carrier, batch_size, revision, matched_files, scope_ms, section_ms)
+             VALUES (1, 102, 'project', 'lexical', 105, 106, 107, 108, 109, 110, 111, 112, 1, 0,
+               'decline', 116, 'caller', 'run', 'job', 'project-id', 'scope-uri', 'query', 'key',
+               'filters', 125, 126, 127, x'766563', 'model', 130, 'refused', 'length', 133, 134,
+               'redirect', 'search', 137, 'revision', 139, 140, 141);
+             INSERT INTO outbound_calls(id, created_at, principal, initiation, slot, provider,
+               credential_ref, outcome, duration_ms, search_read_id)
+             VALUES (7, 1, 'p', 'explicit', 'web-search', 'fixture', 'api-key', 'ok', 1, 1);",
+    )
+    .await
+    .unwrap();
+    let insert = |id: i64, reason: &str| {
+        format!(
+            "INSERT INTO search_reads(id, created_at, scope_kind, mode, total_ms, cold,
+               background_in_flight, hits, web, web_refusal)
+             VALUES ({id}, 1, 'project', 'lexical', 1, 0, 0, 0, 'refused', '{reason}');"
+        )
+    };
+    let original = search_read_values(&db).await;
+    for (column, value) in &original {
+        assert!(value.is_some(), "the fixture sets {column}");
+    }
+    assert!(db
+        .execute_script(insert(2, "project_config_unavailable"))
+        .await
+        .is_err());
+
+    MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+
+    assert_eq!(search_read_values(&db).await, original);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT search_read_id FROM outbound_calls WHERE id = 7"
+        )
+        .await,
+        1
+    );
+    db.execute_script(insert(2, "project_config_unavailable"))
+        .await
+        .unwrap();
+    assert!(db.execute_script(insert(3, "bogus")).await.is_err());
+    for index in [
+        "idx_search_reads_created",
+        "idx_search_reads_job",
+        "idx_search_reads_project",
+    ] {
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = '{index}'"
+                )
+            )
+            .await,
+            1,
+            "{index} exists"
+        );
+    }
+}
+
 #[tokio::test]
 async fn operator_messages_rebuild_keeps_every_outbound_row() {
     let temp = tempfile::tempdir().unwrap();
