@@ -17,7 +17,7 @@ impl PrivateFile {
     // key it belongs to or one environment's sweep deletes the other's live write.
     fn staged_prefix(&self) -> Option<String> {
         let name = self.path.file_name()?.to_string_lossy();
-        Some(format!(".{name}."))
+        Some(cairn_common::private_file::staged_prefix(&name))
     }
 
     pub fn path(&self) -> &Path {

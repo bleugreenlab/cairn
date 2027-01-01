@@ -160,13 +160,22 @@ pub fn keep_or_replace_secret(
     Ok((secret, origin))
 }
 
+// WHY: the sandbox protects a credential file's staged copies by this prefix, so whatever stages one beside itself must name it this way.
+pub fn staged_prefix(file_name: &str) -> String {
+    format!(".{file_name}.")
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("private");
-    path.with_file_name(format!(".{name}.tmp.{}.{}", std::process::id(), sequence))
+    path.with_file_name(format!(
+        "{}tmp.{}.{sequence}",
+        staged_prefix(name),
+        std::process::id()
+    ))
 }
 
 #[cfg(test)]

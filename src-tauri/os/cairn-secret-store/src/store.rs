@@ -22,6 +22,7 @@ use crate::restore::{
 };
 use crate::seal::{Dek, Keys};
 use cairn_common::auth::SECRET_STORE_FILE;
+use cairn_common::private_file::staged_prefix;
 
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -938,7 +939,7 @@ pub(crate) fn stage_store(home: &Path, bytes: &[u8]) -> Result<tempfile::NamedTe
     std::fs::create_dir_all(home)
         .map_err(|error| format!("cannot create {}: {error}", home.display()))?;
     let mut staged = tempfile::Builder::new()
-        .prefix(".secrets.sealed.")
+        .prefix(&staged_prefix(SECRET_STORE_FILE))
         .suffix(".tmp")
         .tempfile_in(home)
         .map_err(|error| format!("cannot stage the store: {error}"))?;

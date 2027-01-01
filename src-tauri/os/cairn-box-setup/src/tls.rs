@@ -304,6 +304,85 @@ mod tests {
         }
     }
 
+    fn any_server() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>
+    {
+        let provider = provider();
+        rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(VerifyPeer {
+                provider,
+                pins: None,
+            }))
+    }
+
+    fn presenting(key: &Identity) -> rustls::ClientConfig {
+        any_server()
+            .with_client_auth_cert(vec![key.certificate.clone()], key.private_key.clone_key())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_peer_without_a_certificate_or_the_right_protocol_name_is_sent_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let orchestrator = identity();
+        let mut no_certificate = any_server().with_no_client_auth();
+        no_certificate.alpn_protocols = vec![ALPN.to_vec()];
+        let no_name = presenting(&orchestrator);
+        let mut other_name = presenting(&orchestrator);
+        other_name.alpn_protocols = vec![b"h2".to_vec()];
+        for config in [no_certificate, no_name, other_name] {
+            let endpoint = stick_box(&orchestrator);
+            let (io, box_io) = tokio::io::duplex(4096);
+            let peer = async {
+                let mut received = Vec::new();
+                let connected = tokio_rustls::TlsConnector::from(Arc::new(config))
+                    .connect(ServerName::try_from("box-setup.invalid").unwrap(), io)
+                    .await;
+                if let Ok(mut stream) = connected {
+                    let _ = stream.write_all(&[2, 1]).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.read_to_end(&mut received).await;
+                }
+                received
+            };
+            let (received, accepted) = tokio::join!(peer, endpoint.accept(box_io));
+            assert!(received.is_empty());
+            assert!(accepted.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_connection_never_resumes_the_first_or_sends_early_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let box_key = identity();
+        let orchestrator = identity();
+        let mut config = presenting(&orchestrator);
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        config.enable_early_data = true;
+        let config = Arc::new(config);
+        for _ in 0..2 {
+            let (io, box_io) = tokio::io::duplex(4096);
+            let connector = tokio_rustls::TlsConnector::from(config.clone());
+            let (client, server) = tokio::join!(
+                connector.connect(ServerName::try_from("box-setup.invalid").unwrap(), io),
+                accept(box_io, &box_key, vec![orchestrator.fingerprint()])
+            );
+            let (mut client, mut server) = (client.unwrap(), server.unwrap());
+            server.write_all(b"x").await.unwrap();
+            server.flush().await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'x');
+            let connection = client.get_ref().1;
+            assert!(connection.handshake_kind().is_some());
+            assert_ne!(
+                connection.handshake_kind(),
+                Some(rustls::HandshakeKind::Resumed)
+            );
+            assert!(!connection.is_early_data_accepted());
+        }
+    }
+
     #[tokio::test]
     async fn no_setup_transport_without_hybrid_tls_13() {
         let box_key = identity();

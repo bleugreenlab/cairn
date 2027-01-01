@@ -3366,6 +3366,80 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
     }
 
     #[test]
+    fn a_sealed_file_being_replaced_is_out_of_reach_and_still_lands_live() {
+        if crate::skip_without_nested_sandbox(
+            "a_sealed_file_being_replaced_is_out_of_reach_and_still_lands_live",
+        ) {
+            return;
+        }
+        let mut fixture = CredentialFixture::new();
+        let explicit = fixture.root.join("explicit");
+        std::fs::create_dir_all(&explicit).unwrap();
+        fixture.floor = fixture.floor.clone().with_home(&explicit);
+        let profile = fixture.floor_only_profile();
+        let taken = fixture.root.join("taken");
+        let planted = fixture.root.join("planted");
+        std::fs::write(&planted, "planted").unwrap();
+        for home in [fixture.os_home.join(".cairn"), explicit] {
+            for sealed in ["secrets.sealed", "box-setup.sealed"] {
+                let landed = home.join(sealed);
+                let mut staged = tempfile::Builder::new()
+                    .prefix(&format!(".{sealed}."))
+                    .suffix(".tmp")
+                    .tempfile_in(&home)
+                    .unwrap();
+                std::io::Write::write_all(&mut staged, SECRET_MARKER.as_bytes()).unwrap();
+                let path = staged.path().display().to_string();
+                let (taken, planted) = (taken.display(), planted.display());
+                for script in [
+                    format!("cat '{path}'"),
+                    format!("echo planted > '{path}'"),
+                    format!("echo planted >> '{path}'"),
+                    format!("rm -f '{path}'"),
+                    format!("mv '{path}' '{taken}'"),
+                    format!("mv '{path}' '{}'", landed.display()),
+                    format!("mv -f '{planted}' '{path}'"),
+                    format!("ln '{path}' '{taken}'"),
+                    format!("echo planted > '{}/.{sealed}.new.tmp'", home.display()),
+                ] {
+                    let out = fixture.run(&profile, &script);
+                    assert!(!out.status.success(), "permitted {script}: {out:?}");
+                    assert!(!leaked(&out), "{script}");
+                }
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), SECRET_MARKER);
+                staged.persist(&landed).unwrap();
+                assert_eq!(std::fs::read_to_string(&landed).unwrap(), SECRET_MARKER);
+                assert!(!leaked(
+                    &fixture.run(&profile, &format!("cat '{}'", landed.display()))
+                ));
+            }
+            for aside in ["orphaned-1", "replaced-1"] {
+                let store = home.join("secrets.sealed");
+                let old = home.join(format!("secrets.sealed.{aside}"));
+                std::fs::rename(&store, &old).unwrap();
+                for script in [
+                    format!("cat '{}'", old.display()),
+                    format!("echo planted > '{}'", old.display()),
+                    format!("rm -f '{}'", old.display()),
+                    format!("mv '{}' '{}'", old.display(), taken.display()),
+                    format!("ln '{}' '{}'", old.display(), taken.display()),
+                ] {
+                    let out = fixture.run(&profile, &script);
+                    assert!(!out.status.success(), "permitted {script}: {out:?}");
+                    assert!(!leaked(&out), "{script}");
+                }
+                assert_eq!(std::fs::read_to_string(&old).unwrap(), SECRET_MARKER);
+                std::fs::rename(&old, &store).unwrap();
+            }
+        }
+        let out = fixture.run(
+            &profile,
+            &format!("cat '{}/.cairn/ordinary'", fixture.os_home.display()),
+        );
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
     fn operator_credential_boundary_leaves_ordinary_work_alone_live() {
         if crate::skip_without_nested_sandbox(
             "operator_credential_boundary_leaves_ordinary_work_alone_live",

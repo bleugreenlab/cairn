@@ -5,14 +5,16 @@ use cairn_box_setup::act::SetupAct;
 use cairn_box_setup::{Fingerprint, PairingError, StickToken, RESUME_IDLE};
 use cairn_common::operator_act::{Audience, Challenge, OperatorActType};
 use cairn_common::security_key::RP_ID;
-use cairn_db::storage::box_setups::{self, BoxSetup, ClosedReason, SetupState};
+use cairn_db::storage::box_setups::{
+    self, BoxSetup, ChallengeFor, ClosedReason, DoesNotFit, SetupState,
+};
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, CeremonyContext, CeremonyId, CeremonyState,
 };
 use cairn_db::storage::security_keys::SecurityKeyScope;
 use cairn_db::storage::LocalDb;
 use cairn_secret_store::box_setup_custody::{
-    BoxSetupCustody, Custody, CustodyError, Ended, TokenDigest,
+    BoxSetupCustody, Custody, CustodyError, Ended, Moment, TokenDigest,
 };
 
 use crate::grant::{
@@ -51,6 +53,8 @@ pub enum HostError {
     OtherBoxTried,
     #[error("The approval does not match this box setup")]
     ApprovalMismatch,
+    #[error("This cannot be recorded for the box setup: {0}")]
+    DoesNotFit(#[from] DoesNotFit),
     #[error("Erasing may have started, so this setup can no longer be cancelled")]
     TooLate,
     #[error(transparent)]
@@ -68,6 +72,18 @@ impl From<CustodyError> for HostError {
 
 pub(crate) fn record(error: impl std::fmt::Display) -> HostError {
     HostError::Record(error.to_string())
+}
+
+pub(crate) fn approved_act(row: &BoxSetup) -> Option<SetupAct> {
+    serde_json::from_str(row.act_json.as_deref()?).ok()
+}
+
+fn kind(act: &SetupAct) -> ChallengeFor {
+    if act.is_install() {
+        ChallengeFor::Install
+    } else {
+        ChallengeFor::Join
+    }
 }
 
 // WHY: no Debug, because it carries the token.
@@ -95,6 +111,26 @@ pub struct Status {
     pub another_box_tried_the_stick: bool,
     pub stick_removed_when_asked: bool,
     pub expires_at_ms: i64,
+}
+
+impl Status {
+    pub fn warning(&self) -> Option<&'static str> {
+        if !self.another_box_tried_the_stick {
+            return None;
+        }
+        Some(match self.state {
+            SetupState::Waiting | SetupState::Paired | SetupState::Approved => {
+                "Another machine tried this setup stick. Make a new stick before you go on."
+            }
+            SetupState::Proceeding
+            | SetupState::Installed
+            | SetupState::Ticketed
+            | SetupState::Joined
+            | SetupState::Closed => {
+                "Another machine tried this setup stick. If the machine that joined is not the one you set up, remove it."
+            }
+        })
+    }
 }
 
 pub(crate) struct Inner {
@@ -182,8 +218,8 @@ impl Host {
         })
     }
 
-    pub(crate) fn now_ms(&self) -> i64 {
-        self.inner.custody.now_ms()
+    pub(crate) fn now(&self) -> Result<Moment, HostError> {
+        Ok(self.inner.custody.now()?)
     }
 
     pub(crate) async fn custody<T: Send + 'static>(
@@ -257,13 +293,10 @@ impl Host {
     }
 
     pub async fn current(&self, id: &str) -> Result<BoxSetup, HostError> {
-        Ok(self.current_and_activity(id).await?.0)
+        Ok(self.current_and_idle(id).await?.0)
     }
 
-    pub(crate) async fn current_and_activity(
-        &self,
-        id: &str,
-    ) -> Result<(BoxSetup, i64), HostError> {
+    pub(crate) async fn current_and_idle(&self, id: &str) -> Result<(BoxSetup, u64), HostError> {
         loop {
             let setup = id.to_owned();
             let held = self.custody(move |tx| Ok(tx.get(&setup).cloned())).await?;
@@ -286,43 +319,45 @@ impl Host {
                     None => serde_json::from_str::<BoxSetup>(&held.change)
                         .ok()
                         .filter(|latest| latest.id == row.id && latest.revision == held.revision())
-                        .map(|latest| (latest, held.active_at_ms()))
+                        .map(|latest| (latest, held.active()))
                         .ok_or(ClosedReason::RecordMismatch),
                 },
             };
             let checked = match latest {
                 Err(reason) => Err(reason),
                 Ok((latest, _)) if row.revision.checked_add(1) == revision => {
-                    let caught_up = box_setups::advance(&self.inner.db, &latest)
-                        .await
-                        .map_err(record)?;
-                    if caught_up || self.stored(id).await? != row {
-                        continue;
+                    match box_setups::advance(&self.inner.db, &latest).await {
+                        Ok(true) => continue,
+                        Ok(false) if self.stored(id).await? != row => continue,
+                        Ok(false) => Err(ClosedReason::RecordMismatch),
+                        Err(error) if error.is_constraint() => Err(ClosedReason::ChangeRefused),
+                        Err(error) => return Err(record(error)),
                     }
-                    Err(ClosedReason::RecordMismatch)
                 }
-                Ok((latest, active_at_ms)) if latest == row => Ok(active_at_ms),
+                Ok((latest, active)) if latest == row => Ok(active),
                 Ok(_) => Err(ClosedReason::RecordMismatch),
             };
-            let active_at_ms = match checked {
-                Ok(active_at_ms) => active_at_ms,
+            let active = match checked {
+                Ok(active) => active,
                 Err(reason) => match self.discard(&row, revision, reason).await? {
                     Some(closed) => return Err(closed),
                     None => continue,
                 },
             };
-            let idle = self.now_ms() - active_at_ms;
-            let ended = if idle < 0 {
-                Some(ClosedReason::ClockWentBack)
-            } else if row.box_pin.is_some() && i128::from(idle) >= RESUME_IDLE.as_millis() as i128 {
-                Some(ClosedReason::Idle)
-            } else {
-                None
+            let idle = self
+                .now()?
+                .since(active)
+                .and_then(|idle| u64::try_from(idle).ok());
+            let reason = match idle {
+                None => ClosedReason::ClockWentBack,
+                Some(idle)
+                    if row.box_pin.is_some() && u128::from(idle) >= RESUME_IDLE.as_millis() =>
+                {
+                    ClosedReason::Idle
+                }
+                Some(idle) => return Ok((row, idle)),
             };
-            let Some(reason) = ended else {
-                return Ok((row, active_at_ms));
-            };
-            let unchanged = move |held: &Custody| held.active_at_ms() == active_at_ms;
+            let unchanged = move |held: &Custody| held.active() == active;
             match self.close_if(&row, unchanged, reason).await {
                 Ok(closed) => return Err(closed),
                 Err(HostError::Custody(CustodyError::Stale)) => continue,
@@ -373,8 +408,10 @@ impl Host {
         let mut next = row.clone();
         edit(&mut next);
         next.revision = expected + 1;
+        next.check()?;
         let change = serde_json::to_string(&next).map_err(record)?;
         let host = self.clone();
+        let before = row.clone();
         tokio::spawn(async move {
             let (id, paired) = (next.id.clone(), next.box_pin.is_some());
             let over = matches!(next.state, SetupState::Closed | SetupState::Joined);
@@ -393,9 +430,15 @@ impl Host {
             .await?;
             #[cfg(test)]
             pause(&host.inner.between_writes).await;
-            let advanced = box_setups::advance(&host.inner.db, &next)
-                .await
-                .map_err(record)?;
+            let advanced = match box_setups::advance(&host.inner.db, &next).await {
+                Err(error) if error.is_constraint() => {
+                    let refused = host
+                        .discard(&before, Some(next.revision), ClosedReason::ChangeRefused)
+                        .await?;
+                    return Err(refused.unwrap_or_else(|| record(error)));
+                }
+                advanced => advanced.map_err(record)?,
+            };
             if !advanced {
                 let stored = host.stored(&next.id).await?;
                 if stored.state == SetupState::Closed && next.state != SetupState::Closed {
@@ -447,7 +490,7 @@ impl Host {
         if !(1..=2).contains(&orchestrator_pins.len()) {
             return Err(HostError::Pairing(PairingError::Protocol));
         }
-        let now = self.now_ms();
+        let now = self.now()?.wall_ms;
         let stick_id = CeremonyId::mint().as_str().replace("skc_", "stk_");
         let setup = BoxSetup::new(stick_id.clone(), now, now + STICK_LIFETIME_MS);
         let token = StickToken::generate()?;
@@ -497,12 +540,37 @@ impl Host {
         if row.state != SetupState::Paired || row.removal_asked_at_ms.is_some() {
             return Err(HostError::WrongStep(row.state));
         }
-        let now = self.now_ms();
+        let now = self.now()?;
         self.change(&row, |next| {
-            next.removal_asked_at_ms = Some(now);
+            next.removal_asked_at_ms = Some(now.wall_ms);
+            next.removal_asked_boot_ms = Some(now.boot_ms);
         })
         .await?;
         Ok(())
+    }
+
+    pub async fn challenged(
+        &self,
+        link: &SessionLink,
+        kind: ChallengeFor,
+        challenge: [u8; 32],
+    ) -> Result<(), HostError> {
+        loop {
+            let row = self.current_session(link).await?;
+            if row.state != SetupState::Paired {
+                return Err(HostError::WrongStep(row.state));
+            }
+            let recorded = self
+                .change(&row, |next| {
+                    next.box_challenge = Some(challenge);
+                    next.box_challenge_for = Some(kind);
+                })
+                .await;
+            match recorded {
+                Err(HostError::Custody(CustodyError::Stale)) => {}
+                recorded => return recorded.map(drop),
+            }
+        }
     }
 
     pub async fn stick_removal_reported(&self, link: &SessionLink) -> Result<(), HostError> {
@@ -511,13 +579,14 @@ impl Host {
             if !matches!(row.state, SetupState::Paired | SetupState::Approved) {
                 return Err(HostError::WrongStep(row.state));
             }
-            let now = self.now_ms();
+            let now = self.now()?;
+            let asked = row.removal_asked_at_ms.zip(row.removal_asked_boot_ms);
             let as_asked = row.removal_seen_at_ms.is_none()
-                && row
-                    .removal_asked_at_ms
-                    .is_some_and(|asked| (0..=REMOVAL_WINDOW_MS).contains(&(now - asked)));
+                && asked
+                    .and_then(|(wall_ms, boot_ms)| now.since(Moment { wall_ms, boot_ms }))
+                    .is_some_and(|waited| waited <= REMOVAL_WINDOW_MS);
             let recorded = if as_asked {
-                self.change(&row, |next| next.removal_seen_at_ms = Some(now))
+                self.change(&row, |next| next.removal_seen_at_ms = Some(now.wall_ms))
                     .await
                     .map(drop)
             } else {
@@ -542,7 +611,6 @@ impl Host {
         row: &BoxSetup,
         act: &SetupAct,
         ceremony_id: &str,
-        opened_after_ms: Option<i64>,
     ) -> Result<bool, HostError> {
         let Some(id) = CeremonyId::parse(ceremony_id) else {
             return Ok(false);
@@ -587,18 +655,13 @@ impl Host {
         );
         Ok(ceremony.state == CeremonyState::Consumed
             && issued_for_it
-            && opened_after_ms.is_none_or(|after| ceremony.created_at_ms > after)
             && self.act_matches(row, act)
             && encoded.is_ok_and(|act| act.client_data_hash() == ceremony.client_data_hash))
     }
 
     async fn spent_act(&self, row: &BoxSetup) -> Result<(SetupAct, String), HostError> {
-        let act = row
-            .act_json
-            .as_deref()
-            .and_then(|act| serde_json::from_str::<SetupAct>(act).ok());
-        if let (Some(act), Some(ceremony)) = (act, row.ceremony_id.clone()) {
-            if self.spent(row, &act, &ceremony, None).await? {
+        if let (Some(act), Some(ceremony)) = (approved_act(row), row.ceremony_id.clone()) {
+            if self.spent(row, &act, &ceremony).await? {
                 return Ok((act, ceremony));
             }
         }
@@ -617,7 +680,10 @@ impl Host {
         if row.removal_seen_at_ms.is_none() {
             return Err(HostError::WrongStep(row.state));
         }
-        if !self.act_matches(&row, act) {
+        if !self.act_matches(&row, act)
+            || row.box_challenge != Some(act.target().box_challenge)
+            || row.box_challenge_for != Some(kind(act))
+        {
             return Err(HostError::ApprovalMismatch);
         }
         Ok(row)
@@ -628,12 +694,7 @@ impl Host {
         let replaces = approval.act.target().replaces.clone();
         if replaces.is_some() != approval.removal.is_some()
             || !self
-                .spent(
-                    &row,
-                    &approval.act,
-                    &approval.ceremony_id,
-                    row.connected_at_ms,
-                )
+                .spent(&row, &approval.act, &approval.ceremony_id)
                 .await?
         {
             return Err(HostError::ApprovalMismatch);
@@ -675,10 +736,25 @@ impl Host {
         Ok(())
     }
 
+    pub async fn join_accepted(&self, link: &SessionLink) -> Result<(), HostError> {
+        let row = self.current_session(link).await?;
+        let join = approved_act(&row).is_some_and(|act| !act.is_install());
+        if row.state != SetupState::Approved || !join || row.approval_accepted {
+            return Err(HostError::WrongStep(row.state));
+        }
+        self.change(&row, |next| next.approval_accepted = true)
+            .await?;
+        Ok(())
+    }
+
+    // WHY: a box that reconnects after finishing repeats its report, because it cannot know whether the first one arrived.
     pub async fn install_reported(&self, link: &SessionLink) -> Result<(), HostError> {
         let row = self.current_session(link).await?;
-        if row.state != SetupState::Proceeding {
-            return Err(HostError::WrongStep(row.state));
+        let install = approved_act(&row).is_some_and(|act| act.is_install());
+        match row.state {
+            SetupState::Proceeding => {}
+            SetupState::Installed | SetupState::Ticketed if install => return Ok(()),
+            state => return Err(HostError::WrongStep(state)),
         }
         self.change(&row, |next| {
             next.state = SetupState::Installed;
@@ -701,7 +777,7 @@ impl Host {
             return Err(HostError::OtherBoxTried);
         }
         let (act, approval_ceremony_id) = self.spent_act(&row).await?;
-        if row.state == SetupState::Approved && act.is_install() {
+        if row.state == SetupState::Approved && !row.approval_accepted {
             return Err(HostError::WrongStep(row.state));
         }
         let replaces = match (&act.target().replaces, &row.removal_json) {

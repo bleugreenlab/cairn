@@ -39,7 +39,25 @@ a discovery hint, not identity.
 
 The approval keys arrive once per pairing, on whichever connection from the
 pinned orchestrator first supplies them. Later keys are refused. An approval
-challenge belongs to one connection, so reconnecting requires a new approval.
+challenge belongs to one connection, so reconnecting requires a new approval,
+with the two exceptions below.
+
+## Resuming after an approval
+
+`Sequence` is the order of messages, and both ends run it. After a reconnection
+the box chooses where it starts from its own record,
+`ApprovalSession::resumed_sequence`:
+
+| The box has | It starts by |
+|---|---|
+| Verified no approval | Accepting only `Details` |
+| Verified a join approval | Accepting a ticket, or `Details` for a new approval |
+| Received its erase permit | Sending `InstallComplete` when the install is done, then accepting a ticket |
+
+A box therefore takes a ticket only for an approval it verified. It sends
+`JoinAccepted` once it has verified a join approval, and is sent no ticket
+before that. It repeats `InstallComplete`, because it cannot know whether the
+first one arrived.
 
 ## Approval and erase
 
@@ -66,6 +84,27 @@ that operation returns the one-use permit. The installer adapter supplies
 real exclusive opens and reads the local inventory without modifying it;
 the permit keeps those same handles and the verified image through the
 write. It never reopens a disk by path.
+
+## Stick removal after an approval
+
+The setup closes if the box reports stick removal after an approval, until
+proceed for an install or the ticket for a join. Nothing may follow that report.
+
+| The stick goes | The box |
+|---|---|
+| During the countdown | Cancels, then reports it on the same connection |
+| Between its ready signal and the answer | Drops the connection and erases nothing, because the orchestrator may have recorded proceed. It reports the removal first thing on its next connection |
+| After proceed | Carries on with the one permit it was given |
+
+That later report closes the setup if proceed was not recorded. The approval is
+already void by then, because reconnecting requires a new one. If proceed was
+recorded, the orchestrator refuses the report and the setup closes at the idle
+limit.
+
+`authorize_erase` returns `Cancelled` when the connection can still carry the
+report and `Unanswered` when it cannot; after `Unanswered` every read and write
+on that connection fails. `await_erase_ready` gives the orchestrator either the
+ready signal or the report.
 
 [Box setup host](../cairn-box-setup-host/README.md) is the orchestrator's side
 and says what enabling box setup takes. The label words are described in

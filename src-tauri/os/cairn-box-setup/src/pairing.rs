@@ -48,7 +48,8 @@ impl StickToken {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// WHY: no Debug, so the token's hash cannot reach a log.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Offer {
     pub setup_id: String,
     pub token_digest: [u8; 32],
@@ -119,6 +120,14 @@ pub struct Paired<S> {
     pin: LivePin,
     pub(crate) box_certificate: Option<Fingerprint>,
     pub(crate) channel: Arc<()>,
+    pub(crate) abandoned: bool,
+}
+
+fn abandoned() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the box stopped waiting for an answer on this connection",
+    )
 }
 
 impl<S> Paired<S> {
@@ -128,6 +137,7 @@ impl<S> Paired<S> {
             pin: LivePin::new(peer),
             box_certificate: None,
             channel: Arc::new(()),
+            abandoned: false,
         }
     }
 
@@ -149,6 +159,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Paired<S> {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.abandoned {
+            return Poll::Ready(Err(abandoned()));
+        }
         let before = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
         if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
@@ -164,6 +177,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Paired<S> {
         cx: &mut TaskContext<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.abandoned {
+            return Poll::Ready(Err(abandoned()));
+        }
         let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
         if matches!(result, Poll::Ready(Ok(n)) if n != 0) {
             self.pin.record_activity();
@@ -259,6 +275,7 @@ impl BoxPairing {
                 pin,
                 box_certificate: Some(self.identity.fingerprint()),
                 channel: Arc::new(()),
+                abandoned: false,
             })
         })
         .await

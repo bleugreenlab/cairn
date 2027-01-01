@@ -356,6 +356,28 @@ pub fn boot_id() -> Option<String> {
     None
 }
 
+// WHY: both clocks count time asleep and ignore changes to the wall clock. On macOS the uptime clock stops during sleep, and on Linux CLOCK_MONOTONIC does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn ms_since_boot() -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    if unsafe { libc::clock_gettime(CLOCK, now.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let now = unsafe { now.assume_init() };
+    now.tv_sec
+        .checked_mul(1000)?
+        .checked_add(now.tv_nsec / 1_000_000)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn ms_since_boot() -> Option<i64> {
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessAnchor {

@@ -7,7 +7,7 @@ use cairn_box_setup::act::*;
 use cairn_box_setup::*;
 use cairn_common::operator_act::{Audience, Challenge, OperatorActType};
 use cairn_common::security_key::RP_ID;
-use cairn_db::storage::box_setups::{self, BoxSetup, ClosedReason, SetupState};
+use cairn_db::storage::box_setups::{self, BoxSetup, ChallengeFor, ClosedReason, SetupState};
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, CeremonyContext, CeremonyId, CeremonyPurpose, CeremonySigner, NewCeremony,
 };
@@ -24,10 +24,12 @@ use crate::*;
 
 const START: i64 = 1_800_000_000_000;
 const HOUR: i64 = 60 * 60 * 1000;
+const GRANT: &str = "grant-sentinel-5d1c7e";
 
 struct FakeMachine {
     boot: Mutex<String>,
     now: AtomicI64,
+    since_boot: AtomicI64,
 }
 
 impl Machine for FakeMachine {
@@ -45,6 +47,10 @@ impl Machine for FakeMachine {
 
     fn now_ms(&self) -> i64 {
         self.now.load(Ordering::SeqCst)
+    }
+
+    fn ms_since_boot(&self) -> Option<i64> {
+        Some(self.since_boot.load(Ordering::SeqCst))
     }
 }
 
@@ -73,7 +79,7 @@ impl GrantIssuer for Grants {
             return Err(refusal);
         }
         self.issued.lock().unwrap().push(request);
-        Ok(Ticket::new("grant".into()))
+        Ok(Ticket::new(GRANT.into()))
     }
 }
 
@@ -143,6 +149,7 @@ impl Rig {
         let machine = Arc::new(FakeMachine {
             boot: Mutex::new("boot-1".into()),
             now: AtomicI64::new(START),
+            since_boot: AtomicI64::new(24 * HOUR),
         });
         let grants = Arc::new(Grants::default());
         let host = host(&home, &key, &machine, grants.clone()).await;
@@ -163,10 +170,15 @@ impl Rig {
 
     fn reboot(&self) {
         *self.machine.boot.lock().unwrap() = "boot-2".into();
+        self.machine.since_boot.store(0, Ordering::SeqCst);
     }
 
+    // WHY: a negative step is someone setting the clock, which does not move the time since boot.
     fn advance(&self, by: i64) {
         self.machine.now.fetch_add(by, Ordering::SeqCst);
+        self.machine
+            .since_boot
+            .fetch_add(by.max(0), Ordering::SeqCst);
     }
 
     async fn db(&self) -> LocalDb {
@@ -239,13 +251,25 @@ impl Rig {
         self.host.stored(id).await.unwrap()
     }
 
-    async fn target(&self, id: &str) -> Target {
+    async fn link(&self, id: &str) -> SessionLink {
+        SessionLink {
+            setup_id: id.into(),
+            connection: self.row(id).await.connection,
+        }
+    }
+
+    async fn target(&self, id: &str, kind: ChallengeFor) -> Target {
+        let challenge = [self.row(id).await.revision as u8; 32];
+        self.host
+            .challenged(&self.link(id).await, kind, challenge)
+            .await
+            .unwrap();
         Target {
             setup_id: id.into(),
             box_name: "halo2".into(),
             role: Role::Worker,
             box_pin: self.row(id).await.box_pin.unwrap(),
-            box_challenge: [7; 32],
+            box_challenge: challenge,
             route: Route::Tested,
             replaces: None,
         }
@@ -253,7 +277,7 @@ impl Rig {
 
     async fn install(&self, id: &str) -> SetupAct {
         SetupAct::Install {
-            target: self.target(id).await,
+            target: self.target(id, ChallengeFor::Install).await,
             image_channel: "stable".into(),
             image_version: "2027.1.0".into(),
             image_architecture: "amd64".into(),
@@ -273,7 +297,7 @@ impl Rig {
         SetupAct::Join {
             target: Target {
                 replaces: replaces.map(str::to_owned),
-                ..self.target(id).await
+                ..self.target(id, ChallengeFor::Join).await
             },
             reported_image_version: "2027.1.0".into(),
             reported_image_digest: [8; 32],
@@ -350,6 +374,9 @@ impl Rig {
     async fn approve(&self, id: &str, act: &SetupAct) {
         let approval = self.ceremony(act, true).await;
         self.host.approved(id, approval).await.unwrap();
+        if !act.is_install() {
+            self.host.join_accepted(&self.link(id).await).await.unwrap();
+        }
     }
 }
 
@@ -575,7 +602,7 @@ async fn a_stick_that_cannot_be_written_goes_all_the_way_to_a_ticket() {
     rig.host.record_proceed(&session.link).await.unwrap();
     rig.host.install_reported(&session.link).await.unwrap();
     let ticket = rig.host.ticket(&session.link).await.unwrap();
-    assert_eq!(ticket.grant(), "grant");
+    assert_eq!(ticket.grant(), GRANT);
     rig.host.joined(id).await.unwrap();
     assert_eq!(rig.row(id).await.state, SetupState::Joined);
     assert!(rig.host.current(id).await.is_err());
@@ -627,6 +654,7 @@ async fn a_reconnected_box_must_be_approved_again_if_it_was_never_told_to_procee
             rig.host.approved(&id, old).await,
             Err(HostError::ApprovalMismatch)
         ));
+        let act = rig.join(&id, None).await;
         rig.approve(&id, &act).await;
         rig.host.ticket(&session.link).await.unwrap();
         rig.advance(2 * HOUR);
@@ -711,6 +739,11 @@ async fn a_join_gets_its_ticket_without_an_erase_step_and_a_refused_removal_give
         rig.host.record_proceed(&session.link).await,
         Err(HostError::WrongStep(SetupState::Approved))
     ));
+    assert!(matches!(
+        rig.host.ticket(&session.link).await,
+        Err(HostError::WrongStep(SetupState::Approved))
+    ));
+    rig.host.join_accepted(&session.link).await.unwrap();
     *rig.grants.refuse.lock().unwrap() = Some(GrantRefused::RemovalRefused("busy".into()));
     assert!(matches!(
         rig.host.ticket(&session.link).await,
@@ -782,8 +815,8 @@ async fn a_reader_paused_between_its_two_reads_leaves_a_changed_setup_open() {
 async fn a_database_one_revision_behind_never_makes_an_unspent_approval_count() {
     let rig = Rig::new().await;
     let (id, _endpoint, session) = rig.ready().await;
-    let before = rig.row(&id).await;
     let act = rig.install(&id).await;
+    let before = rig.row(&id).await;
     let approval = rig.ceremony(&act, true).await;
     let ceremony = approval.ceremony_id.clone();
     rig.host.approved(&id, approval).await.unwrap();
@@ -981,6 +1014,466 @@ async fn a_relay_between_the_host_and_the_box_carries_only_ciphertext() {
     }
 }
 
+fn details_message(id: &str) -> wire::ToBox {
+    wire::ToBox::Details {
+        installation_id: "installation-1".into(),
+        setup_id: id.into(),
+        approval_keys: Vec::new(),
+        endpoints: Vec::new(),
+    }
+}
+
+fn ticket_message() -> wire::ToBox {
+    wire::ToBox::Ticket {
+        executor_id: "exec-new".into(),
+        grant: wire::SecretText::new("grant".into()),
+        endpoints: Vec::new(),
+        orchestrator_pins: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_clock_set_back_during_a_reconnection_does_not_revive_an_old_approval() {
+    let rig = Rig::new().await;
+    let (id, endpoint, _) = rig.ready().await;
+    let act = rig.join(&id, None).await;
+    let old = rig.ceremony(&act, true).await;
+    rig.advance(1000);
+    let (hold, reached, go_on) = pause();
+    *rig.host.inner.between_reads.lock().unwrap() = Some(hold);
+    let (resumed, ()) = tokio::join!(rig.resume(&id, &endpoint), async {
+        reached.await.unwrap();
+        rig.advance(-1000);
+        go_on.send(()).unwrap();
+    });
+    let link = resumed.unwrap().link;
+    let mismatch = |result: Result<(), HostError>| {
+        assert!(matches!(result, Err(HostError::ApprovalMismatch)));
+    };
+    mismatch(rig.host.approved(&id, old.clone()).await);
+
+    rig.host
+        .challenged(&link, ChallengeFor::Join, [200; 32])
+        .await
+        .unwrap();
+    mismatch(rig.host.approved(&id, old).await);
+    let naming = |challenge| {
+        let mut act = act.clone();
+        if let SetupAct::Join { target, .. } = &mut act {
+            target.box_challenge = challenge;
+        }
+        act
+    };
+    let never_sent = rig.ceremony(&naming([201; 32]), true).await;
+    mismatch(rig.host.approved(&id, never_sent).await);
+    let fresh = rig.ceremony(&naming([200; 32]), true).await;
+    rig.host
+        .challenged(&link, ChallengeFor::Install, [200; 32])
+        .await
+        .unwrap();
+    mismatch(rig.host.approved(&id, fresh.clone()).await);
+    rig.host
+        .challenged(&link, ChallengeFor::Join, [200; 32])
+        .await
+        .unwrap();
+    rig.host.approved(&id, fresh).await.unwrap();
+    assert!(matches!(
+        rig.host
+            .challenged(&link, ChallengeFor::Join, [202; 32])
+            .await,
+        Err(HostError::WrongStep(SetupState::Approved))
+    ));
+}
+
+#[tokio::test]
+async fn a_saved_change_the_row_can_never_hold_closes_the_setup() {
+    let rig = Rig::new().await;
+    let (id, _endpoint, _) = rig.ready().await;
+    let mut next = rig.row(&id).await;
+    let expected = next.revision;
+    next.revision += 1;
+    next.executor_id = Some("x".repeat(201));
+    let change = serde_json::to_string(&next).unwrap();
+    let setup = id.clone();
+    rig.host
+        .custody(move |tx| tx.advance(&setup, expected, change, |_| Ok(())))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rig.host.cancel(&id).await,
+        Err(HostError::NotOpen(Some(ClosedReason::ChangeRefused)))
+    ));
+    let status = rig.host.status(&id).await.unwrap();
+    assert_eq!(status.closed_reason, Some(ClosedReason::ChangeRefused));
+}
+
+#[tokio::test]
+async fn setting_the_clock_back_does_not_lengthen_the_wait_for_stick_removal() {
+    let rig = Rig::new().await;
+    let (id, _endpoint, session) = rig.paired().await;
+    rig.host.ask_for_stick_removal(&id).await.unwrap();
+    rig.advance(50_000);
+    rig.advance(-40_000);
+    rig.advance(30_000);
+    assert!(matches!(
+        rig.host.stick_removal_reported(&session.link).await,
+        Err(HostError::NotOpen(Some(ClosedReason::RemovalMismatch)))
+    ));
+}
+
+#[tokio::test]
+async fn a_host_stopped_between_the_two_writes_of_a_step_finishes_that_step() {
+    for (step, left) in [
+        ("approve", SetupState::Approved),
+        ("proceed", SetupState::Proceeding),
+        ("ticket", SetupState::Ticketed),
+        ("cancel", SetupState::Closed),
+    ] {
+        let mut rig = Rig::new().await;
+        let (id, _endpoint, session) = rig.ready().await;
+        let act = if step == "ticket" {
+            rig.join(&id, None).await
+        } else {
+            rig.install(&id).await
+        };
+        let approval = rig.ceremony(&act, true).await;
+        if step != "approve" {
+            rig.approve(&id, &act).await;
+        }
+        let before = rig.row(&id).await;
+        let (hold, reached, go_on) = pause();
+        *rig.host.inner.between_writes.lock().unwrap() = Some(hold);
+        let (stopped, link, setup) = (rig.host.clone(), session.link.clone(), id.clone());
+        let running = async move {
+            let _ = match step {
+                "approve" => stopped.approved(&setup, approval).await,
+                "proceed" => stopped.record_proceed(&link).await,
+                "ticket" => stopped.ticket(&link).await.map(drop),
+                _ => stopped.cancel(&setup).await,
+            };
+        };
+        tokio::join!(running, async {
+            reached.await.unwrap();
+            assert_eq!(rig.row(&id).await, before, "{step}");
+            rig.restart().await;
+            match rig.host.current(&id).await {
+                Ok(row) => assert_eq!(row.state, left, "{step}"),
+                Err(HostError::NotOpen(Some(ClosedReason::Cancelled))) => {
+                    assert_eq!(step, "cancel");
+                }
+                Err(error) => panic!("{step}: {error}"),
+            }
+            drop(go_on);
+        });
+        assert_eq!(rig.row(&id).await.state, left, "{step}");
+    }
+}
+
+#[tokio::test]
+async fn a_database_that_fails_for_a_while_loses_no_change() {
+    let rig = Rig::new().await;
+    let (id, _endpoint, _) = rig.ready().await;
+    let act = rig.install(&id).await;
+    let approval = rig.ceremony(&act, true).await;
+    let db = rig.db().await;
+    let (hold, reached, go_on) = pause();
+    *rig.host.inner.between_writes.lock().unwrap() = Some(hold);
+    let (approved, ()) = tokio::join!(rig.host.approved(&id, approval), async {
+        reached.await.unwrap();
+        db.execute("ALTER TABLE box_setups RENAME TO box_setups_away", ())
+            .await
+            .unwrap();
+        go_on.send(()).unwrap();
+    });
+    assert!(matches!(approved, Err(HostError::Record(_))));
+    assert!(matches!(
+        rig.host.cancel(&id).await,
+        Err(HostError::Record(_))
+    ));
+    db.execute("ALTER TABLE box_setups_away RENAME TO box_setups", ())
+        .await
+        .unwrap();
+    let row = rig.host.current(&id).await.unwrap();
+    assert_eq!(row.state, SetupState::Approved);
+    rig.host.cancel(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_old_database_and_a_copied_sealed_file_put_back_together_pair_nothing() {
+    let rig = Rig::new().await;
+    let seed = rig.stick().await;
+    let id = &seed.setup_id;
+    let old = rig.row(id).await;
+    let sealed = rig.home.join("box-setup.sealed");
+    let saved = rig.home.join("saved");
+    std::fs::copy(&sealed, &saved).unwrap();
+    rig.host.cancel(id).await.unwrap();
+
+    let db = rig.db().await;
+    db.execute("DELETE FROM box_setups", ()).await.unwrap();
+    box_setups::insert(&db, &old).await.unwrap();
+    std::fs::rename(&saved, &sealed).unwrap();
+    let endpoint = rig.boot_box(id, *seed.token.as_bytes());
+    assert!(matches!(
+        rig.pair(id, &endpoint).await,
+        Err(HostError::NotOpen(Some(ClosedReason::CustodyLost)))
+    ));
+}
+
+#[tokio::test]
+async fn two_boxes_racing_for_one_stick_end_with_one_pin() {
+    let rig = Rig::new().await;
+    let seed = rig.stick().await;
+    let id = &seed.setup_id;
+    let token = *seed.token.as_bytes();
+    let (box_a, box_b) = (rig.boot_box(id, token), rig.boot_box(id, token));
+    let second_host = host(&rig.home, &rig.key, &rig.machine, rig.grants.clone()).await;
+    let ((left_a, right_a), (left_b, right_b)) = (duplex(4096), duplex(4096));
+    let (a, b, _, _) = tokio::join!(
+        rig.host.pair(id, left_a, &rig.orchestrator),
+        second_host.pair(id, left_b, &rig.orchestrator),
+        box_a.accept(right_a),
+        box_b.accept(right_b)
+    );
+    let (won, lost) = match (a, b) {
+        (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+        _ => panic!("exactly one box pairs"),
+    };
+    assert!(matches!(lost, HostError::StickUsed), "{lost}");
+    let row = rig.host.current(id).await.unwrap();
+    assert_eq!(row.box_pin, Some(won.paired.pin().peer));
+    assert!(row.other_box_tried);
+}
+
+#[tokio::test]
+async fn a_second_box_after_ticketing_is_reported_and_the_approved_box_still_gets_its_ticket() {
+    for refusal in [
+        GrantRefused::Unavailable("stopped".into()),
+        GrantRefused::RemovalRefused("busy".into()),
+    ] {
+        let rig = Rig::new().await;
+        let seed = rig.stick().await;
+        let id = &seed.setup_id;
+        let token = *seed.token.as_bytes();
+        let endpoint = rig.boot_box(id, token);
+        let session = rig.pair(id, &endpoint).await.unwrap();
+        rig.host.ask_for_stick_removal(id).await.unwrap();
+        rig.host
+            .stick_removal_reported(&session.link)
+            .await
+            .unwrap();
+        let act = rig.join(id, None).await;
+        rig.approve(id, &act).await;
+        *rig.grants.refuse.lock().unwrap() = Some(refusal.clone());
+        assert!(rig.host.ticket(&session.link).await.is_err());
+        *rig.grants.refuse.lock().unwrap() = None;
+        assert_eq!(rig.host.status(id).await.unwrap().warning(), None);
+        assert!(matches!(
+            rig.pair(id, &rig.boot_box(id, token)).await,
+            Err(HostError::StickUsed)
+        ));
+        let warning = rig.host.status(id).await.unwrap().warning().unwrap();
+        let session = rig.resume(id, &endpoint).await.unwrap();
+        let ticket = rig.host.ticket(&session.link).await;
+        if matches!(refusal, GrantRefused::RemovalRefused(_)) {
+            assert!(warning.contains("new stick"));
+            assert!(matches!(ticket, Err(HostError::OtherBoxTried)));
+            continue;
+        }
+        ticket.unwrap();
+        rig.host.joined(id).await.unwrap();
+        let status = rig.host.status(id).await.unwrap();
+        assert_eq!(status.state, SetupState::Joined);
+        assert_eq!(status.warning(), Some(warning));
+        assert!(warning.contains("remove it"));
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_join_survives_a_reconnection_and_a_lost_acceptance_does_not() {
+    for accepted in [true, false] {
+        let rig = Rig::new().await;
+        let (id, endpoint, _) = rig.ready().await;
+        let act = rig.join(&id, None).await;
+        if accepted {
+            rig.approve(&id, &act).await;
+        } else {
+            let approval = rig.ceremony(&act, true).await;
+            rig.host.approved(&id, approval).await.unwrap();
+        }
+        let mut session = rig.resume(&id, &endpoint).await.unwrap();
+        let mut on_box = wire::Sequence::resumed_after_join_approval();
+        let ticket = rig.host.ticket(&session.link).await;
+        let message = if accepted {
+            ticket.unwrap();
+            ticket_message()
+        } else {
+            assert!(matches!(
+                ticket,
+                Err(HostError::WrongStep(SetupState::Paired))
+            ));
+            details_message(&id)
+        };
+        session.sequence.to_box(&message).unwrap();
+        on_box.to_box(&message).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_change_the_row_cannot_hold_is_refused_and_the_setup_can_still_be_cancelled() {
+    let rig = Rig::new().await;
+    let (id, _endpoint, _) = rig.ready().await;
+    let act = rig.join(&id, None).await;
+    let before = rig.row(&id).await;
+    let approval = Approval {
+        executor_id: "x".repeat(201),
+        ..rig.ceremony(&act, true).await
+    };
+    assert!(rig.host.approved(&id, approval).await.is_err());
+    assert_eq!(rig.host.current(&id).await.unwrap(), before);
+    rig.host.cancel(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_idle_limit_holds_when_the_clock_goes_back_unseen() {
+    let rig = Rig::new().await;
+    let (id, _endpoint, _) = rig.ready().await;
+    rig.advance(2 * HOUR);
+    rig.advance(10 - 2 * HOUR);
+    assert!(matches!(
+        rig.host.current(&id).await,
+        Err(HostError::NotOpen(Some(ClosedReason::Idle)))
+    ));
+}
+
+#[tokio::test]
+async fn both_ends_accept_stick_removal_after_approval_and_the_setup_closes() {
+    let rig = Rig::new().await;
+    let (id, _endpoint, session) = rig.ready().await;
+    let act = rig.join(&id, None).await;
+    let mut sequence = wire::Sequence::paired();
+    sequence.to_box(&details_message(&id)).unwrap();
+    let reported = |text: &str| wire::Reported::new(text).unwrap();
+    sequence
+        .from_box(&wire::FromBox::JoinSummary {
+            installed: wire::Installed {
+                image_version: reported("2027.1.0"),
+                image_digest: [8; 32],
+                system_disk: reported("disk-a"),
+                route_tested: true,
+            },
+            challenge: [7; 32],
+        })
+        .unwrap();
+    rig.approve(&id, &act).await;
+    sequence
+        .to_box(&wire::ToBox::Approval(Box::new(wire::SignedAct {
+            act,
+            ceremony_id: "ceremony".into(),
+            installation_id: "installation-1".into(),
+            nonce: [0; 32],
+            issued_at_ms: 1,
+            expires_at_ms: 2,
+            shown: None,
+            signature: wire::Signature::Mac(cairn_common::mac_key::Assertion {
+                ceremony_id: "ceremony".into(),
+                key_id: "key".into(),
+                signatures: cairn_common::mac_key::Signatures {
+                    p256: Vec::new(),
+                    mldsa65: Vec::new(),
+                },
+            }),
+        })))
+        .unwrap();
+    sequence.from_box(&wire::FromBox::StickRemoved {}).unwrap();
+    assert!(matches!(
+        rig.host.stick_removal_reported(&session.link).await,
+        Err(HostError::NotOpen(Some(ClosedReason::RemovalMismatch)))
+    ));
+}
+
+#[tokio::test]
+async fn a_stick_removed_while_the_box_waits_for_proceed_closes_the_setup_once_the_box_returns() {
+    for proceed_recorded in [false, true] {
+        let rig = Rig::new().await;
+        let (id, endpoint, first) = rig.ready().await;
+        let act = rig.install(&id).await;
+        rig.approve(&id, &act).await;
+        if proceed_recorded {
+            rig.host.record_proceed(&first.link).await.unwrap();
+        }
+        let mut session = rig.resume(&id, &endpoint).await.unwrap();
+        assert!(matches!(
+            rig.host.record_proceed(&first.link).await,
+            Err(HostError::ConnectionReplaced)
+        ));
+        let removed = wire::FromBox::StickRemoved {};
+        wire::Sequence::paired().from_box(&removed).unwrap();
+        let reason = if proceed_recorded {
+            assert!(session.sequence.from_box(&removed).is_err());
+            assert!(matches!(
+                rig.host.cancel(&id).await,
+                Err(HostError::TooLate)
+            ));
+            rig.stick().await;
+            rig.advance(2 * HOUR);
+            ClosedReason::Idle
+        } else {
+            session.sequence.from_box(&removed).unwrap();
+            assert!(matches!(
+                rig.host.stick_removal_reported(&session.link).await,
+                Err(HostError::NotOpen(Some(ClosedReason::RemovalMismatch)))
+            ));
+            ClosedReason::RemovalMismatch
+        };
+        assert!(matches!(
+            rig.host.record_proceed(&session.link).await,
+            Err(HostError::NotOpen(Some(found))) if found == reason
+        ));
+        assert!(rig.grants.issued.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_completed_install_that_lost_its_ticket_resumes_and_receives_it() {
+    let rig = Rig::new().await;
+    let (id, endpoint, first) = rig.ready().await;
+    let act = rig.install(&id).await;
+    rig.approve(&id, &act).await;
+    rig.host.record_proceed(&first.link).await.unwrap();
+    rig.host.install_reported(&first.link).await.unwrap();
+    for state in [SetupState::Installed, SetupState::Ticketed] {
+        assert_eq!(rig.row(&id).await.state, state);
+        let mut session = rig.resume(&id, &endpoint).await.unwrap();
+        let mut on_box = wire::Sequence::resumed_after_proceed();
+        let complete = wire::FromBox::InstallComplete {};
+        on_box.from_box(&complete).unwrap();
+        session.sequence.from_box(&complete).unwrap();
+        rig.host.install_reported(&session.link).await.unwrap();
+        assert_eq!(rig.row(&id).await.state, state);
+        assert!(rig.host.record_proceed(&session.link).await.is_err());
+        rig.host.ticket(&session.link).await.unwrap();
+        session.sequence.to_box(&ticket_message()).unwrap();
+        on_box.to_box(&ticket_message()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_join_that_lost_its_ticket_resumes_and_receives_it() {
+    let rig = Rig::new().await;
+    let (id, endpoint, first) = rig.ready().await;
+    let act = rig.join(&id, None).await;
+    rig.approve(&id, &act).await;
+    rig.host.ticket(&first.link).await.unwrap();
+    let mut session = rig.resume(&id, &endpoint).await.unwrap();
+    assert!(rig.host.install_reported(&session.link).await.is_err());
+    rig.host.ticket(&session.link).await.unwrap();
+    let mut on_box = wire::Sequence::resumed_after_join_approval();
+    for sequence in [&mut session.sequence, &mut on_box] {
+        sequence.to_box(&ticket_message()).unwrap();
+    }
+}
+
 static LOGGED: Mutex<String> = Mutex::new(String::new());
 
 struct Recorder;
@@ -1018,6 +1511,14 @@ async fn no_token_or_hash_reaches_a_file_the_database_a_log_or_an_error() {
     let used = rig.pair(id, &rig.boot_box(id, token)).await.err().unwrap();
     said.push_str(&format!("{used} {used:?}\n"));
     said.push_str(&format!("{:?}", rig.host.status(id).await.unwrap()));
+    let (ticketed, _box, session) = rig.ready().await;
+    let act = rig.join(&ticketed, None).await;
+    rig.approve(&ticketed, &act).await;
+    let ticket = rig.host.ticket(&session.link).await.unwrap();
+    assert_eq!(ticket.grant(), GRANT);
+    let again = rig.host.join_accepted(&session.link).await.unwrap_err();
+    said.push_str(&format!("{again} {again:?}"));
+    said.push_str(&format!("{:?}", rig.host.status(&ticketed).await.unwrap()));
 
     let mut written = said.into_bytes();
     written.extend_from_slice(LOGGED.lock().unwrap().as_bytes());
@@ -1039,6 +1540,9 @@ async fn no_token_or_hash_reaches_a_file_the_database_a_log_or_an_error() {
     }
     let holds = |form: &[u8]| written.windows(form.len()).any(|window| window == form);
     assert!(holds(id.as_bytes()), "the search reads the database");
+    for form in [GRANT.to_owned(), hex::encode(GRANT), STANDARD.encode(GRANT)] {
+        assert!(!holds(form.as_bytes()));
+    }
     for secret in [token, seed.token.digest()] {
         for form in [
             secret.to_vec(),

@@ -11,12 +11,14 @@ use crate::lease::{acquire_credential_lease, DEFAULT_LEASE_WAIT};
 use crate::seal::Keys;
 use crate::store::{restrict, Shared};
 use cairn_common::auth::BOX_SETUP_CUSTODY_FILE;
+use cairn_common::private_file::staged_prefix;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const LEASE_SCOPE: &str = "box-setup-custody";
-const STAGED_PREFIX: &str = ".box-setup.sealed.";
 const STAGED_SUFFIX: &str = ".tmp";
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+// WHY: closing a setup rewrites its last change slightly longer, so a new setup or step may not use the last of the file.
+const ROOM_TO_CLOSE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CustodyError {
@@ -58,6 +60,35 @@ pub trait Machine: Send + Sync {
     fn boot_id(&self) -> Option<String>;
     fn marks(&self, file: &std::fs::File) -> Option<FileMarks>;
     fn now_ms(&self) -> i64;
+    fn ms_since_boot(&self) -> Option<i64>;
+}
+
+// WHY: the wall clock can be set back and the time since boot restarts with the machine, so elapsed time is the larger of the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Moment {
+    pub wall_ms: i64,
+    pub boot_ms: i64,
+}
+
+impl Moment {
+    const NEVER: Self = Self {
+        wall_ms: 0,
+        boot_ms: 0,
+    };
+
+    fn latest(self, other: Self) -> Self {
+        Self {
+            wall_ms: self.wall_ms.max(other.wall_ms),
+            boot_ms: self.boot_ms.max(other.boot_ms),
+        }
+    }
+
+    pub fn since(self, earlier: Self) -> Option<i64> {
+        let wall = self.wall_ms.checked_sub(earlier.wall_ms)?;
+        let boot = self.boot_ms.checked_sub(earlier.boot_ms)?;
+        (wall >= 0 && boot >= 0).then_some(wall.max(boot))
+    }
 }
 
 pub struct ThisMachine;
@@ -91,6 +122,10 @@ impl Machine for ThisMachine {
     fn now_ms(&self) -> i64 {
         chrono::Utc::now().timestamp_millis()
     }
+
+    fn ms_since_boot(&self) -> Option<i64> {
+        cairn_common::process_identity::ms_since_boot()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,7 +147,8 @@ impl TokenDigest {
 pub struct Custody {
     revision: u64,
     ended: Option<Ended>,
-    active_at_ms: i64,
+    active: Moment,
+    expires_boot_ms: i64,
     pub expires_at_ms: i64,
     pub paired: bool,
     pub token: Option<TokenDigest>,
@@ -124,7 +160,8 @@ impl Custody {
         Self {
             revision: 1,
             ended: None,
-            active_at_ms: 0,
+            active: Moment::NEVER,
+            expires_boot_ms: 0,
             expires_at_ms,
             paired: false,
             token: Some(token),
@@ -140,8 +177,8 @@ impl Custody {
         self.ended
     }
 
-    pub fn active_at_ms(&self) -> i64 {
-        self.active_at_ms
+    pub fn active(&self) -> Moment {
+        self.active
     }
 
     // WHY: a paired setup keeps the hash of its used token. It can pair nothing else, and it is what recognises a second box or a repeated acceptance.
@@ -161,24 +198,21 @@ struct State {
     version: u32,
     boot_id: String,
     marks: FileMarks,
-    seen_ms: i64,
+    seen: Moment,
     setups: BTreeMap<String, Custody>,
 }
 
 pub struct CustodyTransaction<'a> {
     setups: &'a mut BTreeMap<String, Custody>,
     changed: bool,
+    grows: bool,
     found: Found,
-    now_ms: i64,
+    now: Moment,
 }
 
 impl CustodyTransaction<'_> {
     pub fn found(&self) -> Found {
         self.found
-    }
-
-    pub fn now_ms(&self) -> i64 {
-        self.now_ms
     }
 
     pub fn get(&self, setup_id: &str) -> Option<&Custody> {
@@ -190,12 +224,17 @@ impl CustodyTransaction<'_> {
     }
 
     pub fn open(&mut self, setup_id: &str, mut custody: Custody) -> Result<(), CustodyError> {
-        if self.setups.contains_key(setup_id) || custody.expires_at_ms <= self.now_ms {
+        if self.setups.contains_key(setup_id) || custody.expires_at_ms <= self.now.wall_ms {
             return Err(CustodyError::Stale);
         }
-        custody.active_at_ms = self.now_ms;
+        custody.active = self.now;
+        custody.expires_boot_ms = self
+            .now
+            .boot_ms
+            .saturating_add(custody.expires_at_ms - self.now.wall_ms);
         self.setups.insert(setup_id.to_owned(), custody);
         self.changed = true;
+        self.grows = true;
         Ok(())
     }
 
@@ -211,9 +250,9 @@ impl CustodyTransaction<'_> {
     }
 
     pub fn record_activity(&mut self, setup_id: &str, expected: u64) -> Result<(), CustodyError> {
-        let now_ms = self.now_ms;
+        let now = self.now;
         let current = self.at_revision(setup_id, expected)?;
-        current.active_at_ms = current.active_at_ms.max(now_ms);
+        current.active = current.active.latest(now);
         self.changed = true;
         Ok(())
     }
@@ -225,16 +264,18 @@ impl CustodyTransaction<'_> {
         change: String,
         apply: impl FnOnce(&mut Custody) -> Result<(), CustodyError>,
     ) -> Result<u64, CustodyError> {
-        let now_ms = self.now_ms;
+        let now = self.now;
         let current = self.at_revision(setup_id, expected)?;
         let mut next = current.clone();
         apply(&mut next)?;
-        next.active_at_ms = next.active_at_ms.max(now_ms);
+        next.active = next.active.latest(now);
         next.revision = expected.checked_add(1).ok_or(CustodyError::Stale)?;
         next.change = change;
         let revision = next.revision;
+        let over = next.token.is_none();
         *current = next;
         self.changed = true;
+        self.grows |= !over;
         Ok(revision)
     }
 
@@ -275,8 +316,16 @@ impl BoxSetupCustody {
         self.shared.home.join(BOX_SETUP_CUSTODY_FILE)
     }
 
-    pub fn now_ms(&self) -> i64 {
-        self.machine.now_ms()
+    pub fn now(&self) -> Result<Moment, CustodyError> {
+        Ok(Moment {
+            wall_ms: self.machine.now_ms(),
+            boot_ms: self
+                .machine
+                .ms_since_boot()
+                .ok_or(CustodyError::Unsupported(
+                    "it does not report how long it has been running",
+                ))?,
+        })
     }
 
     pub fn transact<T>(
@@ -294,25 +343,31 @@ impl BoxSetupCustody {
             "it does not report when it was last restarted",
         ))?;
         let (mut state, found) = self.load(&keys, &boot_id)?;
-        let now_ms = self.machine.now_ms();
-        let retired = retire(&mut state, found, now_ms);
-        state.seen_ms = now_ms;
+        let now = self.now()?;
+        let retired = retire(&mut state, found, now);
+        state.seen = now;
         state.boot_id = boot_id;
 
         let mut setups = state.setups.clone();
         let mut tx = CustodyTransaction {
             setups: &mut setups,
             changed: false,
+            grows: false,
             found,
-            now_ms,
+            now,
         };
         let result = apply(&mut tx);
         let changed = tx.changed && result.is_ok();
+        let limit = if changed && tx.grows {
+            MAX_FILE_BYTES - ROOM_TO_CLOSE
+        } else {
+            MAX_FILE_BYTES
+        };
         if changed {
             state.setups = setups;
         }
         if changed || retired {
-            self.publish(&keys, &mut state)?;
+            self.publish(&keys, &mut state, limit)?;
         }
         result
     }
@@ -324,12 +379,13 @@ impl BoxSetupCustody {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(CustodyError::Unavailable(error.to_string())),
         };
+        let prefix = staged_prefix(BOX_SETUP_CUSTODY_FILE);
         for entry in entries {
             let entry = entry.map_err(|error| CustodyError::Unavailable(error.to_string()))?;
             let name = entry.file_name();
-            let staged = name.to_str().is_some_and(|name| {
-                name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX)
-            });
+            let staged = name
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(STAGED_SUFFIX));
             if staged {
                 std::fs::remove_file(entry.path()).map_err(|error| {
                     CustodyError::Unavailable(format!(
@@ -350,7 +406,7 @@ impl BoxSetupCustody {
                     inode: 0,
                     born_ns: 0,
                 },
-                seen_ms: 0,
+                seen: Moment::NEVER,
                 setups: BTreeMap::new(),
             };
             (state, found)
@@ -365,7 +421,7 @@ impl BoxSetupCustody {
             }
             Err(error) => return Err(unavailable(error)),
             Ok(meta) if !meta.file_type().is_file() => Err("it is not a regular file"),
-            Ok(meta) if meta.len() > MAX_FILE_BYTES => Err("it is too large"),
+            Ok(meta) if meta.len() > MAX_FILE_BYTES as u64 => Err("it is too large"),
             Ok(_) => {
                 let mut file = std::fs::File::open(&path).map_err(unavailable)?;
                 let mut sealed = Vec::new();
@@ -406,12 +462,12 @@ impl BoxSetupCustody {
         Ok(state)
     }
 
-    fn publish(&self, keys: &Keys, state: &mut State) -> Result<(), CustodyError> {
+    fn publish(&self, keys: &Keys, state: &mut State, limit: usize) -> Result<(), CustodyError> {
         let failed = |what: &str, error: String| CustodyError::NotSaved(format!("{what}: {error}"));
         std::fs::create_dir_all(&self.shared.home)
             .map_err(|error| failed("cannot create the Cairn home", error.to_string()))?;
         let mut staged = tempfile::Builder::new()
-            .prefix(STAGED_PREFIX)
+            .prefix(&staged_prefix(BOX_SETUP_CUSTODY_FILE))
             .suffix(STAGED_SUFFIX)
             .tempfile_in(&self.shared.home)
             .map_err(|error| failed("cannot stage the record", error.to_string()))?;
@@ -426,8 +482,14 @@ impl BoxSetupCustody {
             serde_json::to_vec(state)
                 .map_err(|error| failed("cannot encode the record", error.to_string()))?,
         );
+        let sealed = keys.seal_box_setup(&plain);
+        if sealed.len() > limit {
+            return Err(CustodyError::NotSaved(
+                "the box setups already open leave no room for it".into(),
+            ));
+        }
         staged
-            .write_all(keys.seal_box_setup(&plain).as_bytes())
+            .write_all(sealed.as_bytes())
             .and_then(|()| staged.as_file().sync_all())
             .map_err(|error| failed("cannot write the record", error.to_string()))?;
         #[cfg(test)]
@@ -468,15 +530,26 @@ impl BoxSetupCustody {
     }
 }
 
-fn retire(state: &mut State, found: Found, now_ms: i64) -> bool {
-    let went_back = now_ms < state.seen_ms;
-    let mut retired = found == Found::HostRestarted;
+fn retire(state: &mut State, found: Found, now: Moment) -> bool {
+    let restarted = found == Found::HostRestarted;
+    let went_back =
+        now.wall_ms < state.seen.wall_ms || (!restarted && now.boot_ms < state.seen.boot_ms);
+    let seen = state.seen;
+    let mut retired = restarted;
     for custody in state.setups.values_mut() {
-        let why = if found == Found::HostRestarted {
+        if restarted {
+            // WHY: the time since boot starts again, so a paired setup's last activity becomes a moment before this boot, as long ago as either clock shows.
+            let idle_before = seen.boot_ms.saturating_sub(custody.active.boot_ms);
+            let idle_by_wall = now.wall_ms.saturating_sub(custody.active.wall_ms);
+            custody.active.boot_ms = idle_before
+                .saturating_neg()
+                .min(now.boot_ms.saturating_sub(idle_by_wall));
+        }
+        let why = if restarted {
             Ended::HostRestarted
         } else if went_back {
             Ended::ClockWentBack
-        } else if now_ms >= custody.expires_at_ms {
+        } else if now.wall_ms >= custody.expires_at_ms || now.boot_ms >= custody.expires_boot_ms {
             Ended::Expired
         } else {
             continue;

@@ -117,6 +117,10 @@ impl DbError {
         Self::Internal(message.into())
     }
 
+    pub fn is_constraint(&self) -> bool {
+        matches!(self, Self::Turso(turso::Error::Constraint(_)))
+    }
+
     pub(crate) fn is_interrupt(&self) -> bool {
         matches!(self, Self::Turso(turso::Error::Interrupt(_)))
     }

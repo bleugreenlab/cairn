@@ -17,6 +17,7 @@ const TOKEN: [u8; 32] = [0xA7; 32];
 struct FakeMachine {
     boot: Mutex<Option<String>>,
     now: AtomicI64,
+    since_boot: AtomicI64,
     born_ns: AtomicU64,
     no_birth_times: AtomicBool,
     #[cfg(unix)]
@@ -28,6 +29,7 @@ impl FakeMachine {
         Arc::new(Self {
             boot: Mutex::new(Some("boot-1".into())),
             now: AtomicI64::new(START),
+            since_boot: AtomicI64::new(DAY),
             born_ns: AtomicU64::new(1),
             no_birth_times: AtomicBool::new(false),
             #[cfg(unix)]
@@ -37,10 +39,13 @@ impl FakeMachine {
 
     fn restart(&self) {
         *self.boot.lock().unwrap() = Some("boot-2".into());
+        self.since_boot.store(0, Ordering::SeqCst);
     }
 
+    // WHY: a negative step is someone setting the clock, which does not move the time since boot.
     fn advance(&self, by: i64) {
         self.now.fetch_add(by, Ordering::SeqCst);
+        self.since_boot.fetch_add(by.max(0), Ordering::SeqCst);
     }
 }
 
@@ -69,6 +74,10 @@ impl Machine for FakeMachine {
 
     fn now_ms(&self) -> i64 {
         self.now.load(Ordering::SeqCst)
+    }
+
+    fn ms_since_boot(&self) -> Option<i64> {
+        Some(self.since_boot.load(Ordering::SeqCst))
     }
 }
 
@@ -262,6 +271,106 @@ fn expiry_and_a_clock_that_went_back_delete_the_token() {
 }
 
 #[test]
+fn expiry_holds_when_the_clock_goes_back_before_anything_reads_the_file() {
+    let f = Fixture::new();
+    open(&f.reopen(), "a");
+    f.machine.advance(DAY);
+    f.machine.advance(10 - DAY);
+    assert!(!holds_token(&f.reopen(), "a"));
+    assert_eq!(ended(&f.reopen(), "a"), Some(Ended::Expired));
+}
+
+#[test]
+fn idle_time_is_kept_across_a_restart_and_a_clock_set_back() {
+    const MINUTE: i64 = 60_000;
+    let f = Fixture::new();
+    let idle = || {
+        let custody = f.reopen();
+        let held = custody.transact(|tx| Ok(tx.get("a").cloned())).unwrap();
+        custody.now().unwrap().since(held.unwrap().active())
+    };
+    open(&f.reopen(), "a");
+    pair(&f.reopen(), "a", 1);
+    f.machine.advance(30 * MINUTE);
+    assert_eq!(idle(), Some(30 * MINUTE));
+    f.machine.advance(-29 * MINUTE);
+    assert_eq!(idle(), Some(30 * MINUTE));
+    f.machine.advance(29 * MINUTE);
+
+    f.machine.restart();
+    f.machine.advance(5 * MINUTE);
+    assert_eq!(idle(), Some(35 * MINUTE));
+    f.machine.advance(10 * MINUTE);
+    f.machine.advance(-9 * MINUTE);
+    assert_eq!(idle(), Some(45 * MINUTE));
+    f.machine.advance(-60 * MINUTE);
+    assert_eq!(idle(), None);
+}
+
+#[test]
+fn sixteen_setups_with_the_largest_rows_fit_and_close() {
+    const LARGEST_ROW: usize = 4 * (65_536 + 8192) + 4096;
+    let f = Fixture::new();
+    let ids: Vec<String> = (0..16).map(|n| format!("setup-{n}")).collect();
+    f.reopen()
+        .transact(|tx| {
+            for id in &ids {
+                let row = "x".repeat(LARGEST_ROW);
+                tx.open(
+                    id,
+                    Custody::opened(START + DAY, TokenDigest::new(TOKEN), row),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.reopen()
+        .transact(|tx| {
+            for id in &ids {
+                tx.advance(id, 1, "x".repeat(LARGEST_ROW + 100), |setup| {
+                    setup.token = None;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(found(&f.reopen()), Found::Intact);
+}
+
+#[test]
+fn a_full_file_refuses_a_new_step_but_never_a_close() {
+    const LIMIT: usize = 8 * 1024 * 1024 - 64 * 1024;
+    const BEFORE_BASE64: usize = LIMIT / 4 * 3;
+    const STEP: usize = 20_000;
+    let f = Fixture::new();
+    let length = BEFORE_BASE64 - STEP / 2;
+    f.reopen()
+        .transact(|tx| {
+            tx.open(
+                "a",
+                Custody::opened(START + DAY, TokenDigest::new(TOKEN), "x".repeat(length)),
+            )
+        })
+        .unwrap();
+    let advance = |close: bool| {
+        f.reopen().transact(|tx| {
+            tx.advance("a", 1, "x".repeat(length + STEP), |setup| {
+                setup.paired = true;
+                if close {
+                    setup.token = None;
+                }
+                Ok(())
+            })
+        })
+    };
+    assert!(matches!(advance(false), Err(CustodyError::NotSaved(_))));
+    assert!(holds_token(&f.reopen(), "a"));
+    advance(true).unwrap();
+    assert_eq!(found(&f.reopen()), Found::Intact);
+}
+
+#[test]
 fn an_unavailable_key_keeps_the_file_and_a_replaced_key_discards_it() {
     struct Locked;
     impl KeyCustody for Locked {
@@ -411,7 +520,7 @@ fn activity_never_moves_back_and_needs_the_current_revision() {
     let record = |revision| f.reopen().transact(|tx| tx.record_activity("a", revision));
     let active = || {
         f.reopen()
-            .transact(|tx| Ok(tx.get("a").unwrap().active_at_ms()))
+            .transact(|tx| Ok(tx.get("a").unwrap().active().wall_ms))
             .unwrap()
     };
     assert_eq!(active(), START);

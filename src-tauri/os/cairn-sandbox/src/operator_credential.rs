@@ -6,6 +6,7 @@ use cairn_common::auth::{
     BOX_SETUP_CUSTODY_FILE, MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FILE,
 };
 use cairn_common::auth::{CREDENTIAL_FILES, HOME_FAMILY_PREFIX};
+use cairn_common::private_file::staged_prefix;
 
 #[cfg(test)]
 use crate::disk_names::case_insensitive_platform;
@@ -29,6 +30,26 @@ fn machine_secret_family_regex(base: &str) -> String {
     format!(
         r"^{base}/\.cairn([^-/][^/]*|-|-d|-de|-dev|-[^d/][^/]*|-d[^e/][^/]*|-de[^v/][^/]*|-dev[^-/][^/]*)?/{file}$"
     )
+}
+
+// WHY: these files are written under a staged name beside them and renamed into place, so whoever could reach the staged file could read what the real one will hold, or choose it.
+fn names_file_or_staged(name: &OsStr, file: &str) -> bool {
+    same_name(name, file) || name_has_prefix(name, &staged_prefix(file))
+}
+
+// WHY: a reset or restore keeps the store it replaces beside the new one, as `secrets.sealed.orphaned-<time>` or `secrets.sealed.replaced-<time>`.
+fn sealed_prefixes() -> [String; 3] {
+    [
+        staged_prefix(SECRET_STORE_FILE),
+        staged_prefix(BOX_SETUP_CUSTODY_FILE),
+        format!("{SECRET_STORE_FILE}."),
+    ]
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn prefix_sbpl_filter(dir: &str, prefix: &str) -> String {
+    let prefix = regex_literal(prefix);
+    format!("(regex #\"^{dir}/{prefix}[^/]*$\")")
 }
 
 pub const OPERATOR_CREDENTIAL_REFUSAL: &str = concat!(
@@ -316,23 +337,27 @@ impl OperatorCredentialFloor {
     }
 
     fn names_resolved_credential(&self, path: &Path) -> bool {
-        if self
-            .secret_store_keys
-            .iter()
-            .any(|key| same_path(key, path))
-        {
-            return true;
-        }
         let (Some(name), Some(dir)) = (path.file_name(), path.parent()) else {
             return false;
         };
+        if self.secret_store_keys.iter().any(|key| {
+            same_path(key, path)
+                || key.parent().is_some_and(|keys| same_path(keys, dir))
+                    && key
+                        .file_name()
+                        .is_some_and(|key| names_file_or_staged(name, &key.to_string_lossy()))
+        }) {
+            return true;
+        }
         if !(self.in_home_family(dir) || self.homes.iter().any(|home| same_path(home, dir))) {
             return false;
         }
         CREDENTIAL_FILES.into_iter().any(|file| {
             same_name(name, file)
                 && (file != MCP_SECRET_FILE || !self.is_another_installs_dev_home(dir))
-        })
+        }) || sealed_prefixes()
+            .iter()
+            .any(|prefix| name_has_prefix(name, prefix))
     }
 
     fn is_another_installs_dev_home(&self, dir: &Path) -> bool {
@@ -622,6 +647,10 @@ impl OperatorCredentialFloor {
                     })
                     .map(|home| literal_rule(&home.join(MCP_SECRET_FILE))),
             );
+            credentials.extend(
+                sealed_prefixes()
+                    .map(|prefix| prefix_sbpl_filter(&format!("{base}/{family}[^/]*"), &prefix)),
+            );
             for file in CREDENTIAL_FILES
                 .into_iter()
                 .filter(|file| *file != MCP_SECRET_FILE)
@@ -642,6 +671,8 @@ impl OperatorCredentialFloor {
                     .iter()
                     .map(|file| literal_rule(&home.join(file))),
             );
+            let base = regex_literal(&home.to_string_lossy());
+            credentials.extend(sealed_prefixes().map(|prefix| prefix_sbpl_filter(&base, &prefix)));
             home_nodes.extend(
                 home.ancestors()
                     .filter(|dir| dir.parent().is_some())
@@ -650,6 +681,12 @@ impl OperatorCredentialFloor {
         }
         for key in &self.secret_store_keys {
             credentials.push(literal_rule(key));
+            if let (Some(dir), Some(name)) = (key.parent(), key.file_name()) {
+                credentials.push(prefix_sbpl_filter(
+                    &regex_literal(&dir.to_string_lossy()),
+                    &staged_prefix(&name.to_string_lossy()),
+                ));
+            }
             home_nodes.extend(
                 key.ancestors()
                     .skip(1)
@@ -1312,10 +1349,15 @@ mod tests {
         assert!(floor.names_credential(&root.join("config/./cairn/secret-store-dev.key")));
         assert!(!floor.names_credential(&root.join("secret-store-dev.key")));
         assert!(!floor.names_credential(&key.with_file_name("ordinary")));
+        let staged = ".secret-store-dev.key.Ab12Cd";
+        assert!(floor.names_credential(&key.with_file_name(staged)));
+        assert!(!floor.names_credential(&root.join(staged)));
+        assert!(!floor.names_credential(&key.with_file_name(".secret-store-dev.key")));
         let rules = floor.credential_sbpl_rules();
         assert!(rules.contains(&format!(
-            "(deny file-read-data file-write* {})",
-            literal_rule(&key)
+            r#"(deny file-read-data file-write* {} (regex #"^{}/\.secret-store-dev\.key\.[^/]*$"))"#,
+            literal_rule(&key),
+            regex_literal(&root.join("config/cairn").to_string_lossy())
         )));
         let unlink = rules
             .lines()
@@ -1337,6 +1379,8 @@ mod tests {
         let key = config.join("cairn/secret-store-dev.key");
         std::fs::create_dir_all(key.parent().unwrap()).unwrap();
         std::fs::write(&key, "synthetic key").unwrap();
+        let staged = key.with_file_name(".secret-store-dev.key.Ab12Cd");
+        std::fs::write(&staged, "staged key").unwrap();
         std::fs::write(root.join("secret-store-dev.key"), "ordinary").unwrap();
         let floor = OperatorCredentialFloor::new(None, []).with_secret_store_keys([key.clone()]);
         let confinement = Confinement::for_branch_code_on(&floor);
@@ -1357,6 +1401,11 @@ mod tests {
         for script in [
             "/bin/cat config/cairn/secret-store-dev.key",
             "echo changed > config/cairn/secret-store-dev.key",
+            "/bin/cat config/cairn/.secret-store-dev.key.Ab12Cd",
+            "echo changed > config/cairn/.secret-store-dev.key.Ab12Cd",
+            "/bin/mv config/cairn/.secret-store-dev.key.Ab12Cd taken",
+            "/bin/ln config/cairn/.secret-store-dev.key.Ab12Cd taken",
+            "echo planted > config/cairn/.secret-store-dev.key.new",
             "/bin/mv config/cairn moved",
             "/bin/mv config moved",
         ] {
@@ -1365,6 +1414,9 @@ mod tests {
             assert!(result.stdout.is_empty(), "{script}: {result:?}");
         }
         assert_eq!(std::fs::read(&key).unwrap(), b"synthetic key");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"staged key");
+        std::fs::rename(&staged, &key).unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), b"staged key");
     }
 
     #[cfg(target_os = "macos")]
@@ -1736,6 +1788,28 @@ mod tests {
         assert!(rules.contains(r#"(regex #"^/Users/x/\.cairn[^/]*/secrets\.sealed$")"#));
         assert!(floor.names_credential(Path::new("/Users/x/.cairn-dev-feature/secrets.sealed")));
         assert!(floor.names_credential(Path::new("/opt/cairn/home/secrets.sealed")));
+        for sealed in ["secrets.sealed", "box-setup.sealed"] {
+            let name = sealed.replace('.', r"\.");
+            for home in [r"/Users/x/\.cairn[^/]*", "/opt/cairn/home"] {
+                let rule = format!(r#"(regex #"^{home}/\.{name}\.[^/]*$")"#);
+                assert!(rules.contains(&rule), "{rule}");
+            }
+            for home in ["/Users/x/.cairn", "/opt/cairn/home"] {
+                let named = |file: String| floor.names_credential(&Path::new(home).join(file));
+                assert!(named(format!(".{sealed}.Ab12Cd.tmp")));
+                assert!(!named(format!(".{sealed}")));
+                for aside in ["orphaned-1798670790", "replaced-1798670790"] {
+                    let is_store = sealed == "secrets.sealed";
+                    assert_eq!(named(format!("{sealed}.{aside}")), is_store);
+                }
+                assert!(!named(format!("{sealed}-notes")));
+            }
+            assert!(!floor.names_credential(&Path::new("/tmp").join(format!(".{sealed}.x.tmp"))));
+        }
+        for home in [r"/Users/x/\.cairn[^/]*", "/opt/cairn/home"] {
+            let rule = format!(r#"(regex #"^{home}/secrets\.sealed\.[^/]*$")"#);
+            assert!(rules.contains(&rule), "{rule}");
+        }
         assert!(rules.contains(r#"(subpath "/opt/cairn/home/clients")"#));
         assert!(rules.contains(r#"(deny file-write-unlink (regex #"^/Users/x/\.cairn[^/]*$")"#));
         for node in ["/opt/cairn/home", "/opt/cairn", "/opt"] {

@@ -8,9 +8,12 @@ use cairn_common::operator_act::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::approval::{ApprovalError, ApprovalSession, ChallengePurpose, SignedApproval};
+use crate::approval::{
+    ApprovalError, ApprovalSession, Authorized, ChallengePurpose, SignedApproval,
+};
 use crate::image::VerifiedImage;
-use crate::Paired;
+use crate::wire::{receive_after, FromBox, Sequence};
+use crate::{Paired, PairingError};
 
 pub const ERASE_COUNTDOWN: Duration = Duration::from_secs(30);
 const PROCEED_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,6 +31,10 @@ pub enum EraseError {
     Disks,
     #[error("Erase was cancelled or the orchestrator did not give live permission")]
     Cancelled,
+    #[error("The box stopped waiting after it said it was ready; nothing was erased, and this connection must be dropped")]
+    Unanswered,
+    #[error(transparent)]
+    Sequence(#[from] PairingError),
     #[error("Could not generate a fresh proceed challenge")]
     Random,
     #[error("The box setup connection or disk operation failed")]
@@ -79,9 +86,15 @@ fn image_challenge(image: &VerifiedImage) -> ChallengePurpose {
     }
 }
 
+pub struct EraseChannel<'a, S> {
+    pub paired: &'a mut Paired<S>,
+    pub sequence: &'a mut Sequence,
+}
+
+// WHY: on Cancelled the connection still works, so the box may report a removed stick on it. On Unanswered it does not, because the orchestrator may have recorded proceed.
 pub async fn authorize_erase<S, D, C>(
     session: &mut ApprovalSession,
-    paired: &mut Paired<S>,
+    channel: EraseChannel<'_, S>,
     act: &CairnosInstall<'_>,
     signed: SignedApproval<'_>,
     image: VerifiedImage,
@@ -93,6 +106,7 @@ where
     D: DiskAccess,
     C: Future<Output = ()>,
 {
+    let EraseChannel { paired, sequence } = channel;
     session.check_connection(paired)?;
     let deadline = session.consume_challenge(
         &paired.channel,
@@ -121,11 +135,15 @@ where
     if deadline.saturating_duration_since(Instant::now()) <= ERASE_COUNTDOWN {
         return Err(ApprovalError::Challenge.into());
     }
-    tokio::select! {
+    let proceeded = tokio::select! {
         biased;
-        () = cancelled => return Err(EraseError::Cancelled),
-        result = live_proceed(paired, deadline) => result?,
+        () = cancelled => Err(EraseError::Cancelled),
+        result = live_proceed(paired, sequence, deadline) => result,
+    };
+    if paired.abandoned {
+        return Err(EraseError::Unanswered);
     }
+    proceeded?;
     let mut opened: Vec<_> = act
         .erase
         .iter()
@@ -144,14 +162,28 @@ where
     if Instant::now() >= deadline {
         return Err(ApprovalError::Challenge.into());
     }
+    session.authorized = Some(Authorized::Install);
     Ok(ErasePermit {
         image,
         disks: opened,
     })
 }
 
+// WHY: it is dropped when the countdown is cancelled, so leaving without an answer has to be recorded here.
+struct Asking<'a, S> {
+    paired: &'a mut Paired<S>,
+    answered: bool,
+}
+
+impl<S> Drop for Asking<'_, S> {
+    fn drop(&mut self) {
+        self.paired.abandoned |= !self.answered;
+    }
+}
+
 async fn live_proceed<S: AsyncRead + AsyncWrite + Unpin>(
     paired: &mut Paired<S>,
+    sequence: &mut Sequence,
     deadline: Instant,
 ) -> Result<(), EraseError> {
     tokio::time::sleep(ERASE_COUNTDOWN).await;
@@ -164,39 +196,76 @@ async fn live_proceed<S: AsyncRead + AsyncWrite + Unpin>(
     let mut ready = [0; 33];
     ready[0] = READY;
     getrandom::fill(&mut ready[1..]).map_err(|_| EraseError::Random)?;
+    sequence.ready()?;
+    let mut asking = Asking {
+        paired,
+        answered: false,
+    };
+    let mut response = [0; 33];
     tokio::time::timeout(remaining, async {
-        paired.write_all(&ready).await?;
-        paired.flush().await?;
-        let mut response = [0; 33];
-        paired.read_exact(&mut response).await?;
-        ready[0] = PROCEED;
-        if response != ready {
-            return Err(EraseError::Cancelled);
-        }
-        Ok(())
+        asking.paired.write_all(&ready).await?;
+        asking.paired.flush().await?;
+        asking.paired.read_exact(&mut response).await
     })
     .await
-    .unwrap_or(Err(EraseError::Cancelled))
+    .map_err(|_| EraseError::Unanswered)??;
+    let proceed = match response[0] {
+        PROCEED => true,
+        CANCEL => false,
+        _ => return Err(EraseError::Unanswered),
+    };
+    if response[1..] != ready[1..] {
+        return Err(EraseError::Unanswered);
+    }
+    asking.answered = true;
+    sequence.decided(proceed)?;
+    if proceed {
+        Ok(())
+    } else {
+        Err(EraseError::Cancelled)
+    }
 }
 
 #[must_use]
 pub struct EraseReady<'a, S> {
     paired: &'a mut Paired<S>,
+    sequence: &'a mut Sequence,
     response: [u8; 33],
 }
 
-pub async fn await_erase_ready<S: AsyncRead + AsyncWrite + Unpin>(
-    paired: &mut Paired<S>,
-) -> Result<EraseReady<'_, S>, EraseError> {
+#[must_use]
+pub enum BeforeErase<'a, S> {
+    Ready(EraseReady<'a, S>),
+    StickRemoved,
+}
+
+// WHY: a message starts with the high byte of a length of at most 64 KiB, which is always zero, so it cannot be taken for a ready signal.
+const _: () = assert!(crate::wire::MAX_MESSAGE_BYTES < 1 << 24);
+
+pub async fn await_erase_ready<'a, S: AsyncRead + AsyncWrite + Unpin>(
+    paired: &'a mut Paired<S>,
+    sequence: &'a mut Sequence,
+) -> Result<BeforeErase<'a, S>, EraseError> {
     if paired.box_certificate.is_some() {
         return Err(EraseError::Cancelled);
     }
     let mut response = [0; 33];
-    paired.read_exact(&mut response).await?;
+    response[0] = paired.read_u8().await?;
     if response[0] != READY {
-        return Err(EraseError::Cancelled);
+        let message: FromBox = receive_after(response[0], paired).await?;
+        sequence.from_box(&message)?;
+        return match message {
+            FromBox::StickRemoved {} => Ok(BeforeErase::StickRemoved),
+            _ => Err(PairingError::Protocol.into()),
+        };
     }
-    Ok(EraseReady { paired, response })
+    paired.read_exact(&mut response[1..]).await?;
+    sequence.ready()?;
+    Ok(BeforeErase::Ready(EraseReady {
+        paired,
+        sequence,
+        response,
+    }))
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> EraseReady<'_, S> {
@@ -204,6 +273,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> EraseReady<'_, S> {
         self.response[0] = if proceed { PROCEED } else { CANCEL };
         self.paired.write_all(&self.response).await?;
         self.paired.flush().await?;
+        self.sequence.decided(proceed)?;
         Ok(())
     }
 }

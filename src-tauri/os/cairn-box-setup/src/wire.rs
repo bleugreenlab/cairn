@@ -246,6 +246,7 @@ pub enum FromBox {
         challenge: [u8; 32],
     },
     InstallComplete {},
+    JoinAccepted {},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,10 +257,15 @@ enum Step {
     Staging,
     InstallChallenged,
     JoinChallenged,
+    InstallApproved,
+    Ready,
     Erasing,
     Installed,
     JoinApproved,
+    JoinAccepted,
+    JoinResumed,
     Ticketed,
+    StickRemoved,
 }
 
 // WHY: both ends run the same sequence, so a box and an orchestrator cannot disagree about which messages a join may contain.
@@ -275,17 +281,51 @@ impl Sequence {
         Self(Step::Erasing)
     }
 
+    // WHY: the box cannot know whether its acceptance arrived, so the orchestrator's first message decides: a ticket if it did, or details for a new approval if it did not.
+    pub fn resumed_after_join_approval() -> Self {
+        Self(Step::JoinResumed)
+    }
+
+    // WHY: once the box is ready the orchestrator may already have recorded proceed, so stick removal can no longer be reported on this connection.
+    pub(crate) fn ready(&mut self) -> Result<(), PairingError> {
+        self.only(Step::InstallApproved, Step::Ready)
+    }
+
+    pub(crate) fn decided(&mut self, proceed: bool) -> Result<(), PairingError> {
+        let next = if proceed {
+            Step::Erasing
+        } else {
+            Step::InstallApproved
+        };
+        self.only(Step::Ready, next)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_approved() -> Self {
+        Self(Step::InstallApproved)
+    }
+
+    fn only(&mut self, from: Step, to: Step) -> Result<(), PairingError> {
+        if self.0 != from {
+            return Err(PairingError::Protocol);
+        }
+        self.0 = to;
+        Ok(())
+    }
+
     pub fn to_box(&mut self, message: &ToBox) -> Result<(), PairingError> {
         self.0 = match (self.0, message) {
-            (Step::Paired, ToBox::Details { .. }) => Step::Detailed,
+            (Step::Paired | Step::JoinResumed, ToBox::Details { .. }) => Step::Detailed,
             (Step::Summarised | Step::InstallChallenged, ToBox::StageImage { .. }) => Step::Staging,
             (Step::InstallChallenged, ToBox::Approval(signed)) if signed.act.is_install() => {
-                Step::Erasing
+                Step::InstallApproved
             }
             (Step::JoinChallenged, ToBox::Approval(signed)) if !signed.act.is_install() => {
                 Step::JoinApproved
             }
-            (Step::Installed | Step::JoinApproved, ToBox::Ticket { .. }) => Step::Ticketed,
+            (Step::Installed | Step::JoinAccepted | Step::JoinResumed, ToBox::Ticket { .. }) => {
+                Step::Ticketed
+            }
             _ => return Err(PairingError::Protocol),
         };
         Ok(())
@@ -299,6 +339,12 @@ impl Sequence {
             (Step::Staging, FromBox::StageRefused { .. }) => Step::Summarised,
             (Step::Staging, FromBox::ImageStaged { .. }) => Step::InstallChallenged,
             (Step::Erasing, FromBox::InstallComplete {}) => Step::Installed,
+            (Step::JoinApproved, FromBox::JoinAccepted {}) => Step::JoinAccepted,
+            // WHY: removal after an approval always closes the setup, so nothing may follow it.
+            (
+                Step::InstallApproved | Step::JoinApproved | Step::JoinAccepted | Step::JoinResumed,
+                FromBox::StickRemoved {},
+            ) => Step::StickRemoved,
             (
                 step @ (Step::Paired
                 | Step::Detailed
@@ -331,8 +377,16 @@ pub async fn send<S: AsyncWrite + Unpin>(
 pub async fn receive<S: AsyncRead + Unpin, T: DeserializeOwned>(
     stream: &mut S,
 ) -> Result<T, PairingError> {
-    let mut length = [0; 4];
-    stream.read_exact(&mut length).await?;
+    let first = stream.read_u8().await?;
+    receive_after(first, stream).await
+}
+
+pub(crate) async fn receive_after<S: AsyncRead + Unpin, T: DeserializeOwned>(
+    first: u8,
+    stream: &mut S,
+) -> Result<T, PairingError> {
+    let mut length = [first, 0, 0, 0];
+    stream.read_exact(&mut length[1..]).await?;
     let length = usize::try_from(u32::from_be_bytes(length)).map_err(|_| PairingError::Protocol)?;
     if length > MAX_MESSAGE_BYTES {
         return Err(PairingError::Protocol);
@@ -343,7 +397,7 @@ pub async fn receive<S: AsyncRead + Unpin, T: DeserializeOwned>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::act::{Role, Route, Target};
 
@@ -370,7 +424,7 @@ mod tests {
         }
     }
 
-    fn ticket() -> ToBox {
+    pub(crate) fn ticket() -> ToBox {
         ToBox::Ticket {
             executor_id: "executor".into(),
             grant: SecretText::new("grant".into()),
@@ -466,6 +520,12 @@ mod tests {
         assert!(sequence.to_box(&approval(false)).is_err());
         sequence.to_box(&approval(true)).unwrap();
         assert!(sequence.to_box(&ticket()).is_err());
+        assert!(sequence.from_box(&FromBox::InstallComplete {}).is_err());
+        assert!(sequence.decided(true).is_err());
+        sequence.ready().unwrap();
+        assert!(sequence.from_box(&FromBox::StickRemoved {}).is_err());
+        sequence.decided(true).unwrap();
+        assert!(sequence.from_box(&FromBox::StickRemoved {}).is_err());
         sequence.from_box(&FromBox::InstallComplete {}).unwrap();
         sequence.to_box(&ticket()).unwrap();
         assert!(sequence.to_box(&ticket()).is_err());
@@ -487,7 +547,63 @@ mod tests {
         ] {
             assert!(sequence.from_box(&message).is_err());
         }
+        assert!(sequence.to_box(&ticket()).is_err());
+        sequence.from_box(&FromBox::JoinAccepted {}).unwrap();
+        assert!(sequence.from_box(&FromBox::JoinAccepted {}).is_err());
         sequence.to_box(&ticket()).unwrap();
+    }
+
+    #[test]
+    fn a_box_resumed_after_a_join_approval_takes_a_ticket_or_starts_again() {
+        let mut ticketed = Sequence::resumed_after_join_approval();
+        for message in [stage(), approval(true), approval(false)] {
+            assert!(ticketed.to_box(&message).is_err());
+        }
+        ticketed.to_box(&ticket()).unwrap();
+
+        let mut again = Sequence::resumed_after_join_approval();
+        again.to_box(&details()).unwrap();
+        assert!(again.to_box(&ticket()).is_err());
+        again.from_box(&installed()).unwrap();
+        again.to_box(&approval(false)).unwrap();
+        assert!(again.to_box(&ticket()).is_err());
+    }
+
+    #[test]
+    fn a_ticket_for_a_box_that_verified_no_approval_is_refused() {
+        for mut sequence in [Sequence::paired(), Sequence::resumed_after_proceed()] {
+            assert!(sequence.to_box(&ticket()).is_err());
+        }
+    }
+
+    #[test]
+    fn nothing_follows_stick_removal_after_an_approval() {
+        for step in [
+            Step::InstallApproved,
+            Step::JoinApproved,
+            Step::JoinAccepted,
+            Step::JoinResumed,
+        ] {
+            let mut sequence = Sequence(step);
+            sequence.from_box(&FromBox::StickRemoved {}).unwrap();
+            for message in [
+                details(),
+                stage(),
+                approval(true),
+                approval(false),
+                ticket(),
+            ] {
+                assert!(sequence.to_box(&message).is_err());
+            }
+            for message in [
+                FromBox::StickRemoved {},
+                FromBox::InstallComplete {},
+                FromBox::JoinAccepted {},
+            ] {
+                assert!(sequence.from_box(&message).is_err());
+            }
+            assert!(sequence.ready().is_err());
+        }
     }
 
     #[test]

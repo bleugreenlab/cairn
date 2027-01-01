@@ -1,11 +1,12 @@
 use std::time::Duration;
 
+use cairn_box_setup::wire::Sequence;
 use cairn_box_setup::{pair, resume, Identity, Offer, Paired, ResumePin};
-use cairn_db::storage::box_setups::{BoxSetup, ClosedReason, SetupState};
+use cairn_db::storage::box_setups::{BoxSetup, SetupState};
 use cairn_secret_store::box_setup_custody::CustodyError;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::host::{Host, HostError};
+use crate::host::{approved_act, Host, HostError};
 
 // WHY: only a completed pairing or resume makes one, and the next connection ends it, so a report cannot be credited to a box that did not send it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,11 +31,36 @@ impl SessionLink {
 pub struct Session<S> {
     pub link: SessionLink,
     pub paired: Paired<S>,
+    pub sequence: Sequence,
+}
+
+impl<S> Session<S> {
+    fn new(row: &BoxSetup, paired: Paired<S>) -> Self {
+        Self {
+            link: SessionLink::to(row),
+            paired,
+            sequence: sequence_from(row),
+        }
+    }
+}
+
+fn sequence_from(row: &BoxSetup) -> Sequence {
+    let install = approved_act(row).is_some_and(|act| act.is_install());
+    match row.state {
+        SetupState::Proceeding | SetupState::Installed => Sequence::resumed_after_proceed(),
+        SetupState::Ticketed if install => Sequence::resumed_after_proceed(),
+        SetupState::Ticketed | SetupState::Approved => Sequence::resumed_after_join_approval(),
+        SetupState::Waiting | SetupState::Paired | SetupState::Joined | SetupState::Closed => {
+            Sequence::paired()
+        }
+    }
 }
 
 fn connected(next: &mut BoxSetup, now_ms: i64) {
     next.connected_at_ms = Some(now_ms);
     next.connection = Some(next.revision + 1);
+    next.box_challenge = None;
+    next.box_challenge_for = None;
 }
 
 impl Host {
@@ -47,10 +73,7 @@ impl Host {
         let _connecting = self.connect(id)?;
         self.current(id).await?;
         let (paired, row) = pair(io, identity, |offer| self.admit(id, offer)).await?;
-        Ok(Session {
-            link: SessionLink::to(&row),
-            paired,
-        })
+        Ok(Session::new(&row, paired))
     }
 
     pub(crate) async fn admit(&self, id: &str, offer: Offer) -> Result<BoxSetup, HostError> {
@@ -72,7 +95,7 @@ impl Host {
             }
             let admitted = match row.box_pin {
                 None => {
-                    let now = self.now_ms();
+                    let now = self.now()?.wall_ms;
                     self.change(&row, |next| {
                         connected(next, now);
                         next.state = SetupState::Paired;
@@ -101,25 +124,20 @@ impl Host {
         identity: &Identity,
     ) -> Result<Session<S>, HostError> {
         let _connecting = self.connect(id)?;
-        let (row, active_at_ms) = self.current_and_activity(id).await?;
+        let (row, idle_ms) = self.current_and_idle(id).await?;
         let peer = row.box_pin.ok_or(HostError::WrongStep(row.state))?;
-        let idle = u64::try_from(self.now_ms() - active_at_ms)
-            .map_err(|_| HostError::NotOpen(Some(ClosedReason::ClockWentBack)))?;
-        let pin = ResumePin::from_stored(peer, Duration::from_millis(idle));
+        let pin = ResumePin::from_stored(peer, Duration::from_millis(idle_ms));
         let paired = resume(io, identity, pin).await?;
         let row = self.reconnected(&row).await?;
-        Ok(Session {
-            link: SessionLink::to(&row),
-            paired,
-        })
+        Ok(Session::new(&row, paired))
     }
 
-    // WHY: the box's challenge belonged to the old connection, so an approval it never acted on must be asked for again; one past proceed stands.
+    // WHY: the box's challenge belonged to the old connection, so an approval it never acted on must be asked for again; a join it accepted or an install past proceed stands.
     async fn reconnected(&self, row: &BoxSetup) -> Result<BoxSetup, HostError> {
-        let now = self.now_ms();
+        let now = self.now()?.wall_ms;
         self.change(row, |next| {
             connected(next, now);
-            if next.state == SetupState::Approved {
+            if next.state == SetupState::Approved && !next.approval_accepted {
                 next.state = SetupState::Paired;
                 next.act_json = None;
                 next.ceremony_id = None;

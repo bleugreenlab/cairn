@@ -175,6 +175,109 @@ async fn an_unpaired_or_idle_box_refuses_to_resume() {
 }
 
 #[test]
+fn an_offer_cannot_be_printed() {
+    trait Printable<Marker> {
+        fn check() {}
+    }
+    impl<T> Printable<()> for T {}
+    impl<T: std::fmt::Debug> Printable<u8> for T {}
+    <Offer as Printable<_>>::check();
+}
+
+#[tokio::test]
+async fn a_stick_with_two_pins_pairs_with_either_orchestrator_and_then_only_that_one() {
+    let (old, new) = (identity(), identity());
+    for (first, second) in [(&old, &new), (&new, &old)] {
+        let endpoint = BoxPairing::new(
+            identity(),
+            SETUP,
+            &StickToken::new(TOKEN),
+            vec![old.fingerprint(), new.fingerprint()],
+        )
+        .unwrap();
+        let (paired, accepted) = pair_with(&identity(), &endpoint).await;
+        assert!(paired.is_err() && accepted.is_err());
+        let (paired, accepted) = pair_with(first, &endpoint).await;
+        paired.unwrap();
+        assert_eq!(accepted.unwrap().pin().peer, first.fingerprint());
+        let (paired, accepted) = pair_with(second, &endpoint).await;
+        assert!(paired.is_err() && accepted.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_is_dropped_at_the_deadline() {
+    let orchestrator = identity();
+    let endpoint = stick_box(&orchestrator);
+    let (_silent, right) = duplex(4096);
+    let started = tokio::time::Instant::now();
+    assert!(matches!(
+        endpoint.accept(right).await,
+        Err(PairingError::Timeout)
+    ));
+    assert_eq!(started.elapsed(), HANDSHAKE_TIMEOUT);
+    let (paired, accepted) = pair_with(&orchestrator, &endpoint).await;
+    paired.unwrap();
+    accepted.unwrap();
+}
+
+#[tokio::test]
+async fn a_fifth_connection_is_refused_until_one_of_the_four_ends() {
+    let orchestrator = identity();
+    let endpoint = Arc::new(stick_box(&orchestrator));
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        let (silent, right) = duplex(4096);
+        let endpoint = endpoint.clone();
+        let accepting = tokio::spawn(async move { endpoint.accept(right).await.is_ok() });
+        held.push((silent, accepting));
+    }
+    while endpoint.connections.available_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let (_silent, right) = duplex(4096);
+    assert!(matches!(
+        endpoint.accept(right).await,
+        Err(PairingError::Busy)
+    ));
+    let (silent, ended) = held.pop().unwrap();
+    drop(silent);
+    assert!(!ended.await.unwrap());
+    let (paired, accepted) = pair_with(&orchestrator, &endpoint).await;
+    paired.unwrap();
+    accepted.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_or_cut_off_handshake_pairs_nothing_and_blocks_nothing() {
+    let orchestrator = identity();
+    let endpoint = stick_box(&orchestrator);
+    for sent in [
+        b"".as_slice(),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[0x16, 3, 1, 2, 0, 1, 0, 1, 0xfc, 3, 3],
+        &[0x17, 3, 3, 0, 1, 0],
+        &[0xff; 512],
+    ] {
+        let (mut left, right) = duplex(4096);
+        let peer = async {
+            let _ = left.write_all(sent).await;
+            let _ = left.shutdown().await;
+            let mut received = Vec::new();
+            let _ = left.read_to_end(&mut received).await;
+            received
+        };
+        let (received, accepted) = tokio::join!(peer, endpoint.accept(right));
+        assert!(accepted.is_err());
+        assert!(!received.windows(TOKEN.len()).any(|window| window == TOKEN));
+        assert!(endpoint.paired.lock().await.is_none());
+    }
+    let (paired, accepted) = pair_with(&orchestrator, &endpoint).await;
+    paired.unwrap();
+    accepted.unwrap();
+}
+
+#[test]
 fn fixed_pre_pair_inputs_survive_mutation() {
     for first in 0..=255 {
         for second in 0..=255 {

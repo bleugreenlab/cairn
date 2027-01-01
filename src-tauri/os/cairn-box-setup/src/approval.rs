@@ -11,6 +11,7 @@ use cairn_common::{
     security_key_verification,
 };
 
+use crate::wire::Sequence;
 use crate::{Fingerprint, Paired};
 
 pub const APPROVAL_LIFETIME: Duration = Duration::from_secs(600);
@@ -74,6 +75,12 @@ pub(crate) enum ChallengePurpose {
     Install { digest: [u8; 32], sequence: u64 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Authorized {
+    Join,
+    Install,
+}
+
 struct BoxChallenge {
     purpose: ChallengePurpose,
     channel: Arc<()>,
@@ -88,9 +95,19 @@ pub struct ApprovalSession {
     orchestrator: Fingerprint,
     keys: Vec<ApprovalKey>,
     challenge: Option<BoxChallenge>,
+    pub(crate) authorized: Option<Authorized>,
 }
 
 impl ApprovalSession {
+    // WHY: the box takes a ticket only for an approval it verified itself, so its own record chooses where a resumed connection starts. A box without a session starts at Sequence::paired.
+    pub fn resumed_sequence(&self) -> Sequence {
+        match self.authorized {
+            None => Sequence::paired(),
+            Some(Authorized::Join) => Sequence::resumed_after_join_approval(),
+            Some(Authorized::Install) => Sequence::resumed_after_proceed(),
+        }
+    }
+
     pub fn from_pairing<S>(
         paired: &Paired<S>,
         installation_id: String,
@@ -108,6 +125,7 @@ impl ApprovalSession {
             orchestrator: paired.pin().peer,
             keys,
             challenge: None,
+            authorized: None,
         })
     }
 
@@ -135,6 +153,7 @@ impl ApprovalSession {
     ) -> Result<[u8; 32], ApprovalError> {
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| ApprovalError::Random)?;
+        self.authorized = None;
         self.challenge = Some(BoxChallenge {
             purpose,
             channel: Arc::clone(channel),
@@ -158,7 +177,9 @@ impl ApprovalSession {
             act.target.box_challenge,
             ChallengePurpose::Join,
         )?;
-        self.verify(&encoded, signed.ceremony_id, signed.proof)
+        self.verify(&encoded, signed.ceremony_id, signed.proof)?;
+        self.authorized = Some(Authorized::Join);
+        Ok(())
     }
 
     pub(crate) fn audience(
@@ -275,6 +296,7 @@ mod tests {
             orchestrator: [1; 32],
             keys: Vec::new(),
             challenge: None,
+            authorized: None,
         };
         let original = Arc::new(());
         let resumed = Arc::new(());

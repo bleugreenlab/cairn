@@ -48,6 +48,12 @@ text_enum!(ClosedReason {
     RecordMismatch => "record_mismatch",
     ApprovalMismatch => "approval_mismatch",
     RemovalMismatch => "removal_mismatch",
+    ChangeRefused => "change_refused",
+});
+
+text_enum!(ChallengeFor {
+    Install => "install",
+    Join => "join",
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +77,18 @@ pub struct BoxSetup {
     pub connection: Option<u64>,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
+    pub box_challenge: Option<[u8; 32]>,
+    pub box_challenge_for: Option<ChallengeFor>,
+    pub removal_asked_boot_ms: Option<i64>,
+    pub approval_accepted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the {field} must be {min} to {max} characters without a zero byte")]
+pub struct DoesNotFit {
+    pub field: &'static str,
+    pub min: usize,
+    pub max: usize,
 }
 
 impl BoxSetup {
@@ -96,7 +114,29 @@ impl BoxSetup {
             connection: None,
             created_at_ms: now_ms,
             expires_at_ms,
+            box_challenge: None,
+            box_challenge_for: None,
+            removal_asked_boot_ms: None,
+            approval_accepted: false,
         }
+    }
+
+    // WHY: these repeat the table's own length checks, which are reached only after the sealed file has been written.
+    pub fn check(&self) -> Result<(), DoesNotFit> {
+        for (field, text, min, max) in [
+            ("act", &self.act_json, 2, 65_536),
+            ("executor id", &self.executor_id, 1, 200),
+            ("replaced executor id", &self.replaces_executor_id, 1, 200),
+            ("removal order", &self.removal_json, 2, 8192),
+        ] {
+            let fits = text.as_ref().is_none_or(|text| {
+                !text.contains('\0') && (min..=max).contains(&text.chars().count())
+            });
+            if !fits {
+                return Err(DoesNotFit { field, min, max });
+            }
+        }
+        Ok(())
     }
 
     pub fn close(&mut self, reason: ClosedReason) {
@@ -108,24 +148,24 @@ impl BoxSetup {
 const COLUMNS: &str = "id,revision,state,closed_reason,box_pin,stick_id,other_box_tried,\
      removal_asked_at_ms,removal_seen_at_ms,act_json,ceremony_id,executor_id,\
      replaces_executor_id,removal_json,connected_at_ms,connection,created_at_ms,\
-     expires_at_ms";
+     expires_at_ms,box_challenge,box_challenge_for,removal_asked_boot_ms,approval_accepted";
 
 fn unreadable() -> DbError {
     DbError::internal("unreadable box setup")
 }
 
-fn pin(text: &str) -> DbResult<[u8; 32]> {
+fn bytes(text: &str) -> DbResult<[u8; 32]> {
     if text.len() != 64 || !text.is_ascii() {
         return Err(unreadable());
     }
-    let mut pin = [0; 32];
-    for (byte, digits) in pin.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+    let mut bytes = [0; 32];
+    for (byte, digits) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         *byte = std::str::from_utf8(digits)
             .ok()
             .and_then(|digits| u8::from_str_radix(digits, 16).ok())
             .ok_or_else(unreadable)?;
     }
-    Ok(pin)
+    Ok(bytes)
 }
 
 fn setup(row: &Row) -> DbResult<BoxSetup> {
@@ -137,7 +177,7 @@ fn setup(row: &Row) -> DbResult<BoxSetup> {
             .opt_text(3)?
             .map(|reason| ClosedReason::parse(&reason))
             .transpose()?,
-        box_pin: row.opt_text(4)?.map(|text| pin(&text)).transpose()?,
+        box_pin: row.opt_text(4)?.map(|text| bytes(&text)).transpose()?,
         stick_id: row.text(5)?,
         other_box_tried: row.i64(6)? != 0,
         removal_asked_at_ms: row.opt_i64(7)?,
@@ -155,6 +195,13 @@ fn setup(row: &Row) -> DbResult<BoxSetup> {
             .map_err(|_| unreadable())?,
         created_at_ms: row.i64(16)?,
         expires_at_ms: row.i64(17)?,
+        box_challenge: row.opt_text(18)?.map(|text| bytes(&text)).transpose()?,
+        box_challenge_for: row
+            .opt_text(19)?
+            .map(|kind| ChallengeFor::parse(&kind))
+            .transpose()?,
+        removal_asked_boot_ms: row.opt_i64(20)?,
+        approval_accepted: row.i64(21)? != 0,
     })
 }
 
@@ -189,6 +236,14 @@ fn values(setup: &BoxSetup) -> DbResult<Vec<Value>> {
         integer(connection),
         Value::Integer(setup.created_at_ms),
         Value::Integer(setup.expires_at_ms),
+        setup
+            .box_challenge
+            .map_or(Value::Null, |challenge| Value::Text(lower_hex(&challenge))),
+        setup
+            .box_challenge_for
+            .map_or(Value::Null, |kind| Value::Text(kind.as_str().into())),
+        integer(setup.removal_asked_boot_ms),
+        Value::Integer(i64::from(setup.approval_accepted)),
     ])
 }
 
@@ -200,7 +255,7 @@ pub async fn insert(db: &LocalDb, new: &BoxSetup) -> DbResult<()> {
             conn.execute(
                 &format!(
                     "INSERT INTO box_setups({COLUMNS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,\
-                     ?11,?12,?13,?14,?15,?16,?17,?18)"
+                     ?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"
                 ),
                 values,
             )
@@ -231,7 +286,8 @@ async fn advance_conn(conn: &TrackedConnection, values: Vec<Value>) -> DbResult<
             "UPDATE box_setups SET revision=?2,state=?3,closed_reason=?4,box_pin=?5,\
              other_box_tried=?7,removal_asked_at_ms=?8,removal_seen_at_ms=?9,act_json=?10,\
              ceremony_id=?11,executor_id=?12,replaces_executor_id=?13,removal_json=?14,\
-             connected_at_ms=?15,connection=?16,expires_at_ms=?18 \
+             connected_at_ms=?15,connection=?16,expires_at_ms=?18,box_challenge=?19,\
+             box_challenge_for=?20,removal_asked_boot_ms=?21,approval_accepted=?22 \
              WHERE id=?1 AND revision=?2-1 AND state<>'closed' AND stick_id=?6 AND created_at_ms=?17",
             values,
         )
@@ -295,6 +351,10 @@ mod tests {
             box_pin: Some([0xab; 32]),
             connected_at_ms: Some(1500),
             connection: Some(2),
+            box_challenge: Some([0xcd; 32]),
+            box_challenge_for: Some(ChallengeFor::Join),
+            removal_asked_boot_ms: Some(7),
+            approval_accepted: true,
             ..from.clone()
         }
     }
@@ -361,6 +421,40 @@ mod tests {
                 wrong.connection = Some(1);
             }
             assert!(insert(&db, &wrong).await.is_err(), "{}", state.as_str());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_check_agrees_with_the_table_at_every_limit() {
+        type Field = fn(&mut BoxSetup) -> &mut Option<String>;
+        let db = migrated_test_db("box-setups-limits").await;
+        let fields: [(Field, usize, usize); 4] = [
+            (|row| &mut row.act_json, 2, 65_536),
+            (|row| &mut row.executor_id, 1, 200),
+            (|row| &mut row.replaces_executor_id, 1, 200),
+            (|row| &mut row.removal_json, 2, 8192),
+        ];
+        for (field, min, max) in fields {
+            for letter in ["x", "\u{e9}", "\u{1f600}"] {
+                for (length, fits) in [(min - 1, false), (min, true), (max, true), (max + 1, false)]
+                {
+                    let mut row = BoxSetup::new("stick".into(), 1000, 9000);
+                    row.replaces_executor_id = Some("old".into());
+                    row.removal_json = Some("{}".into());
+                    *field(&mut row) = Some(letter.repeat(length));
+                    assert_eq!(row.check().is_ok(), fits, "{letter} {length}");
+                    let stored = insert(&db, &row).await;
+                    assert_eq!(stored.is_ok(), fits, "{letter} {length}");
+                    if let Err(error) = stored {
+                        assert!(error.is_constraint(), "{error}");
+                    }
+                }
+            }
+            let mut row = BoxSetup::new("stick".into(), 1000, 9000);
+            for with_zero in ["\0", "\0abc", "abc\0"] {
+                *field(&mut row) = Some(with_zero.into());
+                assert!(row.check().is_err());
+            }
         }
     }
 

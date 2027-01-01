@@ -20,6 +20,7 @@ use super::*;
 use crate::approval::{ApprovalKey, ApprovalProof, OperatorSignature};
 use crate::image::tests::verified_image_fixture;
 use crate::pairing::tests::{identity, pair_with, stick_box, SETUP};
+use crate::wire::{self, tests::ticket};
 
 const CEREMONY: &str = "approval-1";
 const INSTALLATION: &str = "installation-1";
@@ -181,6 +182,9 @@ enum Case {
     Cancel,
     RemoteCancel,
     Disconnect,
+    RemovedBeforeReady,
+    RemovedWhileReady,
+    AnsweredTooLate,
 }
 
 #[tokio::test(start_paused = true)]
@@ -204,6 +208,9 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
         Case::Cancel,
         Case::RemoteCancel,
         Case::Disconnect,
+        Case::RemovedBeforeReady,
+        Case::RemovedWhileReady,
+        Case::AnsweredTooLate,
     ] {
         let mac = Mac::fixture();
         let orchestrator = identity();
@@ -359,41 +366,100 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
                 | Case::RemoteCancel
         );
         let pin = client.pin();
-        let decision = async move {
-            if reaches_proceed {
-                await_erase_ready(&mut client)
-                    .await
-                    .unwrap()
-                    .decide(case != Case::RemoteCancel)
-                    .await
-                    .unwrap();
+        let mut host_sequence = Sequence::install_approved();
+        let decision = async {
+            let waits = matches!(case, Case::RemovedWhileReady | Case::AnsweredTooLate);
+            if reaches_proceed || waits {
+                let ready = match await_erase_ready(&mut client, &mut host_sequence).await {
+                    Ok(BeforeErase::Ready(ready)) => ready,
+                    _ => panic!("the box is ready"),
+                };
+                if waits {
+                    tokio::time::sleep(PROCEED_TIMEOUT + Duration::from_secs(1)).await;
+                    let _ = ready.decide(true).await;
+                    let next = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        wire::receive::<_, FromBox>(&mut client),
+                    );
+                    assert!(!matches!(next.await, Ok(Ok(_))));
+                } else {
+                    ready.decide(case != Case::RemoteCancel).await.unwrap();
+                }
+            }
+            if case == Case::RemovedBeforeReady {
+                assert!(matches!(
+                    await_erase_ready(&mut client, &mut host_sequence).await,
+                    Ok(BeforeErase::StickRemoved)
+                ));
             }
             drop(client);
         };
         let cancelled = async {
-            if case != Case::Cancel {
-                std::future::pending::<()>().await;
+            match case {
+                Case::Cancel => {}
+                Case::RemovedBeforeReady => tokio::time::sleep(ERASE_COUNTDOWN / 2).await,
+                Case::RemovedWhileReady => {
+                    tokio::time::sleep(ERASE_COUNTDOWN + PROCEED_TIMEOUT / 2).await;
+                }
+                _ => std::future::pending::<()>().await,
             }
         };
-        let (result, ()) = tokio::join!(
-            authorize_erase(
+        let mut box_sequence = Sequence::install_approved();
+        let box_side = async {
+            let result = authorize_erase(
                 &mut session,
-                &mut server,
+                EraseChannel {
+                    paired: &mut server,
+                    sequence: &mut box_sequence,
+                },
                 &act,
                 SignedApproval {
                     ceremony_id: CEREMONY,
                     installation_id: INSTALLATION,
                     act_challenge: ceremony(),
-                    proof
+                    proof,
                 },
                 image,
                 &mut disk,
                 cancelled,
-            ),
-            decision,
-        );
+            )
+            .await;
+            let removed = FromBox::StickRemoved {};
+            match case {
+                Case::RemovedBeforeReady => {
+                    assert!(matches!(result, Err(EraseError::Cancelled)));
+                    box_sequence.from_box(&removed).unwrap();
+                    wire::send(&mut server, &removed).await.unwrap();
+                }
+                Case::RemovedWhileReady | Case::AnsweredTooLate => {
+                    assert!(matches!(result, Err(EraseError::Unanswered)));
+                    assert!(box_sequence.from_box(&removed).is_err());
+                    assert!(wire::send(&mut server, &removed).await.is_err());
+                    assert!(wire::receive::<_, wire::ToBox>(&mut server).await.is_err());
+                }
+                _ => {}
+            }
+            result
+        };
+        let (result, ()) = tokio::join!(box_side, decision);
+        if case == Case::RemovedWhileReady {
+            session
+                .resumed_sequence()
+                .from_box(&FromBox::StickRemoved {})
+                .unwrap();
+        }
+        assert!(session.resumed_sequence().to_box(&ticket()).is_err());
+        let finished = session
+            .resumed_sequence()
+            .from_box(&FromBox::InstallComplete {});
+        assert_eq!(finished.is_ok(), result.is_ok());
         match case {
             Case::Local | Case::Remote | Case::SecurityKey => {
+                for sequence in [&mut box_sequence, &mut host_sequence] {
+                    assert!(sequence.from_box(&FromBox::StickRemoved {}).is_err());
+                    sequence.from_box(&FromBox::InstallComplete {}).unwrap();
+                    sequence.to_box(&ticket()).unwrap();
+                }
                 result
                     .unwrap()
                     .erase(|_, disks| {
@@ -466,13 +532,17 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
             };
             let encoded = encode_cairnos_join(&join, audience(), ceremony()).unwrap();
             let fresh_signatures = mac.sign(&encoded.client_data_hash());
+            assert!(session.resumed_sequence().to_box(&ticket()).is_err());
             session
                 .authorize_join(&resumed, &join, signed_local(&fresh_signatures))
                 .unwrap();
+            session.resumed_sequence().to_box(&ticket()).unwrap();
             assert!(matches!(
                 session.authorize_join(&resumed, &join, signed_local(&fresh_signatures)),
                 Err(ApprovalError::Challenge)
             ));
+            session.issue_join_challenge(&resumed).unwrap();
+            assert!(session.resumed_sequence().to_box(&ticket()).is_err());
             assert_eq!(fs::read(&disk.path).unwrap(), SENTINEL);
         }
     }
