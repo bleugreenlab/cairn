@@ -31,6 +31,17 @@ pub fn skip_without_python() -> bool {
     true
 }
 
+pub fn skip_without_clones(folder: &Path) -> bool {
+    let support = crate::cow::probe(folder);
+    let Some(reason) = support.ineligible_reason() else {
+        return false;
+    };
+    let test = current_test_name();
+    eprintln!("skipping {test}: {reason}");
+    record_skip(&test, "volume-cannot-clone");
+    true
+}
+
 pub fn record_skip(test: &str, reason: &str) {
     if let Some(log) = std::env::var_os(SKIP_LOG_ENV) {
         record_skip_to(Path::new(&log), test, reason);

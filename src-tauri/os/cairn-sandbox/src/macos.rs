@@ -3539,6 +3539,16 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(leaked(&out), "lifting the login reopens it");
     }
 
+    fn skip_without_a_gh_login(unconfined: std::io::Result<std::process::Output>) -> bool {
+        if unconfined.is_ok_and(|output| output.status.success()) {
+            return false;
+        }
+        let test = cairn_common::skip_ledger::current_test_name();
+        eprintln!("skipping {test}: gh is absent or not signed in outside the fence");
+        cairn_common::skip_ledger::record_skip(&test, "gh-not-signed-in");
+        true
+    }
+
     #[test]
     fn gh_auth_status_fails_inside_the_fence_and_succeeds_outside_live() {
         if crate::skip_without_nested_sandbox(
@@ -3554,12 +3564,8 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             confinement.install_pre_exec(&mut command).unwrap();
             command.output()
         };
-        match status(&crate::Confinement::Unconfined) {
-            Ok(out) if out.status.success() => {}
-            _ => {
-                eprintln!("skipping: gh is absent or not signed in outside the fence");
-                return;
-            }
+        if skip_without_a_gh_login(status(&crate::Confinement::Unconfined)) {
+            return;
         }
         let dir = tempdir().unwrap();
         let fenced = crate::Confinement::Fenced(SandboxPolicy::for_run(dir.path(), &[], vec![]));

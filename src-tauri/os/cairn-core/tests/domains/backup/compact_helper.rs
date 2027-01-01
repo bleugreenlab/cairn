@@ -14,7 +14,7 @@ use cairn_storage::testing::MockS3;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
-use super::tests::{context, cow_supported, db_subject, orchestrator, seed};
+use super::tests::{context, db_subject, orchestrator, seed};
 
 const MIB: u64 = 1024 * 1024;
 const LONG_COPY_ROWS: u64 = 160;
@@ -200,7 +200,7 @@ async fn a_dropped_cancel_sender_is_not_a_cancellation() {
 #[tokio::test]
 async fn a_pass_cancelled_while_compacting_is_interrupted_and_leaves_no_staging() {
     let (orch, root) = orchestrator(None).await;
-    if !cow_supported(&root) {
+    if cairn_common::skip_ledger::skip_without_clones(&root) {
         return;
     }
     seed(&orch.db.local, LONG_COPY_ROWS, MIB as usize).await;

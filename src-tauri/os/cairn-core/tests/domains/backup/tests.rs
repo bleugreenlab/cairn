@@ -194,14 +194,6 @@ async fn settle(orch: &Orchestrator, id: &str) -> RestoreStatus {
     panic!("restore {id} did not settle");
 }
 
-pub(super) fn cow_supported(dir: &Path) -> bool {
-    let supported = cairn_common::cow::probe(dir).is_supported();
-    if !supported {
-        eprintln!("skipping: {} cannot clone by copy-on-write", dir.display());
-    }
-    supported
-}
-
 async fn row_digests(db: &LocalDb) -> Vec<(i64, String)> {
     db.query_all(
         "SELECT id, payload FROM backup_fill ORDER BY id",
@@ -215,7 +207,7 @@ async fn row_digests(db: &LocalDb) -> Vec<(i64, String)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     let (orch, root) = orchestrator(None).await;
-    if !cow_supported(&root) {
+    if cairn_common::skip_ledger::skip_without_clones(&root) {
         return;
     }
     seed_multipart(&orch.db.local).await;
@@ -529,7 +521,7 @@ async fn retention_uses_manifest_subseconds_and_falls_back_to_snapshot_ids() {
 #[tokio::test]
 async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_the_policy() {
     let (orch, root) = orchestrator(None).await;
-    if !cow_supported(&root) {
+    if cairn_common::skip_ledger::skip_without_clones(&root) {
         return;
     }
     seed_multipart(&orch.db.local).await;
@@ -1689,7 +1681,7 @@ fn test_cause() -> StorageCause {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_folder_destination_backs_up_on_its_own_and_a_missing_one_fails_alone() {
     let (orch, root) = booted_orchestrator().await;
-    if !cow_supported(&root) {
+    if cairn_common::skip_ledger::skip_without_clones(&root) {
         return;
     }
     seed_small(&orch.db.local).await;

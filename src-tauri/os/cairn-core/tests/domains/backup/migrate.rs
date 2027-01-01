@@ -21,9 +21,7 @@ use cairn_storage::testing::MockS3;
 use cairn_vcs::jj::testing::{git, git_stdout, init_project};
 use tokio::sync::watch;
 
-use super::tests::{
-    context, cow_supported, destination, holds_a_value, orchestrator, orchestrator_on, settings,
-};
+use super::tests::{context, destination, holds_a_value, orchestrator, orchestrator_on, settings};
 
 struct Source {
     orch: Orchestrator,
@@ -84,9 +82,6 @@ async fn add_project(db: &LocalDb, id: &str, repo: &Path, hidden: bool, workspac
 async fn source() -> Option<Source> {
     let jj = cairn_vcs::jj::testing::jj_bin()?;
     let (orch, home) = orchestrator(Some(&jj)).await;
-    if !cow_supported(&home) {
-        return None;
-    }
     std::fs::write(home.join(".gitignore"), "*\n!.gitignore\n!shared.rs\n").unwrap();
     init_project(&home);
     add_store(&orch, &home);
@@ -238,6 +233,9 @@ async fn hold_a_commit(source: &Source) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_local_home_moves_to_new_paths_and_a_failed_restore_leaves_nothing() {
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -479,6 +477,9 @@ async fn a_local_home_moves_to_new_paths_and_a_failed_restore_leaves_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn an_s3_home_moves_without_its_cache_and_never_strands_local_objects() {
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -614,6 +615,9 @@ fn entries(home: &Path) -> std::collections::BTreeSet<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_credential_anywhere_in_the_homes_history_blocks_the_move() {
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -731,6 +735,9 @@ async fn a_credential_anywhere_in_the_homes_history_blocks_the_move() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_restore_never_places_a_homes_own_files_from_its_repository() {
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -778,6 +785,9 @@ async fn a_quiet_installation_exports_itself_once_its_access_is_reserved() {
     use std::os::unix::fs::PermissionsExt;
 
     secret_store::open_for_test();
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -949,6 +959,9 @@ fn manifest_of(folder: &Path, snapshot: &SnapshotId) -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_database_or_repository_swapped_under_its_own_id_is_never_placed() {
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -1039,6 +1052,9 @@ fn send(from: &Path, to: &Path) {
 async fn leaving_cairns_own_repository_behind_warns_of_open_work_that_cannot_go_on() {
     use cairn_core::projects::crud::bootstrap_local_workspace;
 
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -1134,6 +1150,9 @@ async fn a_pause_that_fails_puts_the_record_back_and_stops_no_work() {
         .unwrap()
         .ensure_group("paused")
         .unwrap();
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -1395,6 +1414,9 @@ async fn clearing_a_waiting_home_takes_only_what_the_move_placed_and_can_be_fini
         .unwrap()
         .ensure_group("cleared")
         .unwrap();
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };
@@ -1642,6 +1664,9 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
         .unwrap()
         .ensure_group("moved")
         .unwrap();
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
     let Some(source) = source().await else {
         return;
     };

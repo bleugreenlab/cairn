@@ -4005,15 +4005,27 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn skip_credential_probe_when_home_unwritable(reason: &str) -> bool {
+        if !reason.starts_with("create the probe home") {
+            return false;
+        }
+        let test = cairn_common::skip_ledger::current_test_name();
+        eprintln!("skipping {test}: this process cannot write its own home: {reason}");
+        cairn_common::skip_ledger::record_skip(&test, "worktree-fence");
+        true
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_operator_credential_probe_reports_what_this_platform_enforces() {
         let witness = match probe_operator_credential_read() {
             Ok(witness) => witness,
-            Err(reason) if reason.starts_with("create the probe home") => {
-                eprintln!("skipping: this process cannot write its own home: {reason}");
-                return;
+            Err(reason) => {
+                if skip_credential_probe_when_home_unwritable(&reason) {
+                    return;
+                }
+                panic!("the probe runs on unix: {reason}");
             }
-            Err(reason) => panic!("the probe runs on unix: {reason}"),
         };
         eprintln!(
             "operator credential read witness: controls={}, crossing={}, {}",
@@ -4473,14 +4485,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_login_probe_asks_gits_own_credential_helper() {
-        if std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("skipping: no git");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let home = root.join("home");
