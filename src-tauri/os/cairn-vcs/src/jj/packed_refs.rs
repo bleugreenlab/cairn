@@ -1,4 +1,4 @@
-use cairn_common::lock_proof::{self, LOCK_WAIT};
+use cairn_common::lock_proof::{self, Removal, LOCK_WAIT};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -147,16 +147,15 @@ fn heal_stale_lock(
     let Some(lock) = scope.lock_path() else {
         return Ok(false);
     };
-    let Some(identity) =
-        lock_proof::prove_abandoned(&lock, stale_after).map_err(|error| error.to_string())?
-    else {
-        return Ok(false);
-    };
-    if !lock_proof::remove_proven(&lock, identity)? {
-        return Err(format!(
-            "refused to remove {} because the lock was replaced after stale-lock proof",
-            lock.display()
-        ));
+    match lock_proof::remove_abandoned(&lock, stale_after).map_err(|error| error.to_string())? {
+        Removal::Removed => {}
+        Removal::Held | Removal::TooRecent | Removal::Missing => return Ok(false),
+        Removal::Replaced => {
+            return Err(format!(
+                "refused to remove {} because the lock was replaced after stale-lock proof",
+                lock.display()
+            ));
+        }
     }
     log::warn!(
         "{ctx}: removed proven-stale packed-refs lock {} after waiting {:.1}s; no live process has it open",
@@ -837,11 +836,11 @@ mod tests {
         let stale = give_up_diagnosis(scope, None, |_| Ok(None));
         assert!(stale.starts_with(STALE_DIAGNOSIS), "{stale}");
 
-        let timeout = lock_proof::LockProofError::TimedOut(lock);
-        let refusal = give_up_diagnosis(scope, Some(&timeout.to_string()), |_| {
+        let withheld = lock_proof::LockProofError::Withheld("pid 7 (git)".into());
+        let refusal = give_up_diagnosis(scope, Some(&withheld.to_string()), |_| {
             panic!("a failed proof must not start another holder probe")
         });
-        let unanswered = give_up_diagnosis(scope, None, |_| Err(timeout));
+        let unanswered = give_up_diagnosis(scope, None, |_| Err(withheld));
         for diagnosis in [refusal, unanswered] {
             assert!(diagnosis.contains("lock holder unknown"), "{diagnosis}");
             assert!(!diagnosis.contains("no live holder"), "{diagnosis}");

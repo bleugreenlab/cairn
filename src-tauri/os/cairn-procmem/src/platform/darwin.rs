@@ -60,6 +60,10 @@ pub struct ProcBsdShortInfo {
 const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
 
 impl ProcBsdShortInfo {
+    pub fn command(&self) -> String {
+        crate::fd_census::c_name(&self.pbsi_comm)
+    }
+
     pub fn is_another_users(&self, uid: libc::uid_t) -> bool {
         uid != 0 && ![self.pbsi_uid, self.pbsi_ruid, self.pbsi_svuid].contains(&uid)
     }
@@ -84,6 +88,108 @@ pub fn read_short_info(pid: u32) -> Result<ProcBsdShortInfo, std::io::Error> {
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+// WHY: libproc answers 0 both for an empty listing and for a failure, and only errno tells them
+// apart.
+fn listed<T>(
+    buffer: &mut [T],
+    call: impl FnOnce(*mut libc::c_void, libc::c_int) -> libc::c_int,
+) -> std::io::Result<usize> {
+    let bytes =
+        libc::c_int::try_from(std::mem::size_of_val(buffer)).map_err(std::io::Error::other)?;
+    let pointer = if buffer.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        buffer.as_mut_ptr().cast()
+    };
+    // SAFETY: errno is this thread's own.
+    unsafe { *libc::__error() = 0 };
+    let answer = call(pointer, bytes);
+    if answer > 0 {
+        return Ok(answer as usize);
+    }
+    let error = std::io::Error::last_os_error();
+    if answer == 0 && error.raw_os_error() == Some(0) {
+        Ok(0)
+    } else {
+        Err(error)
+    }
+}
+
+pub fn list_all_pids() -> std::io::Result<Vec<u32>> {
+    let pids = crate::listing::read_whole(0_i32, |buffer| {
+        // SAFETY: the kernel is told the buffer's size in bytes. It answers a count of pids.
+        listed(buffer, |pointer, bytes| unsafe {
+            libc::proc_listallpids(pointer, bytes)
+        })
+    })?;
+    if pids.is_empty() {
+        return Err(std::io::Error::other("the kernel listed no processes"));
+    }
+    Ok(pids
+        .into_iter()
+        .filter(|pid| *pid > 0)
+        .map(|pid| pid as u32)
+        .collect())
+}
+
+pub fn list_descriptors(pid: u32) -> std::io::Result<Vec<libc::proc_fdinfo>> {
+    let blank = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
+    crate::listing::read_whole(blank, |buffer| {
+        // SAFETY: the kernel is told the buffer's size in bytes. It answers in bytes.
+        listed(buffer, |pointer, bytes| unsafe {
+            libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDLISTFDS, 0, pointer, bytes)
+        })
+        .map(|bytes| bytes / std::mem::size_of::<libc::proc_fdinfo>())
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnodeIdentity {
+    pub dev: u32,
+    pub ino: u64,
+}
+
+const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+
+#[repr(C)]
+struct VnodeFdInfo {
+    pfi: ProcFileInfo,
+    pvi: libc::vnode_info,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<VnodeFdInfo>() == 176,
+    "sizeof(struct vnode_fdinfo) in the macOS SDK; the kernel fills exactly this or refuses"
+);
+
+// WHY: the kernel authorises the process first, then the file exactly as `stat` by this caller
+// would be. PROC_PIDFDVNODEPATHINFO adds a path check, so it can refuse a file `stat` allows.
+pub fn vnode_identity(pid: u32, fd: i32) -> std::io::Result<VnodeIdentity> {
+    let size = std::mem::size_of::<VnodeFdInfo>() as libc::c_int;
+    // SAFETY: all-zero is a valid value for these plain C structs.
+    let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the buffer is `size` bytes and the kernel is told so.
+    let filled = unsafe {
+        libc::proc_pidfdinfo(
+            pid as libc::c_int,
+            fd,
+            PROC_PIDFDVNODEINFO,
+            (&mut info as *mut VnodeFdInfo).cast(),
+            size,
+        )
+    };
+    if filled != size {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(VnodeIdentity {
+        dev: info.pvi.vi_stat.vst_dev,
+        ino: info.pvi.vi_stat.vst_ino,
+    })
 }
 
 pub fn read_unreaped_child(pid: u32) -> Result<KernelProcess, String> {
@@ -287,8 +393,9 @@ pub fn child_pids(ppid: u32) -> Option<Vec<u32>> {
 const PROX_FDTYPE_PIPE: u32 = 6;
 const PROC_PIDFDPIPEINFO: libc::c_int = 6;
 
+// WHY: mirrors `struct proc_fileinfo` from <sys/proc_info.h>.
 #[repr(C)]
-struct ProcFileInfo {
+pub struct ProcFileInfo {
     fi_openflags: u32,
     fi_status: u32,
     fi_offset: libc::off_t,
@@ -424,44 +531,7 @@ struct Descriptors {
 }
 
 fn descriptor_counts(pid: i32) -> std::io::Result<Descriptors> {
-    const LISTING_HEADROOM: usize = 32;
-    let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
-    // SAFETY: a null buffer asks only for the size.
-    let needed =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if needed < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if needed == 0 {
-        let error = std::io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(0) | None => Ok(Descriptors {
-                pipe_fds: 0,
-                total_fds: 0,
-                pipes: Vec::new(),
-                pipe_reads_failed: 0,
-            }),
-            _ => Err(error),
-        };
-    }
-    let capacity = needed as usize / entry_size + LISTING_HEADROOM;
-    let mut entries: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
-    // SAFETY: the buffer has room for `capacity` entries and the kernel is
-    // told that many bytes.
-    let filled = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            entries.as_mut_ptr().cast(),
-            (capacity * entry_size) as libc::c_int,
-        )
-    };
-    if filled <= 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the kernel initialized `filled` bytes of whole entries.
-    unsafe { entries.set_len(filled as usize / entry_size) };
+    let entries = list_descriptors(pid as u32)?;
     let pipe_fds: Vec<i32> = entries
         .iter()
         .filter(|entry| entry.proc_fdtype == PROX_FDTYPE_PIPE)
@@ -697,6 +767,46 @@ mod tests {
             Ok(None),
             "a closed descriptor is gone, not a failed read"
         );
+    }
+
+    #[test]
+    fn every_descriptor_is_listed_and_a_files_identity_is_what_stat_says() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let held: Vec<_> = (0..100).map(|_| file.try_clone().unwrap()).collect();
+        let pid = std::process::id();
+        let listed = list_descriptors(pid).unwrap();
+        for file in &held {
+            assert!(listed.iter().any(|entry| entry.proc_fd == file.as_raw_fd()));
+        }
+        let metadata = file.metadata().unwrap();
+        assert_eq!(
+            vnode_identity(pid, file.as_raw_fd()).unwrap(),
+            VnodeIdentity {
+                dev: metadata.dev() as u32,
+                ino: metadata.ino(),
+            }
+        );
+        assert_eq!(
+            vnode_identity(pid, -1).unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+    }
+
+    #[test]
+    fn another_users_descriptors_are_refused_not_reported_empty() {
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let listed = list_descriptors(1).map(|entries| entries.len());
+        assert_eq!(listed.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            vnode_identity(1, -1).unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert!(list_all_pids().unwrap().contains(&1));
     }
 
     #[test]

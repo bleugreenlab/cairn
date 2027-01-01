@@ -91,6 +91,8 @@ pub mod pq;
 pub mod pr_action;
 pub mod preview_shell;
 pub mod private_file;
+#[cfg(all(test, unix))]
+mod test_child;
 
 pub const SANDBOXED_DOCUMENT_JS: &str = include_str!("sandboxed_document.js");
 pub mod process_exit;

@@ -103,6 +103,7 @@ pub fn wait_until_ended(_home: &Path, _limit: std::time::Duration) -> Result<All
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::test_child::TestChild;
     use std::process::{Command, Stdio};
 
     const SHORT: Duration = Duration::from_millis(300);
@@ -115,20 +116,19 @@ mod tests {
 
         let first = mark(home.path()).unwrap();
         let second = mark(home.path()).unwrap();
-        let mut child = Command::new("/bin/sleep")
-            .arg("60")
-            .env_clear()
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = TestChild::spawn(
+            Command::new("/bin/sleep")
+                .arg("60")
+                .env_clear()
+                .stdin(Stdio::null()),
+        );
         drop((first, second));
         let refusal = wait_until_ended(home.path(), SHORT).err().unwrap();
         assert!(
             refusal.contains(&format!("sleep (process {})", child.id())),
             "{refusal}"
         );
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child);
         let ended = wait_until_ended(home.path(), Duration::from_secs(5)).unwrap();
         assert!(
             mark(home.path()).is_err(),

@@ -12455,6 +12455,11 @@ pub struct LearnedResourceEstimate {
 /// message or field changes, and a remote executor never receives the variable.
 /// What a runner gets wrong talking to an older executor: nothing; the two
 /// agree on every frame, and an older executor ignores the variable.
+///
+/// A process on macOS has the kernel delete an abandoned Git lock only if nothing
+/// has it open, and names a lock's holder itself instead of starting `lsof`. Each
+/// peer does this only on its own machine and sends no new message or field, so an
+/// older executor keeps using `lsof` and its runner reads the same reports.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]

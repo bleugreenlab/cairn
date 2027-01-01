@@ -2,6 +2,8 @@ pub mod census;
 pub mod cpu_detail;
 pub mod fd_census;
 pub mod identity;
+#[cfg(any(target_os = "macos", test))]
+mod listing;
 mod membership;
 pub mod platform;
 pub mod resources;
