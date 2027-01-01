@@ -12449,6 +12449,12 @@ pub struct LearnedResourceEstimate {
 /// name and certificate pin are the same, and no message or field changes. An
 /// older executor still resolves the name for each new connection, and the runner
 /// serves both alike.
+///
+/// A runner tells the colocated executor it launches which process to watch, in
+/// an environment variable, and that executor stops when the process dies. No
+/// message or field changes, and a remote executor never receives the variable.
+/// What a runner gets wrong talking to an older executor: nothing; the two
+/// agree on every frame, and an older executor ignores the variable.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]

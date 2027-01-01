@@ -276,6 +276,7 @@ pub const CACHE_HOME_ENV: &str = "CAIRN_CACHE_HOME";
 pub const BUILD_ROOT_MARKER: &str = ".cairn-build-root";
 pub const BUILD_ROOT_ENV: &str = "CAIRN_EXECUTOR_BUILD_ROOT";
 pub const BUILD_ROOT_ID_ENV: &str = "CAIRN_EXECUTOR_BUILD_ROOT_ID";
+pub const LAUNCHING_PARENT_PID_ENV: &str = "CAIRN_EXECUTOR_PARENT_PID";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
