@@ -28,8 +28,9 @@ fn account_uri(account_id: &str) -> String {
     format!("cairn://models/accounts/{account_id}")
 }
 
-fn pending_sign_in(orch: &Orchestrator, account_id: &str) -> Result<String, String> {
-    orch.pending_provider_sign_ins()
+async fn pending_sign_in(orch: &Orchestrator, account_id: &str) -> Result<String, String> {
+    let sign_in_ref = orch
+        .pending_provider_sign_ins()
         .into_iter()
         .find(|pending| pending.account_id.as_deref() == Some(account_id))
         .map(|pending| pending.sign_in_ref)
@@ -38,7 +39,14 @@ fn pending_sign_in(orch: &Orchestrator, account_id: &str) -> Result<String, Stri
                 "No sign-in is pending for account `{account_id}`. Start one with patch {{action:\"sign_in\"}} on {}, or append {{provider}} to cairn://models/accounts for a new account.",
                 account_uri(account_id)
             )
-        })
+        })?;
+    let origin = orch.sign_in_origin(&sign_in_ref).await?;
+    if origin.is_some_and(|origin| origin.device.is_some()) {
+        return Err(format!(
+            "The operator started account `{account_id}`'s sign-in from one of their own devices, so only that device or the Cairn desktop can finish or cancel it."
+        ));
+    }
+    Ok(sign_in_ref)
 }
 
 pub(super) fn started(
@@ -223,7 +231,7 @@ pub(super) async fn dispatch(
                 .clone()
                 .map_or(SignInTarget::New, SignInTarget::Account);
             let start = orch
-                .start_provider_sign_in(provider, target, None, initiator)
+                .start_provider_sign_in(provider, target, None, false, initiator)
                 .await
                 .map_err(|error| fail(clean_failure_text(error.recordable())))?;
             started(
@@ -234,7 +242,7 @@ pub(super) async fn dispatch(
             )
         }
         ModelAccountChange::SubmitCode { account_id, code } => {
-            let sign_in_ref = pending_sign_in(orch, &account_id).map_err(fail)?;
+            let sign_in_ref = pending_sign_in(orch, &account_id).await.map_err(fail)?;
             if dry_run {
                 return Ok(Some(format!(
                     "Would hand the pasted code to account `{account_id}`'s pending sign-in."
@@ -256,7 +264,7 @@ pub(super) async fn dispatch(
             }
         }
         ModelAccountChange::CancelSignIn { account_id } => {
-            let sign_in_ref = pending_sign_in(orch, &account_id).map_err(fail)?;
+            let sign_in_ref = pending_sign_in(orch, &account_id).await.map_err(fail)?;
             if dry_run {
                 return Ok(Some(format!(
                     "Would end account `{account_id}`'s pending sign-in."

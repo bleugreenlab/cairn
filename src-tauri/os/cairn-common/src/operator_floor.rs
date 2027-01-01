@@ -9,7 +9,7 @@ mod remote_desktop;
 
 pub use remote_desktop::{
     may_need_signature, remote_desktop_exceptions, remote_desktop_refusal, remote_page_exceptions,
-    MAC_APP_COMMANDS, REMOTE_DESKTOP_EXCEPTIONS,
+    GITHUB_SETUP, MAC_APP_COMMANDS, REMOTE_DESKTOP_EXCEPTIONS,
 };
 
 #[derive(Clone, Copy)]

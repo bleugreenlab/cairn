@@ -22,6 +22,11 @@ impl SignInInitiator {
         self.attribution.as_ref().map(|(principal, _)| principal)
     }
 
+    fn device(&self) -> Option<&str> {
+        let (_, appearance) = self.attribution.as_ref()?;
+        super::device_sign_ins::device_of(appearance)
+    }
+
     pub fn attributed(
         principal: PrincipalRef,
         appearance: AppearanceSnapshot,
@@ -369,6 +374,7 @@ impl Orchestrator {
         provider: RoutedProvider,
         target: SignInTarget,
         project_id: Option<String>,
+        device_code: bool,
         initiator: SignInInitiator,
     ) -> Result<SignInStart, SignInError> {
         self.start_provider_sign_in_with_ref(
@@ -376,6 +382,7 @@ impl Orchestrator {
             provider,
             target,
             project_id,
+            device_code,
             initiator,
         )
         .await
@@ -387,8 +394,40 @@ impl Orchestrator {
         provider: RoutedProvider,
         target: SignInTarget,
         project_id: Option<String>,
+        device_code: bool,
         initiator: SignInInitiator,
     ) -> Result<SignInStart, SignInError> {
+        let device = initiator.device().map(ToString::to_string);
+        let started = self
+            .begin_provider_sign_in(
+                sign_in_ref,
+                provider,
+                target,
+                project_id,
+                device_code,
+                initiator,
+            )
+            .await?;
+        if let (Some(device), SignInStart::Pending { sign_in_ref, .. }) = (device, &started) {
+            self.end_sign_in_when_device_leaves(sign_in_ref, &device);
+        }
+        Ok(started)
+    }
+
+    async fn begin_provider_sign_in(
+        &self,
+        sign_in_ref: String,
+        provider: RoutedProvider,
+        target: SignInTarget,
+        project_id: Option<String>,
+        device_code: bool,
+        initiator: SignInInitiator,
+    ) -> Result<SignInStart, SignInError> {
+        if device_code && provider != RoutedProvider::Codex {
+            return Err(SignInError::BadRequest(
+                "Only a Codex sign-in can use a device code.".into(),
+            ));
+        }
         if provider == RoutedProvider::Agy {
             return self
                 .start_agy_sign_in(sign_in_ref, target, project_id, initiator)
@@ -414,6 +453,7 @@ impl Orchestrator {
                     provider,
                     target,
                     project_id,
+                    device_code,
                 },
             )
             .await

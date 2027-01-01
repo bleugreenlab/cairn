@@ -725,8 +725,15 @@ pub async fn register_client(
     if !status.is_success() {
         return Err(format!("Client registration returned {status}: {body}"));
     }
-    let parsed: RegistrationResponse = serde_json::from_str(&body)
-        .map_err(|e| format!("Invalid client registration response: {e}: {body}"))?;
+    // WHY: the body can carry the new client's secret, and serde quotes the value it stumbled on.
+    let parsed: RegistrationResponse = serde_json::from_str(&body).map_err(|e| {
+        format!(
+            "Invalid client registration response ({:?} error at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        )
+    })?;
     Ok(ClientCredentials {
         client_id: parsed.client_id,
         client_secret: parsed.client_secret,

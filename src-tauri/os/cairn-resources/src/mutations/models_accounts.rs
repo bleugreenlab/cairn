@@ -378,6 +378,7 @@ mod tests {
     #[test]
     fn a_new_antigravity_sign_in_takes_its_code_before_the_account_exists() {
         let pending = [PendingSignIn {
+            user_code: None,
             sign_in_ref: "ref".into(),
             provider: RoutedProvider::Agy,
             account_id: Some("acc_new".into()),

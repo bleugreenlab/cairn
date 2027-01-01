@@ -1,3 +1,5 @@
+mod sign_in_return;
+
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,7 +24,7 @@ use cairn_common::operator_floor::{
     may_need_signature, page_approvals, remote_page_exceptions, REMOTE_CLIENT_COMMANDS,
 };
 use cairn_common::preview_shell;
-use cairn_common::remote_gui::DeviceStatus;
+use cairn_common::remote_gui::{DeviceStatus, SIGN_IN_RETURN};
 use futures::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::Deserialize;
@@ -279,6 +281,7 @@ impl CursorTable {
 }
 
 struct Inner {
+    returns: sign_in_return::Returns,
     host: String,
     origin: String,
     cookie_name: String,
@@ -354,6 +357,19 @@ impl Inner {
                     .find(|session| same(&session.cookie, value))
                     .cloned()
             })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn page_call(&self, headers: &HeaderMap) -> Result<(), Response> {
+        let session = self
+            .session(headers)
+            .ok_or_else(|| refusal(StatusCode::UNAUTHORIZED, "no session"))?;
+        headers
+            .get(CSRF_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| same(value, &session.csrf))
+            .map(|_| ())
+            .ok_or_else(|| refusal(StatusCode::FORBIDDEN, "missing or wrong CSRF token"))
     }
 
     fn mint_session(&self) -> Session {
@@ -542,6 +558,7 @@ impl Bridge {
         let listener = bind_loopback(config.preferred_port).await?;
         let port = listener.local_addr()?.port();
         let inner = Inner {
+            returns: Default::default(),
             host: format!("127.0.0.1:{port}"),
             origin: format!("http://127.0.0.1:{port}"),
             cookie_name: format!("cairn_gui_{port}"),
@@ -621,6 +638,11 @@ impl Bridge {
             .route("/_cairn/invoke", axum::routing::post(invoke))
             .route("/_cairn/events", get(events))
             .route(preview_shell::PATH, get(previews_shell))
+            .route(SIGN_IN_RETURN, get(sign_in_return::arrive))
+            .route(
+                "/_cairn/sign-in-return",
+                axum::routing::post(sign_in_return::take),
+            )
             .fallback(get(assets))
             .layer(middleware::from_fn_with_state(self.0.clone(), boundary))
             .with_state(self.0.clone())
@@ -793,16 +815,8 @@ fn relay(reply: InvokeResponse) -> Response {
 
 async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let Some(session) = inner.session(&parts.headers) else {
-        return refusal(StatusCode::UNAUTHORIZED, "no session");
-    };
-    let csrf_ok = parts
-        .headers
-        .get(CSRF_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| same(value, &session.csrf));
-    if !csrf_ok {
-        return refusal(StatusCode::FORBIDDEN, "missing or wrong CSRF token");
+    if let Err(refused) = inner.page_call(&parts.headers) {
+        return refused;
     }
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
         return refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
@@ -1109,6 +1123,8 @@ async fn assets(State(inner): State<Arc<Inner>>, uri: Uri, headers: HeaderMap) -
 
 #[cfg(test)]
 mod tests {
+    mod sign_in_return;
+
     use super::*;
     use crate::approval::{Approver, Decision, Prompt};
     use crate::BundleCache;

@@ -332,7 +332,17 @@ impl SignIn {
     }
 
     pub async fn save(self, auth: StoredAuth) -> Result<(), String> {
+        self.save_while(auth, ()).await
+    }
+
+    // WHY: `held` goes with the work, which carries on if the caller stops waiting for it.
+    pub async fn save_while(
+        self,
+        auth: StoredAuth,
+        held: impl Send + 'static,
+    ) -> Result<(), String> {
         off_the_runtime(move || {
+            let _held = held;
             save(&self.server, &auth)?;
             self.login.lease.forget_unsaved();
             Ok(())
@@ -1571,6 +1581,24 @@ mod tests {
         assert!(get_valid_access_token("draining", None).await.is_err());
         assert_eq!(issuer.counts(), (1, 0));
         assert_eq!(status("draining").state, "authorized");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_sign_in_holds_is_let_go_only_once_it_is_stored() {
+        struct Held(std::sync::mpsc::Sender<bool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let _ = self.0.send(load("held-sign-in").unwrap().is_some());
+            }
+        }
+        open_for_test();
+        let (released, stored_by_then) = std::sync::mpsc::channel();
+        let sign_in = SignIn::begin("held-sign-in").await.unwrap();
+        sign_in
+            .save_while(sample("held"), Held(released))
+            .await
+            .unwrap();
+        assert!(stored_by_then.recv().unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

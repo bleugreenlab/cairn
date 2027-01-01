@@ -18,7 +18,8 @@ use cairn_platform::stack::off_frame;
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
 use tokio::sync::{
-    watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, RwLock as AsyncRwLock, Semaphore,
+    watch, Mutex as AsyncMutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
+    OwnedSemaphorePermit, RwLock as AsyncRwLock, Semaphore,
 };
 use tokio::time::{error::Elapsed, sleep, timeout};
 use turso::{
@@ -600,6 +601,7 @@ pub struct LocalDb {
     retry: RetryConfig,
     provider_admission_changes: watch::Sender<u64>,
     remote_client_changes: watch::Sender<u64>,
+    remote_client_access: Arc<AsyncRwLock<()>>,
     instance: u64,
     mutation_generation: AtomicU64,
     private_content_store: OnceLock<Arc<dyn ContentStore>>,
@@ -694,6 +696,7 @@ impl LocalDb {
             retry,
             provider_admission_changes: watch::channel(0).0,
             remote_client_changes: watch::channel(0).0,
+            remote_client_access: Arc::new(AsyncRwLock::new(())),
             instance: next_instance(),
             mutation_generation: AtomicU64::new(0),
             private_content_store: OnceLock::new(),
@@ -990,6 +993,17 @@ impl LocalDb {
     pub fn remote_client_changed(&self) {
         self.remote_client_changes
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    // WHY: a login is stored outside this database, so no transaction can order it against a device's
+    // removal. The sign-in holds this from its check of the device until the login is stored, and a
+    // removal takes it alone. Taken before any transaction, and never twice by one holder.
+    pub async fn hold_remote_client_access(&self) -> OwnedRwLockReadGuard<()> {
+        self.remote_client_access.clone().read_owned().await
+    }
+
+    pub async fn end_remote_client_access(&self) -> OwnedRwLockWriteGuard<()> {
+        self.remote_client_access.clone().write_owned().await
     }
 
     pub fn subscribe_provider_admission_changes(&self) -> watch::Receiver<u64> {

@@ -16,6 +16,7 @@ use cairn_models::subscription::{
 };
 use tokio::sync::{mpsc, watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
+use super::device_sign_ins::DeviceAccess;
 use super::{account_events, Orchestrator};
 use crate::backends::agy::{
     self, IsolatedFailure, IsolatedOperation, LoginError, SignInPrompt, KEYCHAIN_UNUSABLE,
@@ -163,6 +164,7 @@ impl AgyProfiles {
 #[derive(Debug)]
 enum Failure {
     Cancelled,
+    DeviceLeft(String),
     Failed(SignInFailureKind, String),
 }
 
@@ -517,6 +519,7 @@ impl Orchestrator {
                     account_id: Some(id.clone()),
                     started_at: chrono::Utc::now().timestamp(),
                     open_url: None,
+                    user_code: None,
                 },
                 expected_email,
                 cancel,
@@ -570,6 +573,14 @@ impl Orchestrator {
                 Err(Failure::Cancelled) => (
                     SignInOutcome::Cancelled { account_id },
                     Err(SignInError::Failed("Antigravity sign-in cancelled".into())),
+                ),
+                Err(Failure::DeviceLeft(message)) => (
+                    SignInOutcome::Failed {
+                        kind: SignInFailureKind::Abandoned,
+                        account_id,
+                        reason: SignInReason::cairn(message.clone()),
+                    },
+                    Err(SignInError::Failed(message)),
                 ),
                 Err(Failure::Failed(kind, message)) => (
                     SignInOutcome::Failed {
@@ -641,6 +652,7 @@ impl Orchestrator {
             sign_in_ref,
             account_id: Some(pending_id),
             open_url,
+            user_code: None,
             warning: self.agy_login_warning().map(str::to_string),
         })
     }
@@ -656,7 +668,10 @@ impl Orchestrator {
                         email: email.clone(),
                         open_url,
                     }),
-                    None => Ok(SignInStatus::Pending { open_url }),
+                    None => Ok(SignInStatus::Pending {
+                        open_url,
+                        user_code: None,
+                    }),
                 });
         }
         self.subscriptions.sign_in_status(reference)
@@ -821,7 +836,7 @@ impl Orchestrator {
             }
             self.set_agy_phase(id, Some(reference), "staging_login")
                 .await?;
-            let (email, plan) = self.agy_login(run, id).await?;
+            let (email, plan, _access) = self.agy_login(run, id).await?;
             let found = self.edit_agy_store(|store| {
                 if let Some(existing) = store.agy_account_by_email(&email) {
                     Ok(Err(existing.id.clone()))
@@ -910,14 +925,24 @@ impl Orchestrator {
         &self,
         run: &SignInRun<'_>,
         id: &str,
-    ) -> Result<(String, Option<String>), Failure> {
-        let SignInRun { cli, cancelled, .. } = *run;
+    ) -> Result<(String, Option<String>, Option<DeviceAccess>), Failure> {
+        let SignInRun {
+            cli,
+            reference,
+            cancelled,
+            ..
+        } = *run;
         let login = cancellable(cancelled, cli.login(self, id, run.prompt)).await??;
         let status = cancellable(cancelled, cli.run(self, id, IsolatedOperation::Status)).await??;
         if *cancelled.borrow() {
             return Err(Failure::Cancelled);
         }
-        verified_login(login, status)
+        let (email, plan) = verified_login(login, status)?;
+        let access = self
+            .sign_in_device_may_finish(reference)
+            .await
+            .map_err(Failure::DeviceLeft)?;
+        Ok((email, plan, access))
     }
 
     async fn agy_reconnect(
@@ -979,7 +1004,10 @@ impl Orchestrator {
             self.disable_agy_profile(id, OLD_LOGIN_KEPT)?;
         }
         let login = match self.agy_login(run, id).await {
-            Ok((email, plan)) if expected.trim().to_lowercase() == email => Ok((email, plan)),
+            // WHY: claimed here, so a cancel that arrives after the login is still signed out below.
+            Ok((email, plan, access)) if expected.trim().to_lowercase() == email => {
+                self.begin_agy_publish(reference).map(|()| (plan, access))
+            }
             Ok(_) => Err(Failure::Failed(
                 SignInFailureKind::WrongAccount,
                 format!("Sign in as {expected}; a different Antigravity identity was not accepted"),
@@ -990,7 +1018,9 @@ impl Orchestrator {
             && (cli.asks_for_code()
                 || matches!(
                     &login,
-                    Err(Failure::Failed(SignInFailureKind::WrongAccount, _))
+                    Err(Failure::Failed(SignInFailureKind::WrongAccount, _)
+                        | Failure::DeviceLeft(_)
+                        | Failure::Cancelled)
                 ))
         {
             match cli.run(self, id, IsolatedOperation::Logout).await {
@@ -998,8 +1028,7 @@ impl Orchestrator {
                 _ => log::warn!("Antigravity could not sign out after a failed sign-in"),
             }
         }
-        let (_, plan) = login?;
-        self.begin_agy_publish(reference)?;
+        let (plan, _access) = login?;
         let info = self.edit_agy_store(|store| {
             let account = store
                 .accounts

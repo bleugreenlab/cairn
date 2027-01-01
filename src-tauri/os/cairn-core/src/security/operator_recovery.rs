@@ -310,6 +310,7 @@ pub async fn grant(
         .then(|| mac.approval_key_fingerprint.clone())
         .flatten();
     let (mac, confirmed, host_check) = (mac.clone(), confirmed.to_owned(), host_check.clone());
+    let _access = orch.db.local.end_remote_client_access().await;
     orch.db
         .local
         .exclusive(move |conn| {

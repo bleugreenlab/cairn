@@ -901,6 +901,14 @@ pub struct PendingAccountsSignIn {
     api_provider: crate::credentials::ApiProvider,
     login_id: String,
     manual_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_code: Option<cairn_models::subscription::UserCode>,
+}
+
+impl PendingAccountsSignIn {
+    pub fn sign_in_ref(&self) -> &str {
+        &self.login_id
+    }
 }
 
 pub(crate) type PendingAccountsSignIns =
@@ -969,12 +977,17 @@ async fn sign_in_account(
         Some(context.event_id().into()),
     )?;
     let reference = uuid::Uuid::new_v4().to_string();
+    // WHY: a card accepted on an enrolled device is finished there, and Codex's ordinary page would open
+    // on this machine instead.
+    let device_code = provider == RoutedProvider::Codex
+        && crate::orchestrator::device_sign_ins::device_of(&acceptance.appearance).is_some();
     let started = orch
         .start_provider_sign_in_with_ref(
             reference.clone(),
             provider,
             SignInTarget::New,
             None,
+            device_code,
             initiator,
         )
         .await
@@ -988,11 +1001,13 @@ async fn sign_in_account(
         SignInStart::Pending {
             sign_in_ref,
             open_url,
+            user_code,
             ..
         } if sign_in_ref == reference => PendingAccountsSignIn {
             api_provider: add.api_provider,
             login_id: sign_in_ref,
             manual_url: open_url,
+            user_code,
         },
         _ => return Err("Provider sign-in did not match the reviewed addition".into()),
     };
@@ -1009,7 +1024,9 @@ async fn sign_in_account(
             current.insert(id.clone(), pending.clone());
         }
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(240);
+    // WHY: a device code lasts fifteen minutes and settles itself, so this only bounds one that does not.
+    let patience = std::time::Duration::from_secs(if device_code { 16 * 60 } else { 240 });
+    let deadline = tokio::time::Instant::now() + patience;
     loop {
         if let Some(result) =
             request_sign_in_settlement(&orch.db.local, &reference, context.event_id(), provider)

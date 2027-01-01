@@ -119,6 +119,25 @@ pub struct SignInRequest {
     pub provider: RoutedProvider,
     pub target: SignInTarget,
     pub project_id: Option<String>,
+    pub device_code: bool,
+}
+
+// WHY: whoever holds this code while it lasts can attach their own login to the sign-in, so it has no
+// readable Debug form and is serialized only into the answer to whoever started the sign-in.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct UserCode(String);
+
+impl UserCode {
+    pub fn new(code: impl Into<String>) -> Self {
+        Self(code.into())
+    }
+}
+
+impl std::fmt::Debug for UserCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserCode(..)")
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,6 +155,8 @@ pub enum SignInStart {
         #[serde(rename = "manualUrl")]
         open_url: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        user_code: Option<UserCode>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
     },
 }
@@ -146,6 +167,8 @@ pub enum SignInStatus {
     Pending {
         #[serde(rename = "manualUrl", skip_serializing_if = "Option::is_none")]
         open_url: Option<String>,
+        #[serde(rename = "userCode", skip_serializing_if = "Option::is_none")]
+        user_code: Option<UserCode>,
     },
     Reconnecting {
         email: String,
@@ -276,6 +299,7 @@ pub struct PendingSignIn {
     pub account_id: Option<String>,
     pub started_at: i64,
     pub open_url: Option<String>,
+    pub user_code: Option<UserCode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +394,7 @@ mod tests {
             sign_in_ref: "abc".to_string(),
             account_id: None,
             open_url: Some("https://example.invalid/sign-in".to_string()),
+            user_code: None,
             warning: None,
         })
         .expect("serializes");
@@ -382,9 +407,22 @@ mod tests {
             })
         );
 
-        let waiting =
-            serde_json::to_value(SignInStatus::Pending { open_url: None }).expect("serializes");
+        let waiting = serde_json::to_value(SignInStatus::Pending {
+            open_url: None,
+            user_code: None,
+        })
+        .expect("serializes");
         assert_eq!(waiting, serde_json::json!({ "status": "pending" }));
+
+        let with_code = SignInStatus::Pending {
+            open_url: None,
+            user_code: Some(UserCode::new("ABCD-1234")),
+        };
+        assert!(!format!("{with_code:?}").contains("ABCD"));
+        assert_eq!(
+            serde_json::to_value(with_code).expect("serializes"),
+            serde_json::json!({ "status": "pending", "userCode": "ABCD-1234" })
+        );
 
         let invalid = serde_json::to_value(SubmitCodeResult::InvalidCode {
             message: "Invalid code.".to_string(),

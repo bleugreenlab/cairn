@@ -14,7 +14,7 @@ use crate::interface::session::{Secret, SecretEnv};
 pub use crate::sign_in::{
     store_codex_sign_in, PendingSignIn, SignInError, SignInFailureKind, SignInFuture,
     SignInOutcome, SignInReason, SignInRecordError, SignInRequest, SignInStart, SignInStatus,
-    SignInTarget, SubmitCodeResult,
+    SignInTarget, SubmitCodeResult, UserCode,
 };
 use crate::types::usage::{ProviderUsageResetResult, ProviderUsageSnapshot};
 use serde_json::Value;
@@ -54,7 +54,27 @@ pub trait ModelHost: Send + Sync {
         project_id: Option<String>,
         target: &SignInTarget,
     ) -> Result<AccountInfo, SignInRecordError>;
+    // WHY: asked after a completion has claimed the sign-in's ending and before it stores anything, so
+    // a device whose access ended in between leaves no login behind. The answer is kept until the login
+    // is stored, because it may hold off what would withdraw it.
+    fn sign_in_may_complete(&self, _sign_in_ref: &str) -> Result<CompletionHold, String> {
+        Ok(CompletionHold::default())
+    }
     fn sign_in_settled(&self, sign_in_ref: &str, provider: RoutedProvider, outcome: SignInOutcome);
+}
+
+#[derive(Default)]
+#[must_use]
+pub struct CompletionHold {
+    _held: Option<Box<dyn Send>>,
+}
+
+impl CompletionHold {
+    pub fn new(held: impl Send + 'static) -> Self {
+        Self {
+            _held: Some(Box::new(held)),
+        }
+    }
 }
 
 pub trait Subscriptions: Send + Sync {
@@ -438,6 +458,7 @@ pub mod testing {
         provisional: bool,
         project_id: Option<String>,
         started_at: i64,
+        user_code: Option<UserCode>,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -937,6 +958,7 @@ pub mod testing {
     }
 
     pub const SIGN_IN_VERIFIER: &str = "pkce-verifier-never-shown";
+    pub const SCRIPTED_USER_CODE: &str = "SCRI-PTED";
     pub const SIGNED_IN_EMAIL: &str = "op@example.com";
     pub const SIGNED_IN_PLAN: &str = "max";
 
@@ -1037,22 +1059,27 @@ pub mod testing {
                 .unwrap()
                 .remove(sign_in_ref)
                 .ok_or("no pending Codex sign-in")?;
-            let account =
-                match host.record_codex_sign_in(auth_json, entry.project_id, &entry.target) {
-                    Ok(account) => account,
-                    Err(error) => {
-                        host.sign_in_settled(
-                            sign_in_ref,
-                            RoutedProvider::Codex,
-                            SignInOutcome::Failed {
-                                kind: error.kind,
-                                account_id: entry.target.account_id().map(ToString::to_string),
-                                reason: SignInReason::cairn(error.message.clone()),
-                            },
-                        );
-                        return Err(error.message);
-                    }
-                };
+            let recorded = host
+                .sign_in_may_complete(sign_in_ref)
+                .map_err(SignInRecordError::other)
+                .and_then(|_hold| {
+                    host.record_codex_sign_in(auth_json, entry.project_id, &entry.target)
+                });
+            let account = match recorded {
+                Ok(account) => account,
+                Err(error) => {
+                    host.sign_in_settled(
+                        sign_in_ref,
+                        RoutedProvider::Codex,
+                        SignInOutcome::Failed {
+                            kind: error.kind,
+                            account_id: entry.target.account_id().map(ToString::to_string),
+                            reason: SignInReason::cairn(error.message.clone()),
+                        },
+                    );
+                    return Err(error.message);
+                }
+            };
             host.sign_in_settled(
                 sign_in_ref,
                 RoutedProvider::Codex,
@@ -1277,6 +1304,9 @@ pub mod testing {
                             (account_id.map(ToString::to_string), false)
                         }
                     };
+                let user_code = request
+                    .device_code
+                    .then(|| UserCode::new(SCRIPTED_USER_CODE));
                 sign_ins.lock().unwrap().insert(
                     request.sign_in_ref.clone(),
                     ScriptedSignIn {
@@ -1286,10 +1316,12 @@ pub mod testing {
                         provisional,
                         project_id: request.project_id.clone(),
                         started_at: Self::now(),
+                        user_code: user_code.clone(),
                     },
                 );
                 Ok(SignInStart::Pending {
                     open_url: Some(Self::open_url(request.provider)),
+                    user_code,
                     warning: None,
                     sign_in_ref: request.sign_in_ref,
                     account_id,
@@ -1298,10 +1330,12 @@ pub mod testing {
         }
 
         fn sign_in_status(&self, sign_in_ref: &str) -> Result<SignInStatus, SignInError> {
-            if self.sign_ins.lock().unwrap().contains_key(sign_in_ref) {
-                Ok(SignInStatus::Pending { open_url: None })
-            } else {
-                Err(no_pending_sign_in())
+            match self.sign_ins.lock().unwrap().get(sign_in_ref) {
+                Some(entry) => Ok(SignInStatus::Pending {
+                    open_url: None,
+                    user_code: entry.user_code.clone(),
+                }),
+                None => Err(no_pending_sign_in()),
             }
         }
 
@@ -1385,6 +1419,7 @@ pub mod testing {
                     account_id: entry.account_id.clone(),
                     started_at: entry.started_at,
                     open_url: None,
+                    user_code: entry.user_code.clone(),
                 })
                 .collect();
             pending.sort_by_key(|entry| entry.started_at);

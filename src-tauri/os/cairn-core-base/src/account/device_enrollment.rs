@@ -1078,6 +1078,44 @@ mod tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn a_devices_access_ends_only_after_a_login_that_is_being_stored() {
+        let db = db().await;
+        let runner = "runner";
+        for act in ["revoke", "release", "revoke all"] {
+            let now = chrono::Utc::now().timestamp();
+            db.execute(
+                "INSERT INTO executor_enrollment_grants
+                 (token_hash, device_kind, runner_device_id, expires_at, created_at,
+                  enrolling_principal, remote_display_name, remote_host_identifiers)
+                 VALUES (?1, 'remote_client', ?2, ?3, ?4, 'owner', 'mac', json_array('mac'))",
+                params![hash(act), runner, now + 60, now],
+            )
+            .await
+            .unwrap();
+            let (id, _) = redeem(&db, runner, act, act.as_bytes()).await.unwrap();
+            let storing = db.hold_remote_client_access().await;
+            let ending = async {
+                match act {
+                    "revoke" => remote_client::revoke(&db, runner, &id).await.unwrap(),
+                    "release" => remote_client::release(&db, runner, &id).await.unwrap(),
+                    _ => remote_client::revoke_all(&db, runner).await.unwrap() == [id.clone()],
+                }
+            };
+            tokio::pin!(ending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut ending)
+                    .await
+                    .is_err(),
+                "{act}"
+            );
+            assert!(remote_client::is_enrolled(&db, runner, &id).await.unwrap());
+            drop(storing);
+            assert!(ending.await, "{act}");
+            assert!(!remote_client::is_enrolled(&db, runner, &id).await.unwrap());
+        }
+    }
+
     async fn redeem(
         db: &LocalDb,
         runner: &str,

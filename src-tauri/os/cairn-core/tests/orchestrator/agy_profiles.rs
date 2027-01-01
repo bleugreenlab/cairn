@@ -562,7 +562,8 @@ async fn removal_waits_for_profile_readers_and_retries_after_logout() {
 async fn until_link(orch: &Orchestrator, reference: &str) -> Option<String> {
     for _ in 0..500 {
         match orch.provider_sign_in_status(reference).unwrap() {
-            SignInStatus::Pending { open_url } | SignInStatus::Reconnecting { open_url, .. }
+            SignInStatus::Pending { open_url, .. }
+            | SignInStatus::Reconnecting { open_url, .. }
                 if open_url.is_some() =>
             {
                 return open_url

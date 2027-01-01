@@ -475,6 +475,7 @@ async fn an_antigravity_failure_is_explained_after_its_account_is_cleaned_up() {
             None,
             asks_for_code,
             cairn_models::subscription::SignInStart::Pending {
+                user_code: None,
                 sign_in_ref: "ref-agy".into(),
                 account_id: Some(id.into()),
                 open_url: open_url.map(Into::into),

@@ -1366,6 +1366,18 @@ impl cairn_models::subscription::ModelHost for Orchestrator {
         Ok(account)
     }
 
+    fn sign_in_may_complete(
+        &self,
+        sign_in_ref: &str,
+    ) -> Result<cairn_models::subscription::CompletionHold, String> {
+        let orch = self.clone();
+        let sign_in_ref = sign_in_ref.to_string();
+        cairn_core_base::storage::run_db_blocking(move || async move {
+            orch.sign_in_device_may_finish(&sign_in_ref).await
+        })
+        .map(cairn_models::subscription::CompletionHold::new)
+    }
+
     fn sign_in_settled(
         &self,
         sign_in_ref: &str,

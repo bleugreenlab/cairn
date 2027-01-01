@@ -14,6 +14,7 @@ const PROVISIONING: &str =
     "devices are set up over SSH only from the orchestrator's own machine; enroll one with a code instead";
 const LOCAL_MCP: &str = "it writes the configuration of agents installed on the orchestrator's machine; run `cairn mcp` there";
 const HOST_REPORT: &str = "it reports on the orchestrator's own machine, from that machine";
+pub const GITHUB_SETUP: &str = "GitHub sends you back to a page that only opens in a browser on the orchestrator's own machine; connect GitHub there";
 
 pub const REMOTE_DESKTOP_EXCEPTIONS: &[(&str, &str)] = &[
     ("create_browser", BROWSER_PANE),
@@ -46,9 +47,10 @@ pub const REMOTE_DESKTOP_EXCEPTIONS: &[(&str, &str)] = &[
         "open_cli_sign_in",
         "it opens a terminal on the orchestrator's machine; sign in from Providers instead",
     ),
+    ("start_github_connect", GITHUB_SETUP),
     (
-        "mcp_oauth_authorize",
-        "it opens a browser on the orchestrator's machine; sign in to that server there for now",
+        "authorize_pack_credential",
+        "it opens a browser on the orchestrator's machine; connect this provider there",
     ),
     (
         "copy_event_endpoint_secret",

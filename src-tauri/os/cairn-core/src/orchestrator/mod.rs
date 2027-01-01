@@ -44,6 +44,7 @@ pub mod custom_providers;
 pub mod decide;
 #[doc(hidden)]
 pub mod decide_adapters;
+pub mod device_sign_ins;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub mod subscription_periods;

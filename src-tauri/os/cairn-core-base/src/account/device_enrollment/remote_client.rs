@@ -204,6 +204,7 @@ pub enum Retired {
 
 pub async fn retire_grant(db: &LocalDb, runner: &str, grant: &str) -> DbResult<Retired> {
     let (runner, digest) = (runner.to_owned(), hash(grant));
+    let _access = db.end_remote_client_access().await;
     let retired = db
         .write(move |conn| {
             let (runner, digest) = (runner.clone(), digest.clone());
@@ -377,6 +378,7 @@ pub const RELEASED_BY_DEVICE: &str = "released_by_device";
 
 pub async fn release(db: &LocalDb, runner: &str, enrollment_id: &str) -> DbResult<bool> {
     let (runner, id) = (runner.to_owned(), enrollment_id.to_owned());
+    let _access = db.end_remote_client_access().await;
     let released = db
         .write(move |conn| {
             let (runner, id) = (runner.clone(), id.clone());
@@ -487,6 +489,7 @@ pub async fn stage_rotation(
     let replacement = token();
     let next = hash(&replacement);
     let executors = executors.clone();
+    let _access = db.end_remote_client_access().await;
     let staged = db
         .write(move |conn| {
             let (runner, digest, next) = (runner.clone(), digest.clone(), next.clone());
@@ -597,6 +600,7 @@ pub async fn revoke_on_executor_hosts(
 ) -> DbResult<Vec<(String, HostRefusal)>> {
     let runner = runner.to_owned();
     let executors = executors.clone();
+    let _access = db.end_remote_client_access().await;
     let revoked = db
         .write(move |conn| {
             let (runner, executors) = (runner.clone(), executors.clone());
@@ -719,6 +723,7 @@ pub async fn list(db: &LocalDb, runner: &str) -> DbResult<Vec<RemoteClientSummar
 }
 
 pub async fn revoke(db: &LocalDb, runner: &str, enrollment_id: &str) -> Result<bool, String> {
+    let _access = db.end_remote_client_access().await;
     let revoked = super::revoke(
         db,
         super::DeviceKind::RemoteClient,
@@ -759,6 +764,7 @@ pub async fn unrevoked(db: &LocalDb, runner: &str) -> DbResult<Vec<(String, Stri
 pub async fn revoke_all(db: &LocalDb, runner: &str) -> Result<Vec<String>, String> {
     let runner = runner.to_owned();
     let now = chrono::Utc::now().timestamp();
+    let _access = db.end_remote_client_access().await;
     let revoked = db
         .write(move |conn| {
             let runner = runner.clone();
@@ -819,6 +825,22 @@ pub async fn generation_is_active(
         })
     })
     .await
+}
+
+pub async fn is_enrolled(db: &LocalDb, runner: &str, enrollment_id: &str) -> DbResult<bool> {
+    Ok(db
+        .query_opt_i64(
+            "SELECT 1 FROM executor_enrollments
+             WHERE device_kind='remote_client' AND runner_device_id=?1 AND enrolled_endpoint_id=?2
+               AND revoked_at IS NULL AND expires_at>?3",
+            params![
+                runner.to_owned(),
+                enrollment_id.to_owned(),
+                chrono::Utc::now().timestamp()
+            ],
+        )
+        .await?
+        .is_some())
 }
 
 pub async fn wait_until_cutoff(db: &LocalDb, runner: &str, client: &RemoteClient) {
