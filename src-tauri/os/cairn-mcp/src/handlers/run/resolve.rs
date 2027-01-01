@@ -413,15 +413,12 @@ async fn resolve_mcp_route(
     run_context: Option<&RunContext>,
     server: &str,
 ) -> Result<McpRoute, String> {
-    let (project, project_servers) = crate::handlers::mcp_resources::run_project_servers(
-        orch,
-        run_context.map(|ctx| ctx.project_id.as_str()),
-    )
-    .await?;
+    let run = crate::handlers::mcp_resources::RunServers::load(orch, run_context).await?;
+    run.admit(&orch.config_dir, server)?;
 
     match cairn_core::config::mcp_servers::machine_service_entry_named(
         &orch.config_dir,
-        Some(&project_servers),
+        Some(&run.project_servers),
         server,
     ) {
         Some(Ok(key)) => return Ok(McpRoute::MachineService { key, machine: None }),
@@ -434,29 +431,22 @@ async fn resolve_mcp_route(
     }
 
     let machines = cairn_core::config::machine_services::MachineServiceSnapshot::capture(orch);
-    let servers = cairn_core::config::mcp_servers::resolve_mcp_server_entries(
-        &orch.config_dir,
-        Some(&project_servers),
-        &machines,
-    );
+    let servers = run.resolve(&orch.config_dir, &machines);
 
     match servers.get(server) {
         Some(entry) => {
-            let project_scope = project
+            let project_scope = run
+                .project
                 .as_ref()
                 .map(|project| project.checkout.as_path())
-                .filter(|_| project_servers.contains_key(server));
+                .filter(|_| run.project_servers.contains_key(server));
             let credential_key = cairn_config::mcp_servers::credential_key(server, project_scope);
             Ok(McpRoute::Gateway {
                 credential_key,
                 config: Box::new(entry.config.clone()),
             })
         }
-        None => Err(cairn_core::config::mcp_servers::unknown_server_refusal(
-            &orch.config_dir,
-            server,
-            servers.keys().map(String::as_str),
-        )),
+        None => Err(run.unknown(&orch.config_dir, server, &servers)),
     }
 }
 

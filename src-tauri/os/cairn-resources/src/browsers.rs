@@ -44,6 +44,30 @@ impl ReadBudgets {
     };
 }
 
+pub(crate) async fn refuse_relay_only(
+    orch: &Orchestrator,
+    request: &cairn_core::internal::callback::types::McpCallbackRequest,
+    resource: &CairnResource,
+) -> Result<(), String> {
+    if !matches!(
+        resource,
+        CairnResource::NodeBrowser { .. }
+            | CairnResource::TaskBrowser { .. }
+            | CairnResource::ProjectBrowser { .. }
+            | CairnResource::NodeBrowserNetworkRequest { .. }
+            | CairnResource::TaskBrowserNetworkRequest { .. }
+            | CairnResource::ProjectBrowserNetworkRequest { .. }
+    ) {
+        return Ok(());
+    }
+    cairn_core::internal::authorization::fence::refuse_relay_only_web(
+        orch,
+        request.run_id.as_deref(),
+        "The browser",
+    )
+    .await
+}
+
 async fn resolve_browser_scope(
     db: &LocalDb,
     resource: &CairnResource,

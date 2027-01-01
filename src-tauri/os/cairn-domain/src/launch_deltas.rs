@@ -188,6 +188,7 @@ mod tests {
             skills: None,
             fence: Some(crate::Fence::Ask),
             network: None,
+            allowed_mcp_servers: None,
             sandbox: None,
             on_escape: None,
             extras: None,

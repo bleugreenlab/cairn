@@ -448,7 +448,7 @@ pub(super) async fn prepare_and_run_batch(
         .ok()
         .flatten()
         .map(|(_, reach)| reach);
-    let relay_only = !page_call && reach.is_some_and(|reach| reach.is_relay_only());
+    let relay_only = !page_call && reach.as_ref().is_some_and(|reach| reach.is_relay_only());
     if relay_only {
         selectors.require_relay_only();
     }

@@ -127,7 +127,7 @@ pub use agent::{
     UpdateAgentConfig,
 };
 
-pub use permissions::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox};
+pub use permissions::{AgentNetwork, AgentReach, Fence, LegacyOnEscape, LegacySandbox, McpReach};
 
 pub use docs::{DocContent, DocFile, DocReference};
 

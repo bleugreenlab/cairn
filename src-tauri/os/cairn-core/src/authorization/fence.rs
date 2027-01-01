@@ -7,7 +7,7 @@ use crate::authorization::handoff::Handoff;
 use crate::authorization::normalize::normalize_command;
 use crate::authorization::permission::{self, await_permission_decision, PermissionWait};
 use crate::callback::types::McpCallbackRequest;
-use crate::models::{AgentNetwork, AgentReach, Fence};
+use crate::models::{AgentReach, Fence};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::run_context;
 use cairn_core_base::services::sandbox::{NO_PATH_RECOVERED, NO_POLICY_TO_WIDEN};
@@ -716,25 +716,49 @@ pub async fn resolve_fence_policy(orch: &Orchestrator, run_id: Option<&str>) -> 
     fence_policy_for_run(orch, run_id?).await.ok()
 }
 
+async fn reach_for(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+    what: &str,
+) -> Result<Option<AgentReach>, String> {
+    let Some(run_id) = run_id.filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    run_reach(orch, run_id).await.map(Some).map_err(|reason| {
+        format!("{what} was refused, because what this run may reach could not be read: {reason}")
+    })
+}
+
 pub async fn refuse_relay_only(
     orch: &Orchestrator,
     run_id: Option<&str>,
     what: &str,
 ) -> Result<(), String> {
-    let Some(run_id) = run_id.filter(|id| !id.is_empty()) else {
-        return Ok(());
-    };
-    let reach = run_reach(orch, run_id).await.map_err(|reason| {
-        format!(
-            "{what} was refused, because this run's network setting could not be read: {reason}"
-        )
-    })?;
-    if reach.is_relay_only() {
-        return Err(format!(
+    match reach_for(orch, run_id, what).await? {
+        Some(reach) if reach.is_relay_only() => Err(format!(
             "{what} is not available to a relay-only agent, because Cairn holds only `run` commands, sub-agents and thread services to that network limit. Use a `run` command, or file a child issue for work that needs this."
-        ));
+        )),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+pub async fn refuse_relay_only_web(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+    what: &str,
+) -> Result<(), String> {
+    match reach_for(orch, run_id, what).await? {
+        Some(reach) if reach.is_relay_only() => Err(format!(
+            "{what} is not available to a relay-only agent: this run is held to `network: relayOnly`, so Cairn opens no outside address for it. Retrying won't change that. File a child issue for work that needs one."
+        )),
+        _ => Ok(()),
+    }
+}
+
+pub async fn mcp_reach(orch: &Orchestrator, run_id: Option<&str>) -> Result<AgentReach, String> {
+    reach_for(orch, run_id, "An external MCP server")
+        .await
+        .map(|reach| reach.unwrap_or(AgentReach::WIDEST))
 }
 
 pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<Fence, String> {
@@ -791,13 +815,13 @@ async fn definition_reach(
 }
 
 async fn service_reach(orch: &Orchestrator, thread_id: Option<&str>) -> Result<AgentReach, String> {
-    let network = match thread_id {
-        Some(thread_id) => crate::threads::thread_network(orch, thread_id).await?,
-        None => AgentNetwork::Ambient,
+    let reach = match thread_id {
+        Some(thread_id) => crate::threads::thread_reach(orch, thread_id).await?,
+        None => AgentReach::default(),
     };
     Ok(AgentReach {
         fence: Fence::Deny,
-        network,
+        ..reach
     })
 }
 
@@ -824,10 +848,7 @@ pub async fn run_reach(orch: &Orchestrator, run_id: &str) -> Result<AgentReach, 
     // the job that called it.
     while crate::execution::jobs::is_workflow_agent_config(own.agent.as_deref()) {
         let Some(caller) = own.parent.take() else {
-            return Ok(AgentReach {
-                fence: Fence::default(),
-                network: AgentNetwork::Ambient,
-            });
+            return Ok(AgentReach::default());
         };
         own = seat(&db, &caller)
             .await?
@@ -849,16 +870,21 @@ pub async fn run_reach(orch: &Orchestrator, run_id: &str) -> Result<AgentReach, 
         .await?
         .ok_or_else(|| format!("its agent '{agent}' is not in its execution snapshot"))?;
 
-    // WHY: a relay-only agent chooses which agent its task runs as, so the task's network is bounded
-    // by every agent above it. A child issue has no parent job and keeps its own.
+    // WHY: a confined agent chooses which agent its task runs as, so the task's network and MCP
+    // servers are bounded by every agent above it. A child issue has no parent job and keeps its own.
     let mut above = own.parent;
-    while let Some(parent) = above.filter(|id| !reach.is_relay_only() && seen.insert(id.clone())) {
+    while let Some(parent) = above.filter(|id| seen.insert(id.clone())) {
         let Some(ancestor) = seat(&db, &parent).await? else {
             break;
         };
         if let (Some(execution), Some(agent)) = (&ancestor.execution, &ancestor.agent) {
             match definition_reach(&db, execution, agent).await? {
-                Some(ancestor) => reach.network = ancestor.network,
+                Some(ancestor) => {
+                    reach = AgentReach {
+                        fence: reach.fence,
+                        ..reach.narrowest(&ancestor)
+                    }
+                }
                 None if crate::execution::jobs::is_workflow_agent_config(Some(agent)) => {}
                 None => {
                     return Err(format!(

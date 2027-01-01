@@ -142,6 +142,7 @@ fn builder_agent() -> AgentSnapshot {
         skills: None,
         fence: Some(Fence::default()),
         network: None,
+        allowed_mcp_servers: None,
         sandbox: None,
         on_escape: None,
         resolved_backend: None,

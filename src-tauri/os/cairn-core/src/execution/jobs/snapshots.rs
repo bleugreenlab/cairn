@@ -372,6 +372,7 @@ pub(super) async fn load_agent_snapshot_data(
                     skills: agent.skills.clone(),
                     fence: agent.fence,
                     network: agent.network,
+                    allowed_mcp_servers: agent.allowed_mcp_servers.clone(),
                     icon: None,
                     selection: agent.selection.clone(),
                     extras: agent.extras.clone(),

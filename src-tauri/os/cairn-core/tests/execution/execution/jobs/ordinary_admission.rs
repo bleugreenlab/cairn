@@ -6670,6 +6670,7 @@ pub(super) mod tests {
                     skills: None,
                     fence: None,
                     network: None,
+                    allowed_mcp_servers: None,
                     icon: None,
                     selection: None,
                     extras: None,

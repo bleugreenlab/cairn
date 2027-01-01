@@ -32,7 +32,7 @@ pub async fn update_execution_agent(
     authorize_fence_edit(
         snapshot.agents.get(agent_id),
         &normalized_snapshot,
-        verified_fence == Some(transition),
+        verified_fence.as_ref() == Some(&transition),
     )?;
 
     let stored_selection = snapshot
@@ -193,7 +193,7 @@ pub(crate) fn authorize_fence_edit(
     operator_authorized: bool,
 ) -> Result<(), String> {
     let (previous, next) = fence_edit(stored, edited);
-    if !operator_authorized && next.widens(previous) {
+    if !operator_authorized && next.widens(&previous) {
         return Err(crate::models::Fence::WIDENING_REFUSAL.into());
     }
     Ok(())

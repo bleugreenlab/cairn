@@ -760,11 +760,19 @@ mod child_agent_snapshot_tests {
 
     #[tokio::test]
     async fn a_relay_only_thread_binds_its_tasks_and_services_but_no_issue() {
-        use cairn_core::models::{AgentNetwork, AgentReach};
+        use cairn_core::models::{AgentNetwork, AgentReach, McpReach};
         let fx = fixture("relay-only-inheritance.db").await;
         std::fs::write(
             fx.orch.config_dir.join("agents/thread.md"),
-            agent("Thread", "allow\nnetwork: relayOnly"),
+            agent(
+                "Thread",
+                "allow\nnetwork: relayOnly\nallowedMcpServers: [bugs, wiki]",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            fx.orch.config_dir.join("agents/rescuer.md"),
+            agent("Rescuer", "allow\nallowedMcpServers: [wiki, other]"),
         )
         .unwrap();
         let host = seed_thread(&fx).await;
@@ -778,7 +786,7 @@ mod child_agent_snapshot_tests {
         insert_child_with_agent_snapshot(
             &fx.orch,
             fx.db.clone(),
-            child("g", "c", Some(&host), None, None, "rescuer"),
+            child("g", "c", Some(&host), None, None, "auditor"),
         )
         .await
         .unwrap();
@@ -793,16 +801,22 @@ mod child_agent_snapshot_tests {
             fx.db.execute(sql, ()).await.unwrap();
         }
 
-        for (run, fence, network) in [
-            ("ts-run", Fence::Allow, AgentNetwork::RelayOnly),
-            ("c-run", Fence::Allow, AgentNetwork::RelayOnly),
-            ("g-run", Fence::Allow, AgentNetwork::RelayOnly),
-            ("s-run", Fence::Deny, AgentNetwork::RelayOnly),
-            ("b-run", Fence::Ask, AgentNetwork::Ambient),
+        let only = |names: &[&str]| McpReach::Only(names.iter().map(ToString::to_string).collect());
+        let relay = AgentNetwork::RelayOnly;
+        for (run, fence, network, mcp_servers) in [
+            ("ts-run", Fence::Allow, relay, only(&["bugs", "wiki"])),
+            ("c-run", Fence::Allow, relay, only(&["wiki"])),
+            ("g-run", Fence::Deny, relay, only(&["wiki"])),
+            ("s-run", Fence::Deny, relay, only(&["bugs", "wiki"])),
+            ("b-run", Fence::Ask, AgentNetwork::Ambient, McpReach::Every),
         ] {
             assert_eq!(
                 run_reach(&fx.orch, run).await,
-                Ok(AgentReach { fence, network }),
+                Ok(AgentReach {
+                    fence,
+                    network,
+                    mcp_servers
+                }),
                 "{run}"
             );
         }

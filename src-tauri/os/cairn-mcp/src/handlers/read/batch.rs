@@ -1508,6 +1508,36 @@ pub mod testing {
         .await;
     }
 
+    fn builder_snapshot() -> String {
+        use cairn_core::models::{
+            ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
+        };
+        let agent = serde_json::json!({
+            "id": "agent", "name": "Agent", "description": "", "prompt": ""
+        });
+        ExecutionSnapshot::new(
+            RecipeSnapshot {
+                id: "recipe".into(),
+                name: "Recipe".into(),
+                description: None,
+                trigger: RecipeTrigger::Manual,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            [("agent".to_string(), serde_json::from_value(agent).unwrap())].into(),
+            Default::default(),
+            TriggerContext {
+                issue_id: Some("issue-rb-1".into()),
+                project_id: "proj-rb".into(),
+                trigger_type: TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        )
+        .to_json()
+        .unwrap()
+    }
+
     pub async fn seed_home_run(orch: &Orchestrator) {
         seed_home_run_at(orch, "/tmp/repo").await;
     }
@@ -1522,14 +1552,17 @@ pub mod testing {
         .await;
         exec(
             orch,
-            "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
-             VALUES ('exec-rb', 'recipe', 'issue-rb-1', 'proj-rb', 'running', 1, 1)",
+            format!(
+                "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
+                 VALUES ('exec-rb', 'recipe', 'issue-rb-1', 'proj-rb', 'running', 1, 1, '{}')",
+                builder_snapshot()
+            ),
         )
         .await;
         exec(
             orch,
-            "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
-             VALUES ('job-rb', 'exec-rb', 'issue-rb-1', 'proj-rb', 'Builder', 'running', 1, 1, 'builder', 'agent/builder')",
+            "INSERT INTO jobs(id, execution_id, agent_config_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
+             VALUES ('job-rb', 'exec-rb', 'agent', 'issue-rb-1', 'proj-rb', 'Builder', 'running', 1, 1, 'builder', 'agent/builder')",
         )
         .await;
         exec(
@@ -2891,10 +2924,11 @@ omega-24')",
         });
 
         let orch = seeded_orch().await;
-        register_run(&orch.process_state, "run");
+        seed_home_run(&orch).await;
+        register_run(&orch.process_state, "run-rb");
         let mut request = McpCallbackRequest {
             cwd: "/".to_string(),
-            run_id: Some("run".to_string()),
+            run_id: Some("run-rb".to_string()),
             tool: "read_batch".to_string(),
             payload: serde_json::json!({}),
             ..Default::default()

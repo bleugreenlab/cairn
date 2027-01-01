@@ -1544,6 +1544,10 @@ pub async fn produce_cairn_resource(
         Err(error) => return RenderedResource::failed(error, None),
     };
 
+    if let Err(error) = super::browsers::refuse_relay_only(orch, request, &resource).await {
+        return RenderedResource::failed(error, None);
+    }
+
     if matches!(
         resource,
         CairnResource::NodeChatEvent { .. } | CairnResource::TaskChatEvent { .. }

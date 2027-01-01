@@ -1488,12 +1488,13 @@ mod batch_preparation_tests {
         }
 
         for fence in [Fence::Deny, Fence::Ask, Fence::Allow] {
-            let relay_only = Some(cairn_domain::AgentReach {
-                fence,
-                network: cairn_domain::AgentNetwork::RelayOnly,
-            });
+            let relay_only = Some(cairn_domain::AgentReach::new(
+                Some(fence),
+                Some(cairn_domain::AgentNetwork::RelayOnly),
+                None,
+            ));
             assert_eq!(
-                crate::preparation::batch_sandbox_mode(relay_only, &live),
+                crate::preparation::batch_sandbox_mode(relay_only.clone(), &live),
                 ProcessSandboxMode::ReadOnlyCheckout
             );
             assert_eq!(

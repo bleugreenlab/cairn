@@ -67,6 +67,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub network: Option<AgentNetwork>,
     #[serde(default)]
+    pub allowed_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ModelSelection>,
@@ -91,6 +93,8 @@ pub struct CreateAgentConfig {
     pub fence: Option<Fence>,
     #[serde(default)]
     pub network: Option<AgentNetwork>,
+    #[serde(default)]
+    pub allowed_mcp_servers: Option<Vec<String>>,
     #[serde(default, skip_serializing)]
     pub sandbox: Option<LegacySandbox>,
     #[serde(default, skip_serializing)]
@@ -112,5 +116,6 @@ pub struct UpdateAgentConfig {
     pub project_id: Option<Option<String>>,
     pub fence: Option<Option<Fence>>,
     pub network: Option<Option<AgentNetwork>>,
+    pub allowed_mcp_servers: Option<Option<Vec<String>>>,
     pub icon: Option<Option<String>>,
 }

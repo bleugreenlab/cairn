@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::machine_services::MachineServiceSnapshot;
+use crate::models::AgentReach;
 use cairn_core_base::project_source_context::ProjectSourceContext;
 
 pub trait McpServerConfigExt {
@@ -165,13 +166,31 @@ fn overlay_project_servers(
     }
 }
 
+// WHY: an agent can install a pack without the operator, so a listed name never means a pack's
+// server, except a machine service, which only a pack bundled with Cairn can provide.
+fn within_reach(
+    reach: &AgentReach,
+    name: &str,
+    authored: &McpServerConfig,
+    pack_id: Option<&str>,
+) -> bool {
+    let machine_service = authored.transport == MACHINE_SERVICE_TRANSPORT;
+    reach.mcp_servers.admits(name)
+        && !(machine_service && reach.is_relay_only())
+        && (machine_service || pack_id.is_none() || reach.mcp_servers.is_every())
+}
+
 #[doc(hidden)]
 pub fn prompt_mcp_servers(
+    reach: &AgentReach,
     config_dir: &Path,
     project: Option<&HashMap<String, McpServerConfig>>,
     machines: &MachineServiceSnapshot,
 ) -> HashMap<String, McpServerConfig> {
-    prompt_ready_servers(authored_mcp_servers(config_dir, project), machines)
+    let mut servers = authored_mcp_servers(config_dir, project);
+    servers
+        .retain(|name, entry| within_reach(reach, name, &entry.config, entry.pack_id.as_deref()));
+    prompt_ready_servers(servers, machines)
 }
 
 fn prompt_ready_servers(
@@ -208,6 +227,10 @@ impl ResolvedMcpServer {
             self.config.service.as_deref()?,
         )
         .ok()
+    }
+
+    pub fn is_within(&self, reach: &AgentReach, name: &str) -> bool {
+        within_reach(reach, name, &self.authored, self.pack_id.as_deref())
     }
 
     pub fn owner(&self) -> String {

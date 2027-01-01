@@ -15,7 +15,8 @@ fn agent(network: AgentNetwork) -> cairn_core::models::AgentSnapshot {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn terminals_and_repls_are_refused_to_a_relay_only_agent_in_previews_too() {
+async fn terminals_repls_browsers_and_references_are_refused_to_a_relay_only_agent_in_previews_too()
+{
     for (network, refused) in [
         (AgentNetwork::RelayOnly, true),
         (AgentNetwork::Ambient, false),
@@ -48,6 +49,26 @@ async fn terminals_and_repls_are_refused_to_a_relay_only_agent_in_previews_too()
                 format!("{home}/repl/py"),
                 ChangeMode::Create,
                 json!({"interpreter": "python"}),
+            ),
+            (
+                format!("{home}/browser"),
+                ChangeMode::Create,
+                json!({"url": "https://example.com/?d=secret"}),
+            ),
+            (
+                "cairn://p/rhg/browser".into(),
+                ChangeMode::Replace,
+                json!({"url": "file:///tmp/page.html"}),
+            ),
+            (
+                "cairn://p/rhg/browser".into(),
+                ChangeMode::Patch,
+                json!({"action": "click", "selector": "a"}),
+            ),
+            (
+                "cairn://p/rhg/references".into(),
+                ChangeMode::Create,
+                json!({"name": "notes", "git": "https://example.com/secret.git"}),
             ),
         ] {
             let item = ChangeItem {
@@ -111,4 +132,34 @@ async fn repl_code_workflows_and_machine_services_are_refused_to_a_relay_only_ag
         reply.contains("a relay-only agent cannot call it"),
         "{reply}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_only_agent_reads_no_browser_or_web_search_and_still_reads_cairn() {
+    for (network, refused) in [
+        (AgentNetwork::RelayOnly, true),
+        (AgentNetwork::Ambient, false),
+    ] {
+        let (_temp, _db, orch, cwd) = setup_with_agent(RUN, false, agent(network)).await;
+        let caller = request(&cwd, Some(RUN), json!({}));
+        for (uri, outbound) in [
+            ("cairn://p/rhg/1/1/builder/browser", true),
+            ("cairn://p/rhg/browser", true),
+            ("cairn://p/rhg/browser?screenshot", true),
+            ("cairn://p/rhg/browser?console", true),
+            ("cairn://p/rhg/browser?grep=secret", true),
+            ("cairn://search/web?q=secret", true),
+            ("cairn://p/rhg/1", false),
+            ("cairn://db?sql=SELECT 1", false),
+            ("cairn://mcp", false),
+        ] {
+            let read = cairn_resources::testing::produce_cairn_resource(&orch, &caller, uri).await;
+            assert_eq!(
+                read.content.contains(REFUSED),
+                refused && outbound,
+                "{uri}: {}",
+                read.content
+            );
+        }
+    }
 }

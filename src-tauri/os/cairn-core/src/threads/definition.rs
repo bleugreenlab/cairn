@@ -77,17 +77,19 @@ pub(super) async fn refuse_widening(
         .and_then(|agent| resolve_agent(&roots, agent).ok())
         .map_or(AgentReach::NARROWEST, |agent| agent.item.reach());
     let previous = match live_reach(db, thread_id).await? {
-        Some(live) => library_reach.narrowest(live),
+        Some(live) => library_reach.narrowest(&live),
         None => library_reach,
     };
-    if next_reach.widens(previous) {
+    if next_reach.widens(&previous) {
         return Err(format!(
-            "{} Agent `{next}` has fence `{}` and network `{}`, and this thread has fence `{}` and network `{}`. {DEFINITION_REFUSAL}",
+            "{} Agent `{next}` has fence `{}` and network `{}` and reaches {}, and this thread has fence `{}` and network `{}` and reaches {}. {DEFINITION_REFUSAL}",
             Fence::WIDENING_RULE,
             next_reach.fence.label(),
             next_reach.network.label(),
+            next_reach.mcp_servers.label(),
             previous.fence.label(),
             previous.network.label(),
+            previous.mcp_servers.label(),
         ));
     }
     // WHY: a merge can put a wider definition in front of a bare name, and an update can widen a
@@ -106,26 +108,26 @@ pub(super) async fn refuse_widening(
     Ok(())
 }
 
-pub(crate) async fn thread_network(
+pub(crate) async fn thread_reach(
     orch: &crate::orchestrator::Orchestrator,
     thread_id: &str,
-) -> Result<cairn_domain::AgentNetwork, String> {
+) -> Result<cairn_domain::AgentReach, String> {
     let db = cairn_core_base::routing::routing_db_for_id(&orch.db, thread_id)
         .await
         .map_err(|error| format!("the thread's database could not be resolved ({error})"))?;
     if let Some(reach) = live_reach(&db, thread_id).await? {
-        return Ok(reach.network);
+        return Ok(reach);
     }
     let thread = cairn_core_base::threads::queries::get(&db, thread_id)
         .await
         .map_err(|error| error.to_string())?;
     let Some(thread) = thread else {
-        return Ok(cairn_domain::AgentNetwork::RelayOnly);
+        return Ok(cairn_domain::AgentReach::NARROWEST);
     };
     let agent = resolve_thread_definition(thread.definition.as_deref())?.agent;
     let roots = orch.library_roots_async(Some(&thread.project_id)).await?;
     cairn_config::agents::resolve_agent(&roots, &agent)
-        .map(|agent| agent.item.reach().network)
+        .map(|agent| agent.item.reach())
         .map_err(|error| error.to_string())
 }
 

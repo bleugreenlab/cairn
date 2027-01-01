@@ -10,12 +10,15 @@ use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,
-    _request: &McpCallbackRequest,
+    request: &McpCallbackRequest,
     index: usize,
     item: &ChangeItem,
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
+    crate::browsers::refuse_relay_only(orch, request, resource)
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
     let summary = match (resource, item.mode) {
         (
             CairnResource::NodeBrowser { slug, .. }

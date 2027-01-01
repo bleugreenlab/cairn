@@ -991,13 +991,11 @@ async fn enforce_self_edit_guard(
     }
 
     let stored = load_agent_snapshot(&orch.db.local, target_execution_id, agent_id).await?;
-    let fence_changed = stored.is_none_or(|stored| {
-        (stored.fence, stored.network) != (agent_snapshot.fence, agent_snapshot.network)
-    });
+    let fence_changed = stored.is_none_or(|stored| stored.reach() != agent_snapshot.reach());
 
     if caller_agent_config_id.as_deref() == Some(agent_id) {
         let note = if fence_changed {
-            " (a fence or network change here would self-escalate out of the sandbox)"
+            " (a fence, network or MCP server change here would self-escalate out of the sandbox)"
         } else {
             ""
         };

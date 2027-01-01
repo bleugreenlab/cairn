@@ -160,7 +160,8 @@ impl DispatchFleetExt for Fleet {
                 .and_then(|selector| selector.containment.as_ref())
                 .is_some_and(cairn_common::executor_protocol::WorkloadEnvelope::is_relay_only);
             let resolved = resolved.and_then(|reach| {
-                if reach.is_some_and(|reach| reach.is_relay_only()) && !requires_relay_edge {
+                if reach.as_ref().is_some_and(|reach| reach.is_relay_only())
+                    && !requires_relay_edge {
                     return Err("this run is relay-only, and its batch was placed without requiring a machine that can hold it to Cairn's relay".to_string());
                 }
                 Ok(reach)

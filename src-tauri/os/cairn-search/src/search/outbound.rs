@@ -77,6 +77,13 @@ pub(super) async fn check(
     let (caller, db) = lookup_run_routed(&orch.db, request)
         .await
         .map_err(|_| Refusal::Principal)?;
+    cairn_core::internal::authorization::fence::refuse_relay_only_web(
+        orch,
+        request.run_id.as_deref(),
+        "A web search",
+    )
+    .await
+    .map_err(|_| Refusal::Setting)?;
     let workspace = load_settings_file(&orch.config_dir).map_err(|_| Refusal::Setting)?;
     if !workspace.search.unwrap_or_default().allows_web() {
         return Err(Refusal::Setting);

@@ -19,6 +19,20 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
     held_store: Option<&JjStoreGuard>,
 ) -> ResourceMutationResult<Option<String>> {
+    if matches!(
+        (resource, item.mode),
+        (CairnResource::ProjectReferences { .. }, ChangeMode::Create)
+            | (CairnResource::ProjectReference { .. }, ChangeMode::Patch)
+    ) {
+        // WHY: Cairn clones a reference's git URL itself, outside every sandbox.
+        cairn_core::internal::authorization::fence::refuse_relay_only_web(
+            orch,
+            request.run_id.as_deref(),
+            "Adding or changing a project reference",
+        )
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
+    }
     let project = match (resource, item.mode) {
         (CairnResource::ProjectReferences { project }, ChangeMode::Create)
         | (

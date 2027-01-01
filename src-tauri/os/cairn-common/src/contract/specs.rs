@@ -663,7 +663,13 @@ pub(crate) const AGENT_FENCE: KeySpec =
 pub(crate) const AGENT_NETWORK: KeySpec = KeySpec::new(
     "network",
     KeyType::Str,
-    "ambient (default) | relayOnly: relayOnly commands always run in the OS sandbox and reach nothing but Cairn's relay",
+    "ambient (default) | relayOnly: relayOnly commands always run in the OS sandbox and reach nothing but Cairn's relay, and the agent gets no web read, web search or browser",
+);
+pub(crate) const AGENT_MCP_SERVERS: KeySpec = KeySpec::with_aliases(
+    "allowedMcpServers",
+    &["allowed_mcp_servers"],
+    KeyType::Array(&KeyType::Str),
+    "the external MCP servers the agent may reach, by their name in the workspace's settings; [] is none, and omitted means every server for network ambient and none for relayOnly",
 );
 pub(crate) const AGENT_SKILLS: KeySpec = KeySpec::new(
     "skills",
