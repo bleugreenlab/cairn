@@ -591,6 +591,65 @@ async fn a_verified_width_change_replaces_the_space_for_the_same_offer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_settings_change_probes_a_recorded_space_and_startup_does_not() {
+    use cairn_core::models::UpdateSettings;
+    use cairn_embeddings::space::recorded_space;
+    use cairn_embeddings::status::EmbeddingState;
+    use cairn_embeddings::Trigger;
+    use cairn_models::interface::complete::CompletionError;
+
+    for (trigger, refused, probes) in [
+        (Trigger::SettingsChange, true, 1),
+        (Trigger::SettingsChange, false, 1),
+        (Trigger::Startup, false, 0),
+    ] {
+        let (orch, server, key) = workspace_with_hub(vec![]).await;
+        if refused {
+            server.then_fail(CompletionError::Http {
+                status: 401,
+                message: "HTTP 401: Invalid API Key".into(),
+                retry_after: None,
+            });
+        } else {
+            server.then_answer(hub_reply(1));
+        }
+        let db = &orch.db.local;
+        db.execute(
+            "UPDATE embedding_state
+                 SET provider = ?1, model = ?2, turn_dims = 4, resource_dims = 4 WHERE id = 1",
+            (key.as_str(), HUB_MODEL),
+        )
+        .await
+        .unwrap();
+        let held = recorded_space(db).await.unwrap();
+        orch.store_settings_unchecked_for_test(UpdateSettings {
+            embedding_model: Some(Some(format!("{key}/{HUB_MODEL}"))),
+            ..Default::default()
+        });
+
+        let activated = orch.activate_requested_embedding(trigger).await;
+
+        assert_eq!(server.bodies().len(), probes);
+        assert_eq!(recorded_space(db).await.unwrap(), held);
+        assert_eq!(orch.embedder().space(), held);
+        let state = orch.embedding_status().await.state;
+        if refused {
+            assert!(activated.unwrap_err().contains("Invalid API Key"));
+            assert!(
+                matches!(&state, EmbeddingState::Paused { last_error: Some(error), .. } if error.contains("Invalid API Key")),
+                "{state:?}"
+            );
+        } else {
+            activated.unwrap();
+            assert!(!matches!(
+                state,
+                EmbeddingState::Paused { .. } | EmbeddingState::Unavailable { .. }
+            ));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn managed_activation_commits_once_and_a_clear_retires_old_intent_after_restart() {
     use cairn_core::models::UpdateSettings;
     let (orch, server, key) = workspace_with_hub(vec![hub_reply(1)]).await;

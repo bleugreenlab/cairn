@@ -666,6 +666,14 @@ async fn measure(
     measure
 }
 
+async fn success_body(response: Option<reqwest::Response>) -> Option<String> {
+    response
+        .filter(|response| response.status().is_success())?
+        .text()
+        .await
+        .ok()
+}
+
 async fn probe(
     deployment: &Deployment,
     address: &str,
@@ -673,30 +681,35 @@ async fn probe(
     served_name: &str,
 ) -> (EngineMeasure, bool) {
     let client = cairn_tls::client();
-    let body = |url: String| async move {
-        let response = client
+    let get = |url: String| async move {
+        client
             .get(url)
             .keyed(key)
             .timeout(MEASURE_TIMEOUT)
             .send()
             .await
-            .map_err(|_| ())?;
-        if !response.status().is_success() {
-            return Ok(None);
-        }
-        Ok::<_, ()>(response.text().await.ok())
+            .ok()
     };
-    let models = body(format!("{}/models", deployment.api_base(address))).await;
-    let metrics = body(deployment.metrics_url(address)).await;
-    let answered = models.is_ok() || metrics.is_ok();
+    let models = get(format!("{}/models", deployment.api_base(address))).await;
+    if let Some(status) = models
+        .as_ref()
+        .map(reqwest::Response::status)
+        .filter(|status| matches!(status.as_u16(), 401 | 403))
+    {
+        log::warn!(
+            "inference: {} refused its API key with HTTP {status}, so it is not measured",
+            deployment.id
+        );
+        return (EngineMeasure::default(), false);
+    }
+    let metrics = get(deployment.metrics_url(address)).await;
+    let answered = models.is_some() || metrics.is_some();
     let measure = EngineMeasure {
-        max_model_len: models
-            .ok()
-            .flatten()
+        max_model_len: success_body(models)
+            .await
             .and_then(|body| served::max_model_len(&body, served_name)),
-        kv_cache_tokens: metrics
-            .ok()
-            .flatten()
+        kv_cache_tokens: success_body(metrics)
+            .await
             .and_then(|body| cairn_inference::metrics::kv_cache_tokens(&body)),
     };
     if answered && measure.kv_cache_tokens.is_none() {
@@ -713,6 +726,49 @@ mod tests {
     use super::*;
     use crate::surface_testing::sparks_db;
     use cairn_fleet::models::records::testing::DSV4F;
+
+    #[tokio::test]
+    async fn an_engine_refusing_its_key_is_not_measured() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (status, expected) in [
+            ("401 Unauthorized", false),
+            ("403 Forbidden", false),
+            ("404 Not Found", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let deployment = Deployment {
+                id: "d".into(),
+                source: Default::default(),
+                profile: "p".into(),
+                machines: vec!["box".into()],
+                head: "box".into(),
+                api_port: listener.local_addr().unwrap().port(),
+                api_path: "/v1".into(),
+                health_path: "/health".into(),
+                standby: false,
+            };
+            let server = cairn_common::task::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0u8; 1024];
+                    let read = socket.read(&mut request).await.unwrap();
+                    let status = if request[..read].starts_with(b"GET /v1/models ") {
+                        status
+                    } else {
+                        "200 OK"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let (_, answered) = probe(&deployment, "127.0.0.1", None, "m").await;
+            assert_eq!(answered, expected, "{status}");
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn a_route_is_refused_while_its_key_cannot_be_read() {

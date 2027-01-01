@@ -407,6 +407,12 @@ impl EmbedGate {
         (retry_at, transition)
     }
 
+    pub fn pause(&self, selection: &str, error: &str) {
+        if let (_, Some(transition)) = self.fail(SystemTime::now(), error, None) {
+            report(selection, transition);
+        }
+    }
+
     fn succeed(&self, now: SystemTime) -> Option<Transition> {
         let mut state = self.state();
         let since = state.unavailable_since;

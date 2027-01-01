@@ -165,3 +165,53 @@ pub(crate) fn rendered_head(
 ) -> Result<Address, String> {
     Plan::of(inventory, deployment, network, None).map(|plan| plan.head)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_llama_cpp_record_with_an_open_health_path_is_checked_by_its_listing() {
+        let inventory = Inventory::from_yaml(
+            r#"
+models:
+  - {name: org/Embed}
+profiles:
+  - id: embed
+    model:
+      name: org/Embed
+      weights: [{repo: org/Embed-GGUF, revision: f4602530db1d980e16da9d7d3a70294cf5c190be, path: e.gguf, sha256: b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d}]
+    servedName: org/Embed
+    engine:
+      kind: container
+      image: ghcr.io/ggml-org/llama.cpp@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64
+      server: llamaCpp
+      args: [-m, "{weights}", --alias, "{servedName}", --port, "{port}"]
+      mounts: [{from: {kind: hfCache}, to: /models, readOnly: true}]
+      host: {networkHost: true}
+    requirements: {machines: 1}
+deployments:
+  - {id: embed, profile: embed, machines: [box], head: box, apiPort: 8012, apiPath: /v1, healthPath: /health}
+machines:
+  - {name: box, address: 10.0.0.9}
+"#,
+        )
+        .unwrap();
+        let deployment = &inventory.deployments[&"embed".into()];
+        let profile = &inventory.profiles[&"embed".into()];
+        let network = Network::default();
+        let (head, serves) =
+            head_health(deployment, profile, &Addresses::new(&inventory, &network)).unwrap();
+        assert_eq!(
+            deployment.health_url(&head.address),
+            "http://10.0.0.9:8012/health"
+        );
+        assert_eq!(
+            serves,
+            Some(DeploymentServes {
+                url: "http://10.0.0.9:8012/v1/models".into(),
+                model: "org/Embed".into(),
+            })
+        );
+    }
+}

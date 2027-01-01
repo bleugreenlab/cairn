@@ -1791,36 +1791,51 @@ fn native_stop_script(native: &Native, deployment: &Deployment) -> String {
 }
 
 fn write_rank_stop(out: &mut String, deployment: &Deployment, rank: usize) {
+    let _ = writeln!(out, "{RUNTIME}");
     source_coordination(out);
     let _ = writeln!(
         out,
-        "name={}\ncairn_remove_source_refs || true\n\"$rt\" rm -f \"$name\" >/dev/null 2>&1 || true",
+        "name={}\ncairn_remove_source_refs || true",
         quote(&container_name(deployment.id.as_str(), rank))
+    );
+    out.push_str(
+        r#"cairn_remove_container() {
+  local names
+  names=$("$rt" ps -a --format '{{.Names}}') || return 1
+  if grep -Fxq -- "$name" <<<"$names"; then
+    "$rt" rm -f "$name" >/dev/null || return 1
+  fi
+}
+cairn_remove_container || exit 1
+"#,
     );
 }
 
 fn stop_script(ranks: &Ranks<'_>, deployment: &Deployment) -> String {
     let mut out = format!(
-        "#!/usr/bin/env bash\n# Rendered by Cairn for deployment {}: remove every rank's container.\nset -uo pipefail\n{RUNTIME}\n",
+        "#!/usr/bin/env bash\n# Rendered by Cairn for deployment {}: remove every rank's container.\nset -uo pipefail\nfailed=0\n(\n",
         deployment.id
     );
     write_rank_stop(&mut out, deployment, 0);
+    out.push_str(") || failed=1\n");
     for (rank, peer) in ranks.machines.iter().enumerate().skip(1) {
         let address = peer.address.as_deref().unwrap_or_default();
-        let mut remote = format!("{RUNTIME}\n");
+        let mut remote = String::new();
         write_rank_stop(&mut remote, deployment, rank);
+        // WHY: ssh exits 255 when it cannot reach the host, and otherwise with the remote status.
         let _ = writeln!(
             out,
-            "ssh -o BatchMode=yes {} {} || echo {}",
+            "ssh -o BatchMode=yes {} {}\ncase $? in\n  0) ;;\n  255) echo {} ;;\n  *) echo {} >&2; failed=1 ;;\nesac",
             quote(address),
             quote(&format!("bash -lc {}", quote(&remote))),
             quote(&format!(
                 "could not reach {} to remove rank {rank}",
                 peer.name
-            ))
+            )),
+            quote(&format!("{} could not remove rank {rank}", peer.name))
         );
     }
-    out.push_str("exit 0\n");
+    out.push_str("exit \"$failed\"\n");
     out
 }
 
@@ -3758,6 +3773,115 @@ exit "$status"
                 ..
             }
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_container_stop_fails_when_a_runtime_refuses_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let docker = r#"#!/bin/bash
+case "$1:$REFUSES" in
+    ps:ps|rm:rm) echo "permission denied" >&2; exit 1 ;;
+    ps:*) cat "$SHIMS/$HOST.names" ;;
+    rm:*) : >"$SHIMS/$HOST.names" ;;
+    *) exit 2 ;;
+esac
+"#;
+        let ssh = r#"#!/bin/bash
+if [[ "$PEER_REFUSES" == unreachable ]]; then exit 255; fi
+export HOST=peer REFUSES="$PEER_REFUSES" PATH="$SHIMS/bin:$SHIMS/runtime"
+bash() { command bash -c "$2"; }
+eval "${!#}"
+"#;
+        let solo = render(
+            &embedder(),
+            &deployment("embed", &["fedora"], 8090),
+            &fedora(),
+        );
+        let gang = render(
+            &dspark(),
+            &deployment("dsv4f", &["bginf-sp1", "bginf-sp2"], 8888),
+            &sparks(),
+        );
+        let solo = (solo.unwrap().stop.unwrap(), "cairn-embed-r0", "");
+        let gang = (
+            gang.unwrap().stop.unwrap(),
+            "cairn-dsv4f-r0",
+            "cairn-dsv4f-r1",
+        );
+        for ((script, head, peer), refuses, peer_refuses, stops, left) in [
+            (&solo, "", "", true, (false, false)),
+            (&solo, "ps", "", false, (true, false)),
+            (&solo, "rm", "", false, (true, false)),
+            (
+                &(solo.0.clone(), "another", ""),
+                "rm",
+                "",
+                true,
+                (true, false),
+            ),
+            (&gang, "", "", true, (false, false)),
+            (&gang, "", "ps", false, (false, true)),
+            (&gang, "", "rm", false, (false, true)),
+            (&gang, "ps", "", false, (true, false)),
+            (&gang, "missing", "", false, (true, false)),
+            (&gang, "", "unreachable", true, (false, true)),
+        ] {
+            let shims = tempfile::tempdir().unwrap();
+            let bin = shims.path().join("bin");
+            let runtime = shims.path().join("runtime");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::create_dir(&runtime).unwrap();
+            for (path, body) in [
+                (runtime.join("docker"), docker),
+                (bin.join("ssh"), ssh),
+                (bin.join("hostname"), "#!/bin/bash\necho \"$HOST\"\n"),
+            ] {
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            for tool in ["bash", "cat", "grep", "uname"] {
+                let found = ["/usr/bin", "/bin"]
+                    .map(|dir| std::path::Path::new(dir).join(tool))
+                    .into_iter()
+                    .find(|path| path.exists())
+                    .unwrap();
+                std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+            }
+            let path = if refuses == "missing" {
+                bin.display().to_string()
+            } else {
+                format!("{}:{}", bin.display(), runtime.display())
+            };
+            let names = |host: &str| shims.path().join(format!("{host}.names"));
+            std::fs::write(names("head"), head).unwrap();
+            std::fs::write(names("peer"), peer).unwrap();
+            let output = std::process::Command::new("/bin/bash")
+                .args(["-c", script.as_str()])
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", shims.path())
+                .env("SHIMS", shims.path())
+                .env("HOST", "head")
+                .env("REFUSES", refuses)
+                .env("PEER_REFUSES", peer_refuses)
+                .output()
+                .unwrap();
+            let case = format!("{head}, {refuses:?}, {peer_refuses:?}: {output:?}");
+            assert_eq!(output.status.success(), stops, "{case}");
+            let remains = |host| !std::fs::read(names(host)).unwrap().is_empty();
+            assert_eq!((remains("head"), remains("peer")), left, "{case}");
+            if !stops {
+                let said = String::from_utf8_lossy(&output.stderr);
+                let reason = if refuses == "missing" {
+                    "neither docker nor podman is installed"
+                } else {
+                    "permission denied"
+                };
+                assert!(said.contains(reason), "{case}");
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -95,6 +95,11 @@ struct WorkspaceOffer {
     space: EmbedSpace,
 }
 
+struct VerifiedOffer {
+    active: WorkspaceOffer,
+    probe_error: Option<String>,
+}
+
 // WHY: this outlives the request, and a route carries its provider's authorization headers, so the
 // route is resolved for each send and never kept here.
 pub(crate) struct QueryPlan {
@@ -536,7 +541,7 @@ impl Orchestrator {
                         |space| format!("{}/{}", space.provider, space.model),
                     );
                 tokio::task::spawn_blocking(move || {
-                    orch.verify_workspace_offer(&requested, recorded.as_ref())
+                    orch.verify_workspace_offer(&requested, recorded.as_ref(), trigger)
                 })
                 .await
                 .map_err(|error| error.to_string())?
@@ -548,10 +553,16 @@ impl Orchestrator {
             {
                 return Ok(());
             }
+            let mut probe_error = None;
             let outcome = match verified {
-                Ok(mut active) => {
-                    active.requested = selection;
-                    self.publish_workspace_offer(active, trigger).await
+                Ok(mut verified) => {
+                    // WHY: publishing wakes the sweeps, which must already see the pause.
+                    if let Some(error) = &verified.probe_error {
+                        self.embed_gate.pause(&selection, error);
+                    }
+                    probe_error = verified.probe_error;
+                    verified.active.requested = selection;
+                    self.publish_workspace_offer(verified.active, trigger).await
                 }
                 Err(error) => Err(error),
             };
@@ -566,7 +577,10 @@ impl Orchestrator {
             let retry = probe.take_retry();
             drop(probe);
             drop(_transition);
-            if outcome.is_ok() || !retry {
+            if outcome.is_ok() {
+                return probe_error.map_or(Ok(()), Err);
+            }
+            if !retry {
                 return outcome;
             }
             expected_revision = Some(revision);
@@ -592,10 +606,11 @@ impl Orchestrator {
         }
         let orch = self.clone();
         let requested = exact_offer.to_string();
-        let active =
-            tokio::task::spawn_blocking(move || orch.verify_workspace_offer(&requested, None))
-                .await
-                .map_err(|error| error.to_string())??;
+        let VerifiedOffer { active, .. } = tokio::task::spawn_blocking(move || {
+            orch.verify_workspace_offer(&requested, None, Trigger::SettingsChange)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
         if active.selection != exact_offer {
             return Err(format!(
                 "managed setup offer {exact_offer} resolved to {}",
@@ -664,10 +679,11 @@ impl Orchestrator {
         &self,
         selection: &str,
         recorded: Option<&EmbedSpace>,
-    ) -> Result<WorkspaceOffer, String> {
+        trigger: Trigger,
+    ) -> Result<VerifiedOffer, String> {
         let scope = ModelScope::default();
         let catalog = self.catalog(&scope).map_err(|error| error.to_string())?;
-        let mut request = EmbedRequest {
+        let request = EmbedRequest {
             texts: vec!["Cairn embedding setup verification".into()],
             purpose: Purpose::Document,
             width: Corpus::Turns.width(),
@@ -682,72 +698,87 @@ impl Orchestrator {
                     error => error.to_string(),
                 })?;
         let exact = format!("{}/{}", selected.provider, selected.model);
-        let mut space = EmbedSpace {
+        let offered = EmbedSpace {
             provider: selected.provider.clone(),
             model: selected.model.clone(),
             turn_dims: Corpus::Turns.width().on(&capabilities),
             resource_dims: Corpus::Resources.width().on(&capabilities),
         };
-        if let Some(held) = recorded.filter(|held| {
-            held.provider == space.provider
-                && held.model == space.model
+        let held = recorded.filter(|held| {
+            held.provider == offered.provider
+                && held.model == offered.model
                 && held.turn_dims.is_some()
                 && held.resource_dims.is_some()
-                && space
+                && offered
                     .turn_dims
                     .is_none_or(|width| held.turn_dims == Some(width))
-                && space
+                && offered
                     .resource_dims
                     .is_none_or(|width| held.resource_dims == Some(width))
-        }) {
-            space = held.clone();
-        } else {
-            let plan = self.plan_query(&exact, &request);
-            let (plan, (route, sent)) = plan
-                .and_then(|plan| {
-                    let route = self.query_route(&plan)?;
-                    Ok((plan, route))
-                })
-                .map_err(|why| match why {
-                    Once::NotReady(reason) => reason,
-                    Once::Failed(error) => error.to_string(),
-                })?;
-            let probe = |request: &EmbedRequest| {
-                cairn_models::embed::embed_once(
-                    self.models_runtime.complete.as_ref(),
-                    EmbedCall {
-                        route: &route,
-                        model: &sent,
-                        capabilities: &plan.capabilities,
-                        request,
-                        timeout: ACTIVATION_TIMEOUT,
-                        cancel: None,
-                    },
-                )
-                .map(|reply| reply.dims)
-                .map_err(|error| error.to_string())
-            };
-            space.turn_dims = Some(probe(&request)?);
-            if Corpus::Turns.width().on(&capabilities).is_some()
-                && Corpus::Turns.width().on(&capabilities)
-                    == Corpus::Resources.width().on(&capabilities)
-            {
-                space.resource_dims = space.turn_dims;
-            } else {
-                request.width = Corpus::Resources.width();
-                space.resource_dims = Some(probe(&request)?);
-            }
-        }
-        Ok(WorkspaceOffer {
-            requested: selection.to_owned(),
-            selection: exact,
-            offer: SelectedEmbedOffer {
-                provider: selected.provider,
-                model: selected.model,
-                capabilities,
+        });
+        let (space, probe_error) = match held {
+            Some(held) if trigger != Trigger::SettingsChange => (held.clone(), None),
+            held => match (self.probe_space(&exact, request, offered), held) {
+                (Ok(space), _) => (space, None),
+                (Err(error), Some(held)) => (held.clone(), Some(error)),
+                (Err(error), None) => return Err(error),
             },
-            space,
+        };
+        Ok(VerifiedOffer {
+            active: WorkspaceOffer {
+                requested: selection.to_owned(),
+                selection: exact,
+                offer: SelectedEmbedOffer {
+                    provider: selected.provider,
+                    model: selected.model,
+                    capabilities,
+                },
+                space,
+            },
+            probe_error,
         })
+    }
+
+    fn probe_space(
+        &self,
+        exact: &str,
+        mut request: EmbedRequest,
+        mut space: EmbedSpace,
+    ) -> Result<EmbedSpace, String> {
+        let (plan, (route, sent)) = self
+            .plan_query(exact, &request)
+            .and_then(|plan| {
+                let route = self.query_route(&plan)?;
+                Ok((plan, route))
+            })
+            .map_err(|why| match why {
+                Once::NotReady(reason) => reason,
+                Once::Failed(error) => error.to_string(),
+            })?;
+        let probe = |request: &EmbedRequest| {
+            cairn_models::embed::embed_once(
+                self.models_runtime.complete.as_ref(),
+                EmbedCall {
+                    route: &route,
+                    model: &sent,
+                    capabilities: &plan.capabilities,
+                    request,
+                    timeout: ACTIVATION_TIMEOUT,
+                    cancel: None,
+                },
+            )
+            .map(|reply| reply.dims)
+            .map_err(|error| error.to_string())
+        };
+        let one_width = space.turn_dims.is_some() && space.turn_dims == space.resource_dims;
+        space.turn_dims = Some(probe(&request)?);
+        if one_width {
+            space.resource_dims = space.turn_dims;
+        } else {
+            request.width = Corpus::Resources.width();
+            space.resource_dims = Some(probe(&request)?);
+        }
+        Ok(space)
     }
 
     pub fn history_consented(&self) -> bool {
@@ -1356,7 +1387,7 @@ pub mod testing {
 
     #[derive(Default)]
     pub struct Scripted {
-        replies: Mutex<VecDeque<Value>>,
+        replies: Mutex<VecDeque<Result<Value, CompletionError>>>,
         pub requests: Mutex<Vec<(&'static str, Value)>>,
         #[cfg(any(test, feature = "test-utils"))]
         next_reply: Mutex<Option<HeldReply>>,
@@ -1365,9 +1396,19 @@ pub mod testing {
     impl Scripted {
         pub fn answering(replies: Vec<Value>) -> Self {
             Self {
-                replies: Mutex::new(replies.into()),
+                replies: Mutex::new(replies.into_iter().map(Ok).collect()),
                 ..Self::default()
             }
+        }
+
+        #[cfg(any(test, feature = "test-utils"))]
+        pub fn then_answer(&self, reply: Value) {
+            self.replies.lock().unwrap().push_back(Ok(reply));
+        }
+
+        #[cfg(any(test, feature = "test-utils"))]
+        pub fn then_fail(&self, error: CompletionError) {
+            self.replies.lock().unwrap().push_back(Err(error));
         }
 
         #[cfg(any(test, feature = "test-utils"))]
@@ -1428,7 +1469,7 @@ pub mod testing {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("a request the script did not expect");
+                .expect("a request the script did not expect")?;
             if call.wire.family() == "gateway-embed" {
                 Ok(CompletionReply::GatewayEmbed(
                     serde_json::from_value(reply).unwrap(),

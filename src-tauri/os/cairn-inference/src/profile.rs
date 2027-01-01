@@ -744,8 +744,8 @@ impl Server {
     pub fn models_path(self) -> Option<&'static str> {
         match self {
             Self::Omlx => Some("/v1/models/status"),
-            Self::Vllm => Some("/v1/models"),
-            Self::LlamaCpp | Self::MlxLm => None,
+            Self::Vllm | Self::LlamaCpp => Some("/v1/models"),
+            Self::MlxLm => None,
         }
     }
 
