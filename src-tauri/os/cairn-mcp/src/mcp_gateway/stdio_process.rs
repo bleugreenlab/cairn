@@ -10,6 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::{oneshot, watch};
 
+use cairn_core::security::Sanitizer;
+
 pub(super) const EXIT_GRACE: Duration = Duration::from_secs(3);
 
 const STDERR_DRAIN: Duration = Duration::from_millis(500);
@@ -231,11 +233,16 @@ async fn read_stderr(server: String, mut stderr: ChildStderr, watch: Arc<Process
     }
 }
 
+pub(super) fn scrubbed_for_log(mut text: String) -> String {
+    let mut sanitizer = Sanitizer::exact();
+    if !sanitizer.is_noop() {
+        sanitizer.text_in_place(&mut text);
+    }
+    text
+}
+
 pub(super) fn log_stderr_line(server: &str, line: String) {
-    log::debug!(
-        "MCP server '{server}' stderr: {}",
-        super::scrubbed_for_log(line)
-    );
+    log::debug!("MCP server '{server}' stderr: {}", scrubbed_for_log(line));
 }
 
 #[derive(Default)]

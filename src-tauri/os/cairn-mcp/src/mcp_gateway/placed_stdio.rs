@@ -18,8 +18,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
+use super::launch::StdioLaunch;
 use super::stdio_process::{log_stderr_line, ProcessWatch, ServerProcess};
-use super::StdioLaunch;
 
 const PROCESS_KEY: &str = "mcp-server";
 const PROCESS_ROLE: &str = "MCP server";
