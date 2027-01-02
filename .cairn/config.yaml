@@ -566,6 +566,18 @@ checks:
     - src-tauri/os/cairn-fleet/src/runtime.rs
     - src-tauri/os/cairn-fleet/src/placement_state.rs
     - src-tauri/os/cairn-fleet/src/placement_dispatch.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/account.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/assignment.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/departure.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/dispatch.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/facts.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/figure.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/horizon.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/join.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/machine_events.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/offers.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/refigure.rs
+    - src-tauri/os/cairn-fleet/src/placement_dispatch/wording.rs
     - src-tauri/os/cairn-fleet/src/shared_memory.rs
     - src-tauri/os/cairn-fleet/src/execution_lifetime.rs
     - src-tauri/os/cairn-fleet/src/execution_lifetime/acquisition.rs

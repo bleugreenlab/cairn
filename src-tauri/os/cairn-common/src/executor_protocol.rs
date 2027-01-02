@@ -12569,6 +12569,11 @@ pub struct LearnedResourceEstimate {
 /// The runner can change the seat of a requested check while it waits, when the
 /// node it checks hands off. A seat ranks work inside the runner's own queue and
 /// is never sent, so an older executor sees the same offers in another order.
+///
+/// The runner's placement of waiting work compiles from several files instead of
+/// one. The code that prices machines, queues work and sends offers moved
+/// unchanged, so the runner makes the same offers and reads the same claims and
+/// declines, and an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]

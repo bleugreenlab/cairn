@@ -18,17 +18,22 @@ use cairn_common::wire_vocabulary::{CellAdmissionKind, Measurement};
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::connection::ExecutorConnectionState;
 use crate::host_memory;
+use crate::placement_state::Delivery;
 use crate::process_fit_tests::batch_item;
 use crate::profile_reads;
 use crate::reservation_plan::ReservationPlan;
 use crate::resource_profiles::{self, narrow_identity};
+use crate::runtime::FleetRuntime;
 use crate::testing::{fleet_entry_at, measured_at, spillable_request, targeted_request};
+use crate::{queue, unix_time_ms};
 use cairn_common::executor_protocol::{
     CellCommandClass, CellExecutionMeta, CommandResourceIdentity, CpuPressure, MachineMemory,
     MachineSample, MachineVolume, ProcessBatch, ProcessBatchExecution, ProcessBatchItem,
     ProcessSandboxMode,
 };
+use std::collections::HashMap;
 
 type SnapshotHook = futures_util::future::BoxFuture<'static, ()>;
 type Fleet = FleetRuntime<SnapshotHook>;
