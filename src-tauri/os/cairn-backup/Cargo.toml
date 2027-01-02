@@ -1,0 +1,72 @@
+[package]
+name = "cairn-backup"
+version.workspace = true
+edition = "2021"
+description = "Backups, workspace teardown and installation moves above the Cairn engine"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+cairn-buckets = { path = "../cairn-buckets" }
+cairn-codec = { path = "../cairn-codec" }
+cairn-common = { path = "../cairn-common", features = ["approval-verification", "pq-sig"] }
+cairn-config = { path = "../cairn-config" }
+cairn-core = { path = "../cairn-core", features = ["internal-api"] }
+cairn-core-base = { path = "../cairn-core-base" }
+cairn-db = { path = "../cairn-db" }
+cairn-fleet = { path = "../cairn-fleet" }
+cairn-models = { path = "../cairn-models" }
+cairn-platform = { path = "../cairn-platform" }
+cairn-secret-store = { path = "../cairn-secret-store" }
+cairn-storage = { path = "../cairn-storage" }
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+log = "0.4"
+rand = "0.8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.0", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[dev-dependencies]
+cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-core = { path = "../cairn-core", features = ["test-utils"] }
+cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
+cairn-db = { path = "../cairn-db", features = ["test-utils"] }
+cairn-models = { path = "../cairn-models", features = ["test-utils"] }
+cairn-secret-store = { path = "../cairn-secret-store", features = ["test-utils"] }
+cairn-storage = { path = "../cairn-storage", features = ["test-utils"] }
+cairn-vcs = { path = "../cairn-vcs", features = ["test-utils"] }
+ctor = { version = "1", default-features = false }
+nix = { version = "0.29", features = ["signal"] }
+serial_test = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+[[test]]
+name = "main"
+required-features = ["test-utils"]
+
+[features]
+test-utils = ["cairn-core/test-utils"]

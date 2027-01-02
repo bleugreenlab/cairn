@@ -19,7 +19,7 @@ use crate::security::mcp_oauth::store::{
     auth_slot, pending_slot, PendingAuthorization, StoredAuth, AUTH_FIELD, PENDING_FIELD,
     PENDING_MAX_AGE_SECS,
 };
-use crate::teardown::keychain::ItemId;
+use cairn_core_base::keychain_items::ItemId;
 
 const CONFIG_PREFIX: &str = "config:";
 const PENDING_SUFFIX: &str = "/pending";

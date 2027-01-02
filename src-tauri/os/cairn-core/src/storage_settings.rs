@@ -206,9 +206,15 @@ pub async fn classify_destination(
     ) && folder(&next).is_some();
     if moves_folder {
         let path = folder(&next).expect("a folder destination").to_string();
-        let canonical =
-            crate::backup::destination::checked_new_folder(orch, &next.id, &path, &known).await?;
-        use crate::backup::destination::{off_the_runtime, read_marker, Marker};
+        let canonical = cairn_core_base::backup::destination::checked_new_folder(
+            &orch.db,
+            &orch.config_dir,
+            &next.id,
+            &path,
+            &known,
+        )
+        .await?;
+        use cairn_core_base::backup::destination::{off_the_runtime, read_marker, Marker};
         let root = canonical.clone();
         let id = next.id.clone();
         off_the_runtime(&path, None, move || match read_marker(&root) {
@@ -305,7 +311,7 @@ async fn write_settings(
     verified: bool,
     write_marker: impl FnOnce(&std::path::Path, &str) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
-    use crate::backup::destination::{canonical, off_the_runtime, PROBE_TIMEOUT};
+    use cairn_core_base::backup::destination::{canonical, off_the_runtime, PROBE_TIMEOUT};
 
     let new_folder = match (edit, &next) {
         (Some(edit), StorageSection::Destination(destination))
@@ -386,7 +392,7 @@ pub async fn apply(
         next,
         destination,
         verified,
-        crate::backup::destination::write_marker,
+        cairn_core_base::backup::destination::write_marker,
     )
     .await;
     let outcome = if written.is_ok() {

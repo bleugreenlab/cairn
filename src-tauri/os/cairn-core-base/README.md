@@ -24,6 +24,12 @@ taking a dependency on orchestration, delivery, or authorization policy.
 - [`merge_requests`](src/merge_requests/mod.rs) holds merge-request records: context
   lookups, the landing journal, submissions, cached conflict probes, and the
   main-checkout merge gate.
+- [`backup`](src/backup/mod.rs) resolves the backup destinations in force, checks
+  destination folders and their markers, and runs database compaction and clone
+  splits in a child process (`compact_helper`).
+- [`quiesce`](src/quiesce.rs) is the gate that stops new work for a reset or a
+  move. [`keychain_items`](src/keychain_items.rs) lists and deletes an
+  installation's keychain items.
 - [`ingress`](src/ingress.rs) holds the event endpoint and received event rows.
 - [`threads`](src/threads/mod.rs) holds thread databases: the SQL
   [`namespace`](src/threads/namespace/mod.rs), the
@@ -44,7 +50,7 @@ guards against pulling this infrastructure into the desktop or bootstrap
 dependency graphs.
 
 Normal direct workspace dependencies in [`Cargo.toml`](Cargo.toml):
-`cairn-attention`, `cairn-codec`, `cairn-common`, `cairn-config`,
+`cairn-attention`, `cairn-checkenv`, `cairn-codec`, `cairn-common`, `cairn-config`,
 `cairn-db`, `cairn-domain`, `cairn-models`, `cairn-object-serve`,
 `cairn-platform`, `cairn-sandbox`, `cairn-storage`, `cairn-tls`,
 `cairn-uri`, and `cairn-vcs`. `cairn-session` is test-only.

@@ -1042,7 +1042,7 @@ impl OrchestratorBuilder {
             job_openings: Default::default(),
             parent_resumes_in_flight: Default::default(),
             jj_store_locks: Arc::new(Mutex::new(HashMap::new())),
-            backups: Arc::new(crate::backup::BackupService::new()),
+            backups: Arc::new(crate::backup_coordination::BackupService::new()),
             jj_store_lock_metrics: Arc::new(Mutex::new(HashMap::new())),
             jj_store_lock_queued: Arc::default(),
             branch_reservations: Arc::default(),
@@ -1625,7 +1625,7 @@ pub struct Orchestrator {
 
     #[doc(hidden)]
     pub park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
-    pub quiesce: Arc<crate::teardown::QuiesceGate>,
+    pub quiesce: Arc<cairn_core_base::quiesce::QuiesceGate>,
     #[doc(hidden)]
     pub turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
     #[doc(hidden)]
@@ -1848,7 +1848,7 @@ pub struct Orchestrator {
     // WHY: keyed by store path, not execution, because concurrent jj ops on one
     // store from forked operation logs mint divergent conflicted changes.
     jj_store_locks: Arc<Mutex<HashMap<String, Arc<store_lock::PriorityLock>>>>,
-    pub backups: Arc<crate::backup::BackupService>,
+    pub backups: Arc<crate::backup_coordination::BackupService>,
     #[doc(hidden)]
     pub jj_store_lock_metrics: Arc<Mutex<HashMap<String, JjStoreLockMetrics>>>,
     jj_store_lock_queued: Arc<tokio::sync::Notify>,
@@ -3388,7 +3388,7 @@ impl Orchestrator {
         self.announce_holds_changed();
     }
 
-    pub(crate) fn announce_holds_changed(&self) {
+    pub fn announce_holds_changed(&self) {
         let _ = self.services.emitter.emit(
             "db-change",
             serde_json::json!({"table": crate::notifications::HOLDS_TABLE, "action": "update"}),

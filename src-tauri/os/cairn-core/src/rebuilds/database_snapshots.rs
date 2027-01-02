@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use cairn_core_base::storage::LocalDb;
 use serde_json::Value;
 
-use crate::backup::compact_helper::{split_in_background, SplitFailed};
+use cairn_core_base::backup::compact_helper::{split_in_background, SplitFailed};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 // WHY: scripts/rebuild-lib.ts states both ages in the RESTORE.txt beside each snapshot.

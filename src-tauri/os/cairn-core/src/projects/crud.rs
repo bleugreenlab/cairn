@@ -519,7 +519,7 @@ pub async fn set_default_branch_db(
     Ok(())
 }
 
-pub(crate) async fn open_workspace_branches(
+pub async fn open_workspace_branches(
     db: &LocalDb,
 ) -> Result<Vec<(String, Option<String>)>, String> {
     db.query_all(

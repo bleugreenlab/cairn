@@ -402,8 +402,8 @@ async fn a_damaged_public_key_holds_back_only_its_own_secret() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_export_waits_for_the_first_listing_and_then_scrubs_a_moved_token() {
+    use crate::security::export_scrub::ExportScrubSeed;
     use crate::security::secret_store::visit_export_secrets_in;
-    use crate::teardown::export::scrub::ExportScrubSeed;
 
     let token = "legacy-account-token-7Qm2xR9v";
     let db = Arc::new(migrated_test_db("db-secrets-export.db").await);

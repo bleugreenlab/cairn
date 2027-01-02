@@ -210,7 +210,7 @@ pub async fn retry_unsaved_renewals() -> Result<Vec<unsaved_renewal::Outstanding
     unsaved_renewal::outstanding(&home)
 }
 
-pub(crate) async fn login_scopes() -> Result<Vec<(String, String)>, String> {
+pub async fn login_scopes() -> Result<Vec<(String, String)>, String> {
     off_the_runtime(|| {
         Ok(logins()?
             .into_iter()

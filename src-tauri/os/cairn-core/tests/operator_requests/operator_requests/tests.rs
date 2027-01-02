@@ -3184,7 +3184,9 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     let orch = fixture().await;
     let folder = tempfile::tempdir().unwrap();
     let canonical = folder.path().canonicalize().unwrap();
-    let marker = folder.path().join(cairn_core::backup::destination::MARKER);
+    let marker = folder
+        .path()
+        .join(cairn_core_base::backup::destination::MARKER);
     let storage = cairn_config::storage::load_saved_storage(&orch.config_dir);
     let mut destination =
         cairn_config::storage::backup_wire_value(&cairn_config::storage::BackupSettings::default());
@@ -10191,6 +10193,7 @@ mod secret_slot_supply {
 
     #[tokio::test]
     async fn a_backup_pass_signs_under_its_own_run() {
+        use cairn_storage::backend::BlobBackend as _;
         use cairn_storage::testing::{MockS3, BUCKET, REGION};
         let orch = installed().await;
         let s3 = MockS3::start_with_secret(SECRET).await;
@@ -10238,30 +10241,16 @@ mod secret_slot_supply {
             MockS3::small_part_options(),
         )
         .unwrap();
-        let mut ctx = cairn_core::backup::JobContext::with_backend(
-            &orch,
-            Arc::new(s3_backend.clone()),
-            &cairn_config::storage::destination_from_json(serde_json::json!({
-                "id": "default", "label": "Storage bucket",
-                "target": {"kind": "s3", "endpoint": s3.endpoint().as_str(),
-                           "region": REGION, "bucket": BUCKET,
-                           "credentials": {"slot": "s3.cairn"}},
-            }))
-            .unwrap(),
-            tokio::sync::watch::channel(false).1,
-        )
-        .await
-        .unwrap();
-        ctx.signed = Some(cairn_core::backup::SignedContext {
+        let signed = cairn_core::backup_coordination::opening::SignedContext {
             s3: s3_backend,
             binding,
             session: tick,
             cause,
-        });
-        let pass = ctx.for_pass(42).expect("a signed context derives its pass");
-        assert!(pass.backend.head("probe").await.unwrap().is_none());
+        };
+        let pass = signed.for_pass(42);
+        assert!(pass.s3.head("probe").await.unwrap().is_none());
         pass.finish().await;
-        ctx.finish().await;
+        signed.finish().await;
         let uses = storage_uses(&orch, name).await;
         let shape: Vec<_> = uses
             .iter()

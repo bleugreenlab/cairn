@@ -36,7 +36,7 @@ enum HomeRole {
 fn home_role(home: &std::path::Path, user_home: &std::path::Path, env: &str) -> HomeRole {
     let dev = env != "prod";
     let default = user_home.join(if dev { ".cairn-dev" } else { ".cairn" });
-    if crate::teardown::is_canonical_home(home, &default) {
+    if cairn_core_base::keychain_items::is_canonical_home(home, &default) {
         HomeRole::Owns
     } else if dev {
         HomeRole::Ignores

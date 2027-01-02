@@ -6,5 +6,8 @@ ctor::declarative::ctor! {
     }
 }
 
+mod backup_destination;
+mod keychain_items;
+mod quiesce;
 mod resource_support;
 mod threads;

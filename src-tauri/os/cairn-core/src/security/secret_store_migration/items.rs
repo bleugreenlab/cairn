@@ -1,7 +1,7 @@
 use cairn_secret_store::LegacyEntry;
 use zeroize::Zeroizing;
 
-use crate::teardown::keychain::ItemId;
+use cairn_core_base::keychain_items::ItemId;
 
 pub(super) type InstallationId = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
 
@@ -71,7 +71,7 @@ fn describe(error: &keyring::Error) -> &'static str {
 
 #[cfg(target_os = "macos")]
 mod system {
-    use crate::teardown::keychain::{ItemId, KeychainItems, SystemKeychain};
+    use cairn_core_base::keychain_items::{ItemId, KeychainItems, SystemKeychain};
 
     pub(super) fn list() -> Result<Option<Vec<ItemId>>, String> {
         SystemKeychain.list().map(Some)
@@ -83,7 +83,7 @@ mod system {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{CredEnumerateW, CredFree, CREDENTIALW};
 
-    use crate::teardown::keychain::ItemId;
+    use cairn_core_base::keychain_items::ItemId;
 
     unsafe fn text(pointer: *const u16) -> Option<String> {
         if pointer.is_null() {
@@ -142,7 +142,7 @@ mod system {
     use secret_service::blocking::SecretService;
     use secret_service::{EncryptionType, Error};
 
-    use crate::teardown::keychain::ItemId;
+    use cairn_core_base::keychain_items::ItemId;
 
     pub(super) fn list() -> Result<Option<Vec<ItemId>>, String> {
         match search() {
@@ -179,7 +179,7 @@ mod system {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod system {
-    use crate::teardown::keychain::ItemId;
+    use cairn_core_base::keychain_items::ItemId;
 
     pub(super) fn list() -> Result<Option<Vec<ItemId>>, String> {
         Ok(None)

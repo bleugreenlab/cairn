@@ -25,6 +25,7 @@ cairn-models = { path = "../cairn-models" }
 thiserror = "2"
 ignore = "0.4"
 tracing = "0.1"
+cairn-checkenv = { path = "../cairn-checkenv" }
 cairn-codec = { path = "../cairn-codec" }
 cairn-object-serve = { path = "../cairn-object-serve" }
 cairn-tls = { path = "../cairn-tls" }
@@ -51,7 +52,7 @@ turso_parser = { git = "https://github.com/bleugreen/turso", rev = "05de0f336d68
 unigram = "0.2"
 
 serde = { version = "1.0", features = ["derive"] }
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
@@ -69,6 +70,10 @@ tokio = { version = "1", features = ["macros", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+# Lists and deletes generic-password items, which `keyring` cannot enumerate.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 
 [[test]]
 name = "main"

@@ -533,7 +533,7 @@ checks:
     - src-tauri/os/cairn-db/src/storage/retention.rs
     - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
     - src-tauri/os/cairn-core-base/src/search_catalog.rs
-    - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
+    - src-tauri/os/cairn-backup/src/teardown/export/schema_policy.txt
     - docs/search.md
     - scripts/check-migrations.ts
     - scripts/lib/cgroup-memory.ts
@@ -1365,7 +1365,7 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-checks -p cairn-fleet -p cairn-inference-host -p cairn-ingress -p cairn-mcp -p cairn-pr -p cairn-publications -p cairn-routes -p cairn-upstream --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-inference-host/test-utils,cairn-ingress/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils,cairn-publications/test-utils,cairn-routes/test-utils,cairn-upstream/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-backup -p cairn-core -p cairn-core-base -p cairn-checks -p cairn-fleet -p cairn-inference-host -p cairn-ingress -p cairn-mcp -p cairn-pr -p cairn-publications -p cairn-routes -p cairn-upstream --features cairn-backup/test-utils,cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-inference-host/test-utils,cairn-ingress/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils,cairn-publications/test-utils,cairn-routes/test-utils,cairn-upstream/test-utils
     executor:
       os: macos
       requiredToolchains:
@@ -1382,6 +1382,7 @@ checks:
     - rust:cairn-checks
     - rust:cairn-fleet
     - rust:cairn-inference-host
+    - rust:cairn-backup
     - rust:cairn-ingress
     - rust:cairn-mcp
     - rust:cairn-pr
@@ -2218,7 +2219,7 @@ extraInputs:
   - src-tauri/os/cairn-db/src/storage/retention.rs
   - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
   - src-tauri/os/cairn-core-base/src/search_catalog.rs
-  - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
+  - src-tauri/os/cairn-backup/src/teardown/export/schema_policy.txt
   - docs/search.md
   - src-tauri/turso_migrations/**
   - src-tauri/os/cairn-uri-wasm/Cargo.toml
@@ -2326,6 +2327,9 @@ extraInputs:
   rust:cairn-search:
   # search/catalog.rs tests hold the coverage registry to its document.
   - docs/search.md
+  rust:cairn-backup:
+  # The integration binary shares the engine's test defaults.
+  - src-tauri/os/cairn-core/tests/domains/common.rs
   rust:cairn-core-base:
   # The text-template contract cases the frontend's renderer shares.
   - src/test/fixtures/text-template.json

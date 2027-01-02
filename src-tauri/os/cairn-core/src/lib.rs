@@ -14,7 +14,7 @@ pub mod action_runs;
 pub mod address_read;
 pub mod artifacts;
 pub mod authorization;
-pub mod backup;
+pub mod backup_coordination;
 mod bucket_host;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod bucket_testing;
@@ -47,7 +47,6 @@ pub use cairn_symbols::symbols;
 #[doc(hidden)]
 #[doc(hidden)]
 pub mod checks_host;
-pub mod teardown;
 pub mod tenet_host;
 pub mod threads;
 pub mod todos;
@@ -86,7 +85,6 @@ pub mod credentials;
 pub mod docs;
 pub mod github;
 pub mod ingress;
-pub mod installation_move;
 pub mod linear;
 pub use cairn_db::models;
 pub mod output_schemas;

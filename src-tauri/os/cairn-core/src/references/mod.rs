@@ -1,4 +1,5 @@
 pub use cairn_config::project_reference::ProjectReference;
+use cairn_config::project_reference::{configured_reference_path, get_references_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,11 +35,6 @@ pub struct ContentsFile(pub BTreeMap<String, String>);
 pub enum ReferenceType {
     Git,
     Local,
-}
-
-#[doc(hidden)]
-pub fn get_references_dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("references")
 }
 
 fn contents_path(config_dir: &Path) -> PathBuf {
@@ -79,17 +75,6 @@ pub fn save_reference_description(
         contents.0.insert(name.to_string(), description.to_string());
     }
     save_contents(config_dir, &contents)
-}
-
-pub(crate) fn configured_reference_path(
-    config_dir: &Path,
-    reference: &ProjectReference,
-) -> Option<PathBuf> {
-    if reference.git.is_some() {
-        Some(get_references_dir(config_dir).join(&reference.name))
-    } else {
-        reference.path.as_deref().map(expand_tilde)
-    }
 }
 
 #[doc(hidden)]
@@ -296,14 +281,4 @@ pub fn build_references_prompt(config_dir: &Path, references: &[ProjectReference
     );
     section.push_str(&lines.join("\n"));
     section
-}
-
-#[doc(hidden)]
-pub fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(path)
 }

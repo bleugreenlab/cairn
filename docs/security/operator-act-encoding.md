@@ -83,7 +83,7 @@ inside the [Mac key assertion](mac-key-assertion.md) message.
 An `installation.move` act names one export: `snapshot_id` is the snapshot's id and
 `manifest_sha256` is the lowercase hex SHA-256 of its stored manifest. It keeps its signature in `security_key_proofs` and its
 fields in the move journal. `installation_move::approval::verify` in
-`cairn-core` rebuilds the bytes from those fields and checks the signature
+`cairn-backup` rebuilds the bytes from those fields and checks the signature
 against the key registry again before the data key is released and before it is
 installed, so a revoked key stops counting. The Mac key alone approves a move.
 A security key shows only a touch, so an outbound move it signs also needs

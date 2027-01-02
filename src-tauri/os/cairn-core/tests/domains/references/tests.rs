@@ -1,3 +1,4 @@
+use cairn_config::project_reference::{expand_tilde, get_references_dir};
 use cairn_core::references::*;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;

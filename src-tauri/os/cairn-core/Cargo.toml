@@ -10,7 +10,6 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
-anyhow = "1.0"
 cairn-buckets = { path = "../cairn-buckets" }
 cairn-embeddings = { path = "../cairn-embeddings" }
 cairn-judgment = { path = "../cairn-judgment" }
@@ -150,7 +149,6 @@ mockall = { version = "0.13", optional = true }
 jsonwebtoken = "9.3.1"
 lsp-types = "0.97"
 matfile = "0.5"
-rusqlite = { version = "0.37", features = ["bundled"] }
 
 # OS keychain access for the secret store migration. Declared per-target to
 # avoid pulling secret-service/dbus deps into the macOS/Windows builds.
@@ -160,9 +158,6 @@ sha2 = { version = "0.10", features = ["asm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
-# Enumerating this installation's generic-password items for a workspace
-# teardown, which `keyring` cannot list.
-security-framework = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # A clone owns its whole process tree through a lifetime job object, so a
@@ -186,10 +181,6 @@ secret-service = { version = "4", features = ["rt-async-io-crypto-rust"] }
 # platform this targets; libc is already in the tree transitively via nix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-# openat/renameat/unlinkat with O_NOFOLLOW: an operator save reaches files in
-# the operator's checkout without following a link at any component
-# (config::checkout_fs). Already in the tree through the workspace hack.
-rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 cairn-models = { path = "../cairn-models", features = ["test-utils"] }

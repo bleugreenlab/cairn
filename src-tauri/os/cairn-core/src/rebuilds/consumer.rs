@@ -1015,7 +1015,7 @@ impl RebuildConsumer {
 
     // WHY: confirming a backup asks its destination, and an open card recomputes its facts often.
     async fn database_backup(&self, orch: &Orchestrator) -> Value {
-        let destinations = match crate::backup::in_force(orch) {
+        let destinations = match cairn_core_base::backup::in_force(&orch.db, &orch.config_dir) {
             Ok(in_force) => in_force.destinations,
             Err(error) => return json!({"unknown": error}),
         };
@@ -1025,7 +1025,8 @@ impl RebuildConsumer {
                 return value.clone();
             }
         }
-        let value = crate::backup::freshness::database_backup(orch, &destinations).await;
+        let value =
+            crate::backup_coordination::freshness::database_backup(orch, &destinations).await;
         *held = Some((std::time::Instant::now(), destinations, value.clone()));
         value
     }

@@ -5,6 +5,7 @@ members = [
   "os/ast-grep-outline",
   "os/cairn-analytics",
   "os/cairn-attention",
+  "os/cairn-backup",
   "os/cairn-box-setup",
   "os/cairn-box-setup-app",
   "os/cairn-box-setup-host",

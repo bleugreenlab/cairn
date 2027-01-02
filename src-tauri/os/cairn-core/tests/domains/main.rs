@@ -14,7 +14,7 @@ ctor::declarative::ctor! {
         }
         cairn_common::test_seal::seal_process();
         cairn_checkenv::install_test_identity();
-        if let Some(code) = cairn_core::backup::compact_helper::dispatch() {
+        if let Some(code) = cairn_core_base::backup::compact_helper::dispatch() {
             std::process::exit(code);
         }
     }
@@ -27,7 +27,6 @@ mod approvals_client;
 mod artifacts;
 mod attached_executor;
 mod authorization;
-mod backup;
 mod buckets;
 mod build_center;
 // WHY: source audits exempt credential unwrapping only in modules declared test-only.
@@ -65,7 +64,6 @@ mod startup;
 mod storage_settings;
 mod surface_testing;
 mod system_prompt;
-mod teardown;
 mod tenets;
 mod threads;
 mod todos;

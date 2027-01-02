@@ -118,7 +118,7 @@ fn canonical_file(path: &str, field: &str) -> Result<PathBuf, String> {
 }
 
 fn checked_key(key: &Path, roots: &[PathBuf]) -> Result<(), String> {
-    use crate::backup::destination::{check_resolved_roots, resolve_protected_roots};
+    use cairn_core_base::backup::destination::{check_resolved_roots, resolve_protected_roots};
 
     let roots = resolve_protected_roots(roots)
         .map_err(|_| "Cannot verify Served API keyPath: a protected root is unresolved")?;
@@ -157,7 +157,8 @@ async fn protected_roots(orch: &Orchestrator, needed: bool) -> Result<Vec<PathBu
     if !needed {
         return Ok(Vec::new());
     }
-    let mut roots = crate::backup::destination::live_roots(orch).await?;
+    let mut roots =
+        cairn_core_base::backup::destination::live_roots(&orch.db, &orch.config_dir).await?;
     roots.push(std::env::temp_dir());
     Ok(roots)
 }
@@ -363,6 +364,11 @@ pub mod testing {
         orch: &Orchestrator,
         fleet_home: &Path,
     ) -> Result<Vec<PathBuf>, String> {
-        crate::backup::destination::live_roots_from(orch, fleet_home).await
+        cairn_core_base::backup::destination::live_roots_from(
+            &orch.db,
+            &orch.config_dir,
+            fleet_home,
+        )
+        .await
     }
 }

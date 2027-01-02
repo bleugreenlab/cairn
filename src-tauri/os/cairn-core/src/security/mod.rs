@@ -1,5 +1,6 @@
 pub mod broker;
 pub mod crossing;
+pub mod export_scrub;
 pub mod lease;
 pub mod local_verification;
 pub mod mac_key_enrollment;
@@ -10,6 +11,7 @@ pub mod remediation;
 pub mod secret_store;
 pub mod secret_store_backup;
 pub mod secret_store_escrow;
+pub mod secret_store_handoff;
 pub(crate) mod secret_store_migration;
 pub mod security_key_acts;
 pub mod security_key_enrollment;

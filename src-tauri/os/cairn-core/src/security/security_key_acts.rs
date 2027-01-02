@@ -392,7 +392,7 @@ async fn issue_at(
     Ok(challenge)
 }
 
-pub(crate) async fn active_mac_key(
+pub async fn active_mac_key(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     now: i64,
@@ -718,7 +718,7 @@ pub async fn mint_remote_client_grant(
     Ok(grant)
 }
 
-pub(crate) async fn verify_operator_act(
+pub async fn verify_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     command: &str,

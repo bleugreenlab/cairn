@@ -3,7 +3,7 @@ use cairn_core::storage_settings::testing::write_settings;
 
 #[tokio::test]
 async fn stalled_verified_marker_does_not_lock_settings_and_cannot_commit_stale_storage() {
-    use cairn_core::backup::destination::{read_marker, write_marker, Marker, PROBE_TIMEOUT};
+    use cairn_core_base::backup::destination::{read_marker, write_marker, Marker, PROBE_TIMEOUT};
 
     let dir = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();

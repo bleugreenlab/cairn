@@ -14,6 +14,7 @@ cairn-buckets = { path = "../cairn-buckets" }
 cairn-embeddings = { path = "../cairn-embeddings" }
 cairn-tenets = { path = "../cairn-tenets" }
 cairn-fleet = { path = "../cairn-fleet" }
+cairn-backup = { path = "../cairn-backup" }
 cairn-core-base = { path = "../cairn-core-base" }
 # The engine, reached through its unstable host-facing facade.
 cairn-checks = { path = "../cairn-checks" }
@@ -71,6 +72,7 @@ cairn-upstream = { path = "../cairn-upstream" }
 libc = "0.2"
 
 [dev-dependencies]
+cairn-backup = { path = "../cairn-backup", features = ["test-utils"] }
 cairn-ingress = { path = "../cairn-ingress", features = ["test-utils"] }
 cairn-inference-host = { path = "../cairn-inference-host", features = ["test-utils"] }
 cairn-buckets = { path = "../cairn-buckets", features = ["test-utils"] }

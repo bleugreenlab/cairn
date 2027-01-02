@@ -16,7 +16,7 @@ use super::{home_role, HomeRole};
 use crate::config::secrets::Place;
 use crate::security::broker::store::migrate;
 use crate::security::mcp_oauth::store::{AUTH_FIELD, PENDING_FIELD};
-use crate::teardown::keychain::ItemId;
+use cairn_core_base::keychain_items::ItemId;
 
 const REPO: &str = "/Users/me/repo";
 

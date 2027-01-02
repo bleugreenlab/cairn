@@ -78,7 +78,7 @@ pub async fn prepare_configuration(
     target_seen: &str,
     enabled: bool,
 ) -> Result<PreparedConfiguration, String> {
-    let in_force = crate::backup::in_force(orch)?;
+    let in_force = cairn_core_base::backup::in_force(&orch.db, &orch.config_dir)?;
     let destination = in_force.resolve(Some(destination_id))?;
     if target_seen != target_version(destination) {
         return Err(
@@ -156,7 +156,7 @@ pub(super) async fn record_configuration(
     )>,
 ) -> Result<(), String> {
     let destination_id = &configuration_to_record.destination_id;
-    let in_force = crate::backup::in_force(orch)?;
+    let in_force = cairn_core_base::backup::in_force(&orch.db, &orch.config_dir)?;
     let destination = in_force.resolve(Some(destination_id))?;
     if !matches_destination(configuration_to_record, destination) {
         return Err("The backup destination changed. Review the new target and try again.".into());
@@ -187,6 +187,17 @@ pub(super) async fn record_configuration(
     Ok(())
 }
 
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub async fn record_configuration_for_test(
+    orch: &Orchestrator,
+    configuration: &Configuration,
+    principal: &cairn_common::identity::PrincipalRef,
+    appearance: &cairn_common::identity::AppearanceSnapshot,
+) -> Result<(), String> {
+    record_configuration(orch, configuration, principal, appearance, None).await
+}
+
 pub const SUBJECT_ID: &str = "store";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -209,7 +220,7 @@ pub async fn summaries(
 ) -> Result<Vec<DestinationSummary>, String> {
     use cairn_db::storage::backups::{self, BackupOutcome, BackupStream};
 
-    let in_force = crate::backup::in_force(orch)?;
+    let in_force = cairn_core_base::backup::in_force(&orch.db, &orch.config_dir)?;
     let mut summaries = Vec::new();
     for destination in &in_force.destinations {
         let saved = configuration(orch, &destination.id).await?;
@@ -275,7 +286,7 @@ pub async fn has_consent(
     if !saved.enabled {
         return Ok(false);
     }
-    let in_force = crate::backup::in_force(orch)?;
+    let in_force = cairn_core_base::backup::in_force(&orch.db, &orch.config_dir)?;
     let current = in_force.resolve(Some(&destination.id))?;
     if !matches_destination(&saved, current) || !matches_destination(&saved, destination) {
         return Err(
@@ -289,8 +300,6 @@ pub async fn has_consent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::time::Duration;
 
     #[test]
     fn enabling_requires_a_saved_or_legacy_recovery_code() {
@@ -303,124 +312,6 @@ mod tests {
             .contains("Issue and save a new recovery code"));
         assert!(check_recovery_confirmation(NotRecorded).is_ok());
         assert!(check_recovery_confirmation(Confirmed).is_ok());
-    }
-
-    #[tokio::test]
-    async fn revoke_while_destination_is_busy_refuses_next_mutation() {
-        use cairn_common::identity::{
-            Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
-            PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus,
-            VerificationStrength, DEVICE_OWNER_AUTHENTICATION_ISSUER,
-        };
-        use cairn_config::storage::{BackupDestinations, StorageSettings};
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::{LocalDb, SearchIndex};
-        use cairn_db::storage::secret_store_events::EscrowAct;
-
-        let root = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let destination = cairn_config::storage::destination_from_json(serde_json::json!({
-            "id": "folder",
-            "label": "Archive folder",
-            "target": { "kind": "directory", "path": folder.path().canonicalize().unwrap() },
-        }))
-        .unwrap();
-        let settings = StorageSettings {
-            backups: BackupDestinations::Listed(vec![destination.clone()]),
-            ..StorageSettings::default()
-        };
-        cairn_config::storage::set_storage_settings(root.path(), Some(&settings)).unwrap();
-        let local = LocalDb::open_migrated_for_test(root.path().join("store.db"))
-            .await
-            .unwrap();
-        let search = SearchIndex::open_or_create(root.path().join("search")).unwrap();
-        let db = Arc::new(
-            DbState::new(Arc::new(local), Arc::new(search))
-                .with_booted_storage(Ok(StorageSettings::default())),
-        );
-        let orch = Orchestrator::builder(
-            db,
-            Arc::new(TestServicesBuilder::new().build()),
-            root.path().to_path_buf(),
-            crate::surface_testing::surface_ports(),
-        )
-        .build();
-        let principal = PrincipalRef::Machine {
-            device_id: "test-device".into(),
-        };
-        let verification = VerificationRecord::new(
-            VerificationMethod::DeviceOwnerAuthentication,
-            VerificationStatus::Verified,
-            Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
-            None,
-            None,
-            Some(CredentialRef::new("desktop_operator_credential").unwrap()),
-            VerificationStrength::new("local_shared_secret").unwrap(),
-            1_000,
-            Vec::new(),
-        )
-        .unwrap();
-        let evidence = AppearanceEvidence::new(
-            AppearanceTransport::AuthenticatedDesktop,
-            Address::Desktop {
-                device_id: "test-device".into(),
-            },
-            verification,
-            1_000,
-            None,
-        )
-        .unwrap();
-        let appearance =
-            AppearanceSnapshot::new(principal.clone(), evidence, Vec::new(), None).unwrap();
-        let enabled = Configuration {
-            destination_id: destination.id.clone(),
-            target: target(&destination),
-            previous_event_id: None,
-            enabled: true,
-        };
-        let approval = secret_store_events::record(
-            &orch.db.local,
-            EscrowAct::BackupConfigured,
-            &principal,
-            &appearance,
-            &serde_json::to_value(&enabled).unwrap(),
-            1,
-        )
-        .await
-        .unwrap();
-        let disabled = Configuration {
-            previous_event_id: Some(approval.id),
-            enabled: false,
-            ..enabled
-        };
-
-        let (_shutdown, cancelled) = tokio::sync::watch::channel(false);
-        let ctx = crate::backup::JobContext::with_backend(
-            &orch,
-            Arc::new(cairn_storage::file::FileBackend::confined(
-                folder.path().to_path_buf(),
-            )),
-            &destination,
-            cancelled,
-        )
-        .await
-        .unwrap();
-        let permit = orch.backups.destination_permit(&destination.id);
-        let _running = permit.try_acquire().unwrap();
-        assert!(has_consent(&orch, &destination).await.unwrap());
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            record_configuration(&orch, &disabled, &principal, &appearance, None),
-        )
-        .await
-        .expect("revocation must not wait for destination I/O")
-        .unwrap();
-        assert!(crate::backup::authorize_secrets_mutation_for_test(&ctx)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("Approve this backup destination"));
     }
 
     #[test]

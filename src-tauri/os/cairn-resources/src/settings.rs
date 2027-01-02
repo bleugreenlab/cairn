@@ -49,7 +49,7 @@ pub(super) async fn read_section(
                     })
                 })
                 .collect();
-            let summary = cairn_core::backup::summary(orch).await?;
+            let summary = cairn_backup::backup::summary(orch).await?;
             let mut status =
                 serde_json::to_value(summary.destinations).map_err(|error| error.to_string())?;
             if let Some(rows) = status.as_array_mut() {
@@ -597,7 +597,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     ));
 
     out.push_str("\n## Backups (read-only)\n\n");
-    match cairn_core::backup::summary(orch).await {
+    match cairn_backup::backup::summary(orch).await {
         Ok(summary) => out.push_str(&summary.render()),
         Err(error) => out.push_str(&format!("- status unavailable: {error}\n")),
     }
@@ -807,7 +807,7 @@ mod tests {
             db,
             "drive",
             BackupStream::Db,
-            cairn_core::backup::DB_SUBJECT,
+            cairn_core_base::backup::DB_SUBJECT,
             BackupTrigger::Schedule,
             1,
         )
@@ -816,7 +816,7 @@ mod tests {
         let mut finish = RunFinish::new(BackupOutcome::Failed);
         finish.detail = Some(sentinel.into());
         finish_run(db, id, &finish, 2).await.unwrap();
-        let operator_summary = cairn_core::backup::summary(&orch).await.unwrap();
+        let operator_summary = cairn_backup::backup::summary(&orch).await.unwrap();
         assert_eq!(
             operator_summary.destinations[0].problem.as_deref(),
             Some(sentinel)

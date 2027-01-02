@@ -74,7 +74,7 @@ pub fn outstanding_migrations() -> Result<Vec<Outstanding>, Unavailable> {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct CredentialsLeft {
+pub struct CredentialsLeft {
     pub waiting: Vec<String>,
     pub enter_again: Vec<String>,
     pub originals: Vec<String>,
@@ -106,7 +106,7 @@ fn sort_credentials(outstanding: Vec<Outstanding>) -> CredentialsLeft {
 
 // WHY: with no place registered, an empty answer would mean that nothing was looked for. Test builds
 // never register one.
-pub(crate) fn credentials_left() -> Result<CredentialsLeft, String> {
+pub fn credentials_left() -> Result<CredentialsLeft, String> {
     if migration::sources().is_empty() && !cfg!(any(test, feature = "test-utils")) {
         return Err("Cairn cannot tell whether a credential is still waiting in an old place, because none of those places is known here".into());
     }
@@ -358,7 +358,7 @@ pub fn backend() -> Option<Arc<dyn SecretBackend>> {
         .map(|store| store.clone() as Arc<dyn SecretBackend>)
 }
 
-pub(crate) fn home() -> Result<std::path::PathBuf, String> {
+pub fn home() -> Result<std::path::PathBuf, String> {
     sealed()?
         .path()
         .parent()

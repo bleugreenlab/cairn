@@ -91,7 +91,10 @@ async fn park_if_sealed(
     if orch.quiesce.is_sealed() {
         set_admission_state(
             channel,
-            Some(("stopped", cairn_core::teardown::QUIESCE_REFUSAL.to_string())),
+            Some((
+                "stopped",
+                cairn_core_base::quiesce::QUIESCE_REFUSAL.to_string(),
+            )),
         );
         std::future::pending::<()>().await;
     }
