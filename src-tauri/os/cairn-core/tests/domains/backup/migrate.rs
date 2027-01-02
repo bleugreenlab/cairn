@@ -111,6 +111,7 @@ fn target(root: &Path, jj: &str) -> RestoreTarget {
     let root = root.canonicalize().unwrap();
     RestoreTarget {
         home: root.join("cairn-home"),
+        stage_home: None,
         repositories: BTreeMap::new(),
         projects_root: Some(root.join("projects")),
         archive_path: None,
@@ -228,6 +229,406 @@ async fn hold_a_commit(source: &Source) {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_return_that_is_given_up_keeps_only_a_key_this_machine_already_held() {
+    use cairn_common::installation_move::{
+        read_record, write_record, BoxOffer, MoveBinding, MovePhase, MoveRecord, ReturnTrip,
+        RECORD_VERSION,
+    };
+    use cairn_core::installation_move::going_back::{retire, OneUseKey, RetireOrder};
+    use cairn_core::installation_move::{returning::refuse_used_stage, target};
+    use cairn_secret_store::custody::MemoryCustody;
+    use cairn_secret_store::handoff::{never_started_is_proved, NeverStarted, RecipientKey};
+    use cairn_secret_store::{SealedFileStore, SecretBackend as _};
+
+    let folder = tempfile::tempdir().unwrap();
+    let on_the_box = Arc::new(MemoryCustody::new());
+    let wait = std::time::Duration::from_secs(10);
+    let store = SealedFileStore::open(folder.path(), on_the_box.clone(), wait);
+    store.ensure_group("moved").unwrap();
+    let sealed = store.sealed_store().unwrap();
+    let key = RecipientKey::generate();
+    let offer = BoxOffer {
+        recipient_key: key.public().encode(),
+        gui_certificate_pin: "c".repeat(64),
+    };
+    let binding = MoveBinding {
+        move_id: "move-2".into(),
+        installation_id: "installation".into(),
+        instance_id: "instance".into(),
+    };
+    let packet = store
+        .seal_for_move(&offer, &offer.fingerprint(), &binding, &sealed)
+        .unwrap()
+        .packet;
+    let order = RetireOrder {
+        claim: NeverStarted::challenge(binding.clone(), sealed.key_id.clone()),
+        packet,
+    };
+    let one_use = OneUseKey {
+        held: Some(&key),
+        destroy: &|_| Ok(()),
+    };
+    for held in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("home");
+        let stage = home.with_file_name("home.returning");
+        let db =
+            cairn_core_base::storage::migrated_test_db(&format!("given-up-return-{held}")).await;
+        let record = MoveRecord {
+            version: RECORD_VERSION,
+            move_id: "move-2".into(),
+            since_ms: 1,
+            destination: None,
+            return_trip: Some(ReturnTrip::Arriving {
+                final_home: home.clone(),
+                held_key: held.then(|| sealed.key_id.clone()),
+            }),
+            state: MovePhase::Installed {
+                offer: offer.clone(),
+                binding: binding.clone(),
+            },
+        };
+        for at in [&home, &stage] {
+            write_record(at, &record).unwrap();
+        }
+        let here = MemoryCustody::holding(on_the_box.key().unwrap());
+        let refusal = retire(&home, &db, &order, &here, &one_use)
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("Start Cairn here instead"), "{refusal}");
+        assert!(here.key().is_some());
+
+        let retired = retire(&stage, &db, &order, &here, &one_use).await.unwrap();
+        assert_eq!(here.key().is_some(), held);
+        let MovePhase::Retired { copy: Some(copy) } = read_record(&stage).unwrap().unwrap().state
+        else {
+            panic!("it is retired");
+        };
+        assert!(copy.settled);
+        assert_eq!(copy.data_key_kept, held);
+        assert!(
+            never_started_is_proved(on_the_box.as_ref(), &order.claim, &retired.answer).unwrap()
+        );
+
+        std::fs::create_dir_all(stage.join("clients/remote-gui")).unwrap();
+        std::fs::write(stage.join("clients/remote-gui/device"), "a login").unwrap();
+        let refusal = refuse_used_stage(&stage).unwrap_err();
+        assert!(refusal.contains("left from something else"), "{refusal}");
+        let clear = |stop: &'static str| {
+            target::clear(
+                &stage,
+                &target::Clear {
+                    move_id: "move-2",
+                    prepared: &[],
+                    destroy_key: &|_| Ok(()),
+                },
+                &mut |step| {
+                    if step == stop {
+                        Err("stopped".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        clear("emptied").unwrap_err();
+        assert!(!stage.join("clients").exists());
+        assert!(
+            read_record(&stage).unwrap().is_some(),
+            "it can be cleared again"
+        );
+        assert!(clear("never").unwrap());
+        assert!(!stage.exists());
+        std::fs::create_dir(&stage).unwrap();
+        refuse_used_stage(&stage).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_home_restored_beside_another_works_once_they_change_places() {
+    use cairn_common::installation_move::{
+        read_record, start_mode, write_record, BoxOffer, KeyPacket, MoveBinding, MovePhase,
+        MoveRecord, OtherSide, ReturnTrip, StartMode, PACKET_FORMAT, PACKET_VERSION,
+        RECORD_VERSION,
+    };
+    use cairn_core::installation_move::export::prepare_folder;
+    use cairn_core::installation_move::{returning, target};
+
+    if cairn_common::skip_ledger::skip_without_clones(&std::env::temp_dir()) {
+        return;
+    }
+    let Some(source) = source().await else {
+        return;
+    };
+    hold_a_commit(&source).await;
+    let archived = b"archived history".to_vec();
+    FileContentStore::open(source.home.join("archive"))
+        .put(&content_hash(&archived), &archived)
+        .await
+        .unwrap();
+    let transfer = tempfile::tempdir().unwrap();
+    let bundle = transfer.path().canonicalize().unwrap();
+    let mut folder = destination();
+    folder.target = DestinationTarget::Directory {
+        path: bundle.to_string_lossy().into_owned(),
+    };
+    let (_cancel, cancelled) = watch::channel(false);
+    let ctx = JobContext::with_backend(
+        &source.orch,
+        Arc::new(FileBackend::confined(bundle)),
+        &folder,
+        cancelled,
+    )
+    .await
+    .unwrap();
+    let request = PreflightRequest::default();
+    let manifest = export(&ctx, None, &request, &secret_store()).await.unwrap();
+    let (from, move_id) = (ctx.source(), manifest.snapshot_id.clone());
+
+    let root = tempfile::tempdir().unwrap();
+    let mut place = target(root.path(), &source.jj);
+    let (home, stage) = (
+        place.home.clone(),
+        place.home.with_file_name("cairn-home.returning"),
+    );
+    place.stage_home = Some(stage.clone());
+    // WHY: the old home has a repository of its own, which a check that followed the new store's
+    // pointer would open.
+    for name in ["archive", "jj-stores"] {
+        std::fs::create_dir_all(home.join(name)).unwrap();
+    }
+    init_project(&home);
+    std::fs::write(home.join("cairn.db"), "old").unwrap();
+    let old_head = git_stdout(&home, &["rev-parse", "HEAD"]);
+
+    let report = restore(&from, &move_id, &place).await.unwrap();
+    assert_eq!(report.blobs, 2);
+    verify(&from, &move_id, &place).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(home.join("cairn.db")).unwrap(),
+        "old"
+    );
+    assert_eq!(git_stdout(&home, &["rev-parse", "HEAD"]), old_head);
+    assert_eq!(std::fs::read_dir(home.join("archive")).unwrap().count(), 0);
+
+    let check = |home: PathBuf| {
+        let (instance, device) = (manifest.instance_id.clone(), manifest.device_id.clone());
+        let jj = source.jj.clone();
+        async move { check_in_place(&home, &instance, &device, &jj).await }
+    };
+    check(stage.clone())
+        .await
+        .expect_err("its store names the other home");
+
+    let binding = |instance: &str| MoveBinding {
+        move_id: "move-2".into(),
+        installation_id: manifest.device_id.clone(),
+        instance_id: instance.into(),
+    };
+    let packet = KeyPacket {
+        format: PACKET_FORMAT.into(),
+        version: PACKET_VERSION,
+        binding: binding("earlier"),
+        recipient_fingerprint: "f".into(),
+        key_id: "k_1".into(),
+        epoch: 1,
+        store_sha256: "s".into(),
+        enc: "e".into(),
+        ciphertext: "c".into(),
+    };
+    let record = |move_id: &str, return_trip, state| MoveRecord {
+        version: RECORD_VERSION,
+        move_id: move_id.into(),
+        since_ms: 1,
+        destination: None,
+        return_trip,
+        state,
+    };
+    let released = record(
+        "move-1",
+        None,
+        MovePhase::Released {
+            packet: Box::new(packet),
+            export_remains: false,
+            way_back: None,
+            other_side: OtherSide::Started,
+        },
+    );
+    write_record(&home, &released).unwrap();
+    let installed = |instance: &str| {
+        record(
+            "move-2",
+            Some(ReturnTrip::Arriving {
+                final_home: home.clone(),
+                held_key: None,
+            }),
+            MovePhase::Installed {
+                offer: BoxOffer {
+                    recipient_key: "key".into(),
+                    gui_certificate_pin: "pin".into(),
+                },
+                binding: binding(instance),
+            },
+        )
+    };
+    returning::swap(&home, &stage, &source.jj)
+        .await
+        .expect_err("nothing is installed beside it yet");
+    write_record(&stage, &installed("another")).unwrap();
+
+    let connection = "clients/remote-gui/connection.json";
+    std::fs::create_dir_all(home.join("clients/remote-gui")).unwrap();
+    std::fs::write(home.join(connection), "enrolled").unwrap();
+    std::fs::create_dir(home.join("agy-home")).unwrap();
+    std::os::unix::fs::symlink("/nowhere/keychains", home.join("agy-home/link")).unwrap();
+    for _ in 0..2 {
+        returning::carry_over(&home, &stage).unwrap();
+    }
+    for held in [&home, &stage] {
+        assert_eq!(
+            std::fs::read_to_string(held.join(connection)).unwrap(),
+            "enrolled"
+        );
+        assert_eq!(
+            std::fs::read_link(held.join("agy-home/link")).unwrap(),
+            Path::new("/nowhere/keychains")
+        );
+    }
+
+    let refusal = returning::swap(&home, &stage, &source.jj)
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("the old home was put back"), "{refusal}");
+    assert_eq!(read_record(&home).unwrap().unwrap(), released);
+    assert!(start_mode(&stage).is_err() && start_mode(&home).is_err());
+
+    write_record(&stage, &installed(&manifest.instance_id)).unwrap();
+    cairn_common::atomic_rename::exchange(&home, &stage).unwrap();
+    assert!(matches!(start_mode(&home), Ok(StartMode::First(_))));
+    let aside = home.with_file_name("cairn-home.before-return-move-2");
+    for again in ["after a stop that followed the exchange", "once it is done"] {
+        let old = returning::swap(&home, &stage, &source.jj).await.unwrap();
+        assert_eq!(old, aside, "{again}");
+        assert!(!stage.exists(), "{again}");
+    }
+    let old = read_record(&aside).unwrap().unwrap();
+    assert_eq!(
+        old.return_trip,
+        Some(ReturnTrip::Replaced {
+            by: "move-2".into()
+        })
+    );
+    assert_eq!(old.state, released.state);
+    assert!(start_mode(&aside).is_err());
+    check(home.clone()).await.unwrap();
+    place.stage_home = None;
+    assert_moved(&source, &place, &report).await;
+    verify(&from, &move_id, &place).await.unwrap();
+    assert_eq!(
+        FileContentStore::open_existing(home.join("archive"))
+            .get(&content_hash(&archived))
+            .await
+            .unwrap(),
+        Some(archived)
+    );
+    assert_eq!(
+        std::fs::read_to_string(aside.join("cairn.db")).unwrap(),
+        "old"
+    );
+
+    // WHY: the same home as the one a later return comes back to, where the operator worked meanwhile.
+    write_record(&home, &released).unwrap();
+    let repo = home.with_file_name("projects").join("app");
+    std::fs::write(repo.join("shared.rs"), "edited").unwrap();
+    std::fs::write(repo.join("untracked.txt"), "mine").unwrap();
+    let status = git_stdout(&repo, &["status", "--porcelain"]);
+    let moved = [("app", "/srv/app"), ("new", "/srv/other/app")]
+        .map(|(id, repo_path)| returning::MovedCheckout {
+            id: id.into(),
+            repo_path: repo_path.into(),
+        })
+        .to_vec();
+    let listed = returning::checkouts(&home, moved).await.unwrap();
+    let place = |repo_path: &str, before, after: &str, uncommitted| returning::Checkout {
+        repo_path: repo_path.into(),
+        before,
+        after: repo.with_file_name(after),
+        uncommitted,
+    };
+    assert_eq!(
+        listed,
+        [
+            place("/srv/app", Some(repo.clone()), "app-returned", Some(true)),
+            place("/srv/other/app", None, "app-returned-2", None),
+        ]
+    );
+    assert_eq!(git_stdout(&repo, &["status", "--porcelain"]), status);
+    for (file, text) in [("shared.rs", "edited"), ("untracked.txt", "mine")] {
+        assert_eq!(std::fs::read_to_string(repo.join(file)).unwrap(), text);
+    }
+
+    let moved: Vec<_> = [
+        ("app", source.repo.to_string_lossy().into_owned()),
+        ("gone", "/nowhere/gone".into()),
+    ]
+    .map(|(id, repo_path)| returning::MovedCheckout {
+        id: id.into(),
+        repo_path,
+    })
+    .to_vec();
+    assert_eq!(returning::create_stage(&home).unwrap(), stage);
+    let waiting = record(
+        "move-3",
+        Some(ReturnTrip::Arriving {
+            final_home: home.clone(),
+            held_key: None,
+        }),
+        MovePhase::Incoming {
+            offer: Some(BoxOffer {
+                recipient_key: "key".into(),
+                gui_certificate_pin: "pin".into(),
+            }),
+            restored: None,
+            clearing: false,
+        },
+    );
+    write_record(&stage, &waiting).unwrap();
+    let chosen = returning::checkouts(&home, moved.clone()).await.unwrap();
+    let returned = repo.with_file_name("app-returned");
+    assert_eq!(chosen[0].after, returned);
+    cairn_common::owner_only::replace(
+        &cairn_common::installation_move::checkouts_file(&stage),
+        &serde_json::to_vec(&chosen).unwrap(),
+    )
+    .unwrap();
+    let order = target::RestoreOrder {
+        move_id: "move-3".into(),
+        instance_id: manifest.instance_id.clone(),
+        snapshot: moved_copy(&from, &move_id).await.unwrap().snapshot,
+        repositories: chosen
+            .iter()
+            .map(|place| (place.repo_path.clone(), place.after.clone()))
+            .collect(),
+        projects_root: None,
+        archive_path: None,
+    };
+    let sent = transfer.path().join(&from.prefix);
+    for why in ["first", "stopped after placing, before its record"] {
+        write_record(&stage, &waiting).unwrap();
+        send(&sent, &prepare_folder(&stage).unwrap());
+        let again = returning::checkouts(&home, moved.clone()).await.unwrap();
+        assert_eq!(again, chosen, "{why}");
+        target::restore(&stage, order.clone(), source.jj.clone())
+            .await
+            .unwrap();
+        assert!(returned.is_dir(), "{why}");
+        assert!(!repo.with_file_name("app-returned-2").exists(), "{why}");
+    }
+    assert_eq!(git_stdout(&repo, &["status", "--porcelain"]), status);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -796,6 +1197,7 @@ async fn a_quiet_installation_exports_itself_once_its_access_is_reserved() {
         write_record(
             &source.home,
             &MoveRecord {
+                return_trip: None,
                 version: RECORD_VERSION,
                 destination: None,
                 move_id: "move-1".into(),
@@ -1167,7 +1569,8 @@ async fn a_pause_that_fails_puts_the_record_back_and_stops_no_work() {
         archive_path_chosen: false,
     };
     let request = || BeginRequest {
-        destination: destination.clone(),
+        destination: Some(destination.clone()),
+        returning: false,
         choices: choices.clone(),
     };
     let asked = AtomicBool::new(false);
@@ -1201,6 +1604,7 @@ async fn a_pause_that_fails_puts_the_record_back_and_stops_no_work() {
     assert!(!asked.load(Ordering::SeqCst), "no work was stopped");
 
     let record = |state| MoveRecord {
+        return_trip: None,
         version: RECORD_VERSION,
         destination: None,
         move_id: "earlier".into(),
@@ -1428,6 +1832,7 @@ async fn clearing_a_waiting_home_takes_only_what_the_move_placed_and_can_be_fini
         .await
         .unwrap();
     let record = |state| MoveRecord {
+        return_trip: None,
         version: RECORD_VERSION,
         destination: None,
         move_id: "move-1".into(),
@@ -1684,6 +2089,7 @@ async fn a_moved_installation_is_restored_confirmed_and_installed_on_the_other_m
     add_every_kind_of_account(&source.orch);
 
     let record = |state| MoveRecord {
+        return_trip: None,
         version: RECORD_VERSION,
         destination: None,
         move_id: "move-1".into(),

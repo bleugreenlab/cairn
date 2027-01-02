@@ -11,14 +11,14 @@ use crate::installation_move::{
 use crate::pinned_ssh::{Connection, HostCheck};
 use crate::ssh_provision::posix_quote;
 
-const QUICK: Duration = Duration::from_secs(2 * 60);
+pub(crate) const QUICK: Duration = Duration::from_secs(2 * 60);
 // WHY: hashes and restores the whole installation, which is many gigabytes.
-const LONG: Duration = Duration::from_secs(3 * 60 * 60);
-const PROGRESS: Duration = Duration::from_secs(2);
+pub(crate) const LONG: Duration = Duration::from_secs(3 * 60 * 60);
+pub(crate) const PROGRESS: Duration = Duration::from_secs(2);
 const START_LIMIT: Duration = Duration::from_secs(60);
 const START_POLL: Duration = Duration::from_secs(1);
 
-const HOST_KEYS: &str = r#"for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}'; done"#;
+pub(crate) const HOST_KEYS: &str = r#"for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}'; done"#;
 
 // WHY: what the other machine said about itself, read here and never taken from a window. The operator's
 // approval covers all of it.
@@ -38,10 +38,10 @@ pub struct Sending<'a> {
     pub report: &'a (dyn Fn(MoveStep) + Sync),
 }
 
-struct Copy {
-    folder: PathBuf,
-    files: BTreeMap<String, u64>,
-    manifest: Value,
+pub(crate) struct Copy {
+    pub folder: PathBuf,
+    pub files: BTreeMap<String, u64>,
+    pub manifest: Value,
 }
 
 fn text(value: &Value) -> Result<String, String> {
@@ -56,7 +56,11 @@ fn parsed(answer: &[u8]) -> Result<Value, String> {
         .map_err(|error| format!("The other machine's answer cannot be read: {error}"))
 }
 
-fn list(root: &Path, under: &Path, files: &mut BTreeMap<String, u64>) -> std::io::Result<()> {
+pub(crate) fn list(
+    root: &Path,
+    under: &Path,
+    files: &mut BTreeMap<String, u64>,
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(under)? {
         let entry = entry?;
         let (path, meta) = (entry.path(), entry.metadata()?);
@@ -81,11 +85,11 @@ fn list(root: &Path, under: &Path, files: &mut BTreeMap<String, u64>) -> std::io
     Ok(())
 }
 
-fn plain(c: char) -> bool {
+pub(crate) fn plain(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '=' | '+' | ':' | '@')
 }
 
-fn quoted(path: &str) -> Result<String, String> {
+pub(crate) fn quoted(path: &str) -> Result<String, String> {
     if path
         .chars()
         .any(|c| c.is_control() || "\"\\*?[".contains(c))
@@ -97,7 +101,7 @@ fn quoted(path: &str) -> Result<String, String> {
     Ok(format!("\"{path}\""))
 }
 
-fn read_copy(home: &Path, snapshot: &MovedSnapshot) -> Result<Copy, String> {
+pub(crate) fn read_copy(home: &Path, snapshot: &MovedSnapshot) -> Result<Copy, String> {
     let folder = copy_folder(home);
     let mut files = BTreeMap::new();
     let unreadable =
@@ -307,7 +311,7 @@ impl Sending<'_> {
             return Ok(());
         }
         let total = copy.files.values().sum();
-        let upload = there.upload(&script)?;
+        let upload = there.transfer(&script)?;
         let size = format!(
             "cd {at} && find . -type f -printf '%s\\n' | awk '{{n += $1}} END {{printf \"%.0f\", n}}'"
         );
@@ -401,14 +405,14 @@ pub fn name_of(to: &SshDestination) -> String {
         .to_string()
 }
 
-fn lines(answer: &[u8]) -> Vec<String> {
+pub(crate) fn lines(answer: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(answer)
         .lines()
         .map(str::to_string)
         .collect()
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(work)

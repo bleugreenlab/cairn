@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cairn_common::home_entries::PROVIDER_ACCOUNTS_FILE;
 use cairn_core_base::jj::JjEnv;
@@ -27,17 +27,21 @@ pub(super) async fn blob_index(
 }
 
 pub(super) async fn check_identity(db: &LocalDb, manifest: &MoveManifest) -> Result<(), String> {
+    check_ids(db, &manifest.instance_id, &manifest.device_id).await
+}
+
+async fn check_ids(db: &LocalDb, instance_id: &str, device_id: &str) -> Result<(), String> {
     for (sql, expected, what) in [
         (
             "SELECT instance_id FROM backup_instance",
-            &manifest.instance_id,
+            instance_id,
             "backup instance",
         ),
         (
             // WHY: a restored database may predate the migration that marks the current row, and that
             // migration picks this one.
             "SELECT device_id FROM anon_device ORDER BY created_at, device_id LIMIT 1",
-            &manifest.device_id,
+            device_id,
             "device",
         ),
     ] {
@@ -45,7 +49,7 @@ pub(super) async fn check_identity(db: &LocalDb, manifest: &MoveManifest) -> Res
             .query_all(sql, (), |row| row.text(0))
             .await
             .map_err(|error| error.to_string())?;
-        if held != [expected.as_str()] {
+        if held != [expected] {
             return Err(format!(
                 "the restored database's {what} id is not the source's"
             ));
@@ -59,18 +63,23 @@ fn check_project(
     recorded: &GitSummary,
     jj: &JjEnv,
 ) -> Result<(), String> {
-    let git = project
-        .repo
-        .join(".git")
-        .canonicalize()
-        .map_err(|error| format!("open {}/.git: {error}", project.repo.display()))?;
-    let layout = StoreLayout::resolve(&project.store)?;
-    if layout.git != git {
-        return Err(format!(
-            "the store resolves to {}, not {}",
-            layout.git.display(),
-            git.display()
-        ));
+    let repo = &project.repo_at;
+    let git = git_dir(repo)?;
+    if project.waits_for_its_place() {
+        // WHY: the pointer names the final home, where another home's repository still is. Following
+        // it, or letting jj follow it, would check that one.
+        let pointer = project.store_at.join(".jj/repo/store/git_target");
+        let named = std::fs::read_to_string(&pointer)
+            .map_err(|error| format!("read {}: {error}", pointer.display()))?;
+        if Path::new(named.trim()) != project.repo.join(".git") {
+            return Err(format!(
+                "the store names {}, not {}/.git",
+                named.trim(),
+                project.repo.display()
+            ));
+        }
+    } else {
+        check_store(&project.store_at, &git, jj)?;
     }
     run_git(&git, &["fsck", "--connectivity-only", "--no-progress"])?;
     if refs_digest(&git_ref_lines(&git)?) != recorded.refs_sha256 {
@@ -85,13 +94,13 @@ fn check_project(
             recorded.head
         ));
     }
-    if checkout::remote_config(&project.repo)? != project.moved.git_config {
+    if checkout::remote_config(repo)? != project.moved.git_config {
         return Err("the remotes differ from the source's".into());
     }
-    if checkout::has_head(&project.repo) {
-        let settings = project.repo.join("settings.yaml");
+    if checkout::has_head(repo) {
+        let settings = repo.join("settings.yaml");
         let changed = checkout::git(
-            &project.repo,
+            repo,
             &[
                 "status",
                 "--porcelain",
@@ -114,12 +123,63 @@ fn check_project(
             return Err(format!("the new checkout is not clean: {line}"));
         }
     }
+    Ok(())
+}
+
+fn git_dir(repo: &Path) -> Result<PathBuf, String> {
+    repo.join(".git")
+        .canonicalize()
+        .map_err(|error| format!("open {}/.git: {error}", repo.display()))
+}
+
+fn check_store(store: &Path, git: &Path, jj: &JjEnv) -> Result<(), String> {
+    let layout = StoreLayout::resolve(store)?;
+    if layout.git != git {
+        return Err(format!(
+            "the store resolves to {}, not {}",
+            layout.git.display(),
+            git.display()
+        ));
+    }
     jj.run(
-        &project.store,
+        store,
         &["op", "log", "-n1", "--no-graph", "--ignore-working-copy"],
         "jj op log on the moved store",
-    )?;
-    Ok(())
+    )
+    .map(drop)
+}
+
+// WHY: what `verify` could not ask before the staging home took its place. The sent copy is gone by
+// then, so this compares only with what the home and its move record hold.
+pub async fn check_in_place(
+    home: &Path,
+    instance_id: &str,
+    device_id: &str,
+    jj_binary: &str,
+) -> Result<(), String> {
+    let database = home.join(SET_NAME);
+    // WHY: opening a missing database would create one.
+    if !database.is_file() {
+        return Err(format!("{} holds no {SET_NAME}", home.display()));
+    }
+    let db = open_store(&database).await?;
+    check_ids(&db, instance_id, device_id).await?;
+    drop(db);
+    let store = cairn_core_base::jj::project_store_dir(home, home);
+    // WHY: the home's own repository can be left behind, and then it has neither.
+    if !store.exists() && !home.join(".git").exists() {
+        return Ok(());
+    }
+    let (home, jj_binary) = (home.to_path_buf(), jj_binary.to_string());
+    tokio::task::spawn_blocking(move || {
+        let config = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let jj = cairn_core_base::jj::environment(&jj_binary, config.path());
+        let git = git_dir(&home)?;
+        check_store(&store, &git, &jj)?;
+        run_git(&git, &["fsck", "--connectivity-only", "--no-progress"]).map(drop)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub(super) async fn check_repositories(
@@ -143,8 +203,8 @@ pub(super) async fn check_repositories(
 async fn check_blobs(plan: &Plan, index: &Index) -> Result<u64, String> {
     let mut files = 0;
     for (name, root) in [
-        (blobs::ARCHIVE, plan.archive.clone()),
-        (blobs::BUCKETS, plan.home.join(blobs::BUCKETS)),
+        (blobs::ARCHIVE, plan.archive_at.clone()),
+        (blobs::BUCKETS, plan.home_at.join(blobs::BUCKETS)),
     ] {
         let part = blobs::under(index, name);
         files += tokio::task::spawn_blocking(move || blobs::verify_files(&root, &part))
@@ -155,7 +215,7 @@ async fn check_blobs(plan: &Plan, index: &Index) -> Result<u64, String> {
 }
 
 fn check_provider_accounts(plan: &Plan, manifest: &MoveManifest) -> Result<(), String> {
-    let path = plan.home.join(PROVIDER_ACCOUNTS_FILE);
+    let path = plan.home_at.join(PROVIDER_ACCOUNTS_FILE);
     let held = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -191,7 +251,7 @@ pub(super) async fn check_all(
     check_repositories(parts, plan, jj_binary).await?;
     let blobs = check_blobs(plan, index).await?;
     let mut warnings = Vec::new();
-    let copies = cairn_common::cow::probe(&plan.home);
+    let copies = cairn_common::cow::probe(&plan.home_at);
     if let Some(reason) = copies.ineligible_reason() {
         warnings.push(format!(
             "scheduled database backups will fail on this host: {reason}"
@@ -227,11 +287,11 @@ pub async fn verify(
     let parts = read_parts(source, manifest).await?;
     let plan = plan(manifest, target)?;
     let index = blob_index(source, manifest).await?;
-    let database = plan.home.join(SET_NAME);
+    let database = plan.home_at.join(SET_NAME);
     if !database.is_file() {
         return Err(format!(
             "{} holds no {SET_NAME}: its restore did not finish",
-            plan.home.display()
+            plan.home_at.display()
         ));
     }
     check_all(

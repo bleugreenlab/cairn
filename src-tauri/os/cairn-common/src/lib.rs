@@ -4,6 +4,7 @@ pub mod adjustment;
 pub mod agent_start;
 pub mod approvals;
 pub mod archive;
+pub mod atomic_rename;
 pub mod auth;
 pub mod authorization;
 pub mod batch_progress;
@@ -91,6 +92,8 @@ pub mod pq;
 pub mod pr_action;
 pub mod preview_shell;
 pub mod private_file;
+#[cfg(unix)]
+pub mod return_move;
 #[cfg(all(test, unix))]
 mod test_child;
 

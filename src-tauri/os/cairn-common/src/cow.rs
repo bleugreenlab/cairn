@@ -430,7 +430,7 @@ fn clone_tree_staged(
     // WHY: A clone that finished past the deadline is still published: deleting a
     // whole cloned tree costs far more than the clone did.
     let entries = clone_into(src, &staging, options).map_err(discard)?;
-    rename_noreplace(&staging, dst).map_err(|error| {
+    rename_noreplace_or_checked(&staging, dst).map_err(|error| {
         discard(if error.kind() == io::ErrorKind::AlreadyExists {
             CloneError::DestinationExists(dst.to_path_buf())
         } else {
@@ -777,60 +777,18 @@ fn make_tree_writable(path: &Path) {
 #[cfg(not(unix))]
 fn make_tree_writable(_path: &Path) {}
 
-#[cfg(target_os = "macos")]
-pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    const RENAME_EXCL: u32 = 0x0000_0004;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+// WHY: a clone is published under a name only its own caller uses, so a system without the atomic
+// rename may look first and then rename.
+pub(crate) fn rename_noreplace_or_checked(from: &Path, to: &Path) -> io::Result<()> {
+    match crate::atomic_rename::rename_noreplace(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            if to.symlink_metadata().is_ok() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            fs::rename(from, to)
+        }
+        renamed => renamed,
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            from_c.as_ptr(),
-            libc::AT_FDCWD,
-            to_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        // WHY: The kernel or the filesystem lacks RENAME_NOREPLACE.
-        Some(libc::ENOSYS) | Some(libc::EINVAL) => rename_checked(from, to),
-        _ => Err(error),
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    rename_checked(from, to)
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
-    if to.symlink_metadata().is_ok() {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
-    fs::rename(from, to)
 }
 
 // WHY: APFS, XFS and btrfs all count a clone's shared extents in full in st_blocks, so

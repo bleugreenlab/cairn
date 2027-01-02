@@ -73,6 +73,8 @@ pub struct VerifiedApproval {
     pub proved: Proved,
 }
 
+pub const RETURN_NEEDS_THE_MAC_KEY: &str = "Moving an installation back from another machine needs this Mac's key; a security key is not enough";
+
 fn admit(
     direction: MoveDirection,
     presenter: &Presenter,
@@ -85,12 +87,12 @@ fn admit(
     }
     match presented {
         PresentedProof::MacKey(_) => Ok(()),
-        PresentedProof::SecurityKey(_) if remote => {
-            Err("Moving an installation back from another machine needs this Mac's key; a security key is not enough")
+        PresentedProof::SecurityKey(_) if direction == MoveDirection::Return => {
+            Err(RETURN_NEEDS_THE_MAC_KEY)
         }
-        PresentedProof::SecurityKey(_) if !local_check => {
-            Err("A security key shows only a touch, so this move also needs Touch ID or your password")
-        }
+        PresentedProof::SecurityKey(_) if !local_check => Err(
+            "A security key shows only a touch, so this move also needs Touch ID or your password",
+        ),
         PresentedProof::SecurityKey(_) => Ok(()),
     }
 }
@@ -116,6 +118,10 @@ pub async fn approve(
         |id, issued, expires| terms.encode(scope.installation_id(), id.as_str(), issued, expires),
     )
     .await?;
+    // WHY: the direction comes from this machine's own move record, and a return is asked for only by its
+    // commands. What the caller says about itself is never written down.
+    let by_command =
+        terms.direction == MoveDirection::Return && matches!(presenter, Presenter::Desktop);
     let event = MoveEvent {
         id: uuid::Uuid::new_v4().to_string(),
         move_id: terms.move_id.clone(),
@@ -126,6 +132,7 @@ pub async fn approve(
             terms: terms.clone(),
             ceremony_id: verified.proof.ceremony_id.clone(),
             local_check,
+            via: by_command.then(|| "box command".into()),
         })
         .map_err(|error| refused(error.to_string()))?,
         at: chrono::Utc::now().timestamp(),
@@ -158,6 +165,8 @@ struct ApprovedDetail {
     terms: MoveTerms,
     ceremony_id: CeremonyId,
     local_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<String>,
 }
 
 pub async fn load(
@@ -300,8 +309,10 @@ pub async fn verify(
             .map_err(|error| error.to_string())?;
             Proved::UserVerified
         }
-        ApprovalSignature::SecurityKey { .. } if remote.is_some() => {
-            return Err("A security key cannot approve a move from another machine".into())
+        ApprovalSignature::SecurityKey { .. }
+            if approval.terms.direction == MoveDirection::Return =>
+        {
+            return Err(RETURN_NEEDS_THE_MAC_KEY.into())
         }
         ApprovalSignature::SecurityKey {
             key_id,

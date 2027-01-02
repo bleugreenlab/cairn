@@ -3,9 +3,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use cairn_common::installation_move::{
-    read_record, remove_record, write_record, ExportChoices, MovePhase, MoveRecord, Reservation,
-    SshDestination, RECORD_VERSION,
+    read_record, remove_record, write_record, ExportChoices, MoveDirection, MovePhase, MoveRecord,
+    Reservation, ReturnTrip, SshDestination, RECORD_VERSION,
 };
+use cairn_db::storage::installation_moves::{newest_detail, MoveAct};
+use cairn_db::storage::LocalDb;
 use serde::Deserialize;
 
 use super::check::{check, refuse_open_sign_ins};
@@ -22,7 +24,10 @@ const LOGIN_WAIT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeginRequest {
-    pub destination: SshDestination,
+    #[serde(default)]
+    pub destination: Option<SshDestination>,
+    #[serde(default)]
+    pub returning: bool,
     #[serde(default)]
     pub choices: ExportChoices,
 }
@@ -40,6 +45,26 @@ pub(super) async fn settle_logins(orch: &Orchestrator) -> Result<(), String> {
 pub(super) async fn refuse_left_in_cli_homes(orch: &Orchestrator) -> Result<(), String> {
     let held = orch.clone();
     blocking(move || held.subscriptions().settle_cli_logins(&held, false)).await
+}
+
+const NOT_MOVED_HERE: &str =
+    "This installation was not moved to this machine, so there is no machine for it to return to";
+
+// WHY: read from the approval that brought the installation here, which its operator signed, so nobody
+// who asks for a return can name another place for it.
+async fn came_from(db: &LocalDb) -> Result<String, String> {
+    newest_detail(db, MoveAct::Installed)
+        .await
+        .map_err(|error| format!("The move's history could not be read: {error}"))?
+        .and_then(|detail| {
+            let terms = &detail["approval"]["terms"];
+            // WHY: an installation that came back here is at home, and has nowhere to return to.
+            if terms["direction"] != MoveDirection::Outbound.as_str() {
+                return None;
+            }
+            terms["sourceHome"].as_str().map(str::to_string)
+        })
+        .ok_or_else(|| NOT_MOVED_HERE.into())
 }
 
 fn put_back(home: &Path, earlier: Option<&MoveRecord>) -> std::io::Result<()> {
@@ -60,7 +85,16 @@ pub async fn begin(
 ) -> Result<String, String> {
     let home = orch.config_dir.as_path();
     let _step = orch.backups.move_exports.step().await;
-    request.destination.check()?;
+    let return_trip = match (&request.destination, request.returning) {
+        (Some(destination), false) => {
+            destination.check()?;
+            None
+        }
+        (None, true) => Some(ReturnTrip::Leaving {
+            to_home: came_from(&orch.db.local).await?,
+        }),
+        _ => return Err("Name the other machine, or ask for a return, and not both".into()),
+    };
     if let Some(refusal) = check(orch, &request.choices, build).await?.refusal() {
         return Err(refusal);
     }
@@ -68,12 +102,18 @@ pub async fn begin(
     blocking(move || taking.subscriptions().settle_cli_logins(&taking, true)).await?;
     let earlier = read_record(home)?;
     let record = MoveRecord {
+        return_trip,
         version: RECORD_VERSION,
         move_id: uuid::Uuid::new_v4().to_string(),
         since_ms: now_ms(),
-        destination: Some(request.destination),
+        destination: request.destination,
         state: MovePhase::Quiet {
-            reservation: Reservation::Owed,
+            // WHY: the Mac takes the installation back itself, so it needs no access to another machine.
+            reservation: if request.returning {
+                Reservation::NotOwed
+            } else {
+                Reservation::Owed
+            },
             build_id: Some(build_id.to_string()),
             export: None,
             choices: request.choices,

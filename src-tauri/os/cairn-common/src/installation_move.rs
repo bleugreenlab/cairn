@@ -127,7 +127,10 @@ pub struct RetiredCopy {
     pub key_id: String,
     pub challenge: String,
     pub recipient_fingerprint: String,
-    pub keys_destroyed: bool,
+    #[serde(alias = "keysDestroyed")]
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_key_kept: bool,
 }
 
 fn is_sha256(text: &str) -> bool {
@@ -227,18 +230,16 @@ impl MoveTerms {
         let window =
             format_timeout_ms(time(self.release_by_ms - issued_at_ms)?.next_multiple_of(60_000));
         let offer = self.offer.fingerprint();
-        let summary = format!(
-            "{} {}, from the copy made {made_at}. After the release Cairn runs there and no longer here. Approve only if your own SSH or console session on {} shows this fingerprint: {offer}. Do not compare it with a value Cairn shows you. Secrets go to {} and must be released within {window}. From: {} on {}. No other prompt follows.",
-            match self.direction {
-                MoveDirection::Outbound => "Move this Cairn installation to",
-                MoveDirection::Return => "Move this Cairn installation back to",
-            },
-            self.target_name,
-            self.target_name,
-            self.target_home,
-            self.source_home,
-            self.source_machine,
-        );
+        let (target, home) = (&self.target_name, &self.target_home);
+        let (from, machine) = (&self.source_home, &self.source_machine);
+        let summary = match self.direction {
+            MoveDirection::Outbound => format!(
+                "Move this Cairn installation to {target}, from the copy made {made_at}. After the release Cairn runs there and no longer here. Approve only if your own SSH or console session on {target} shows this fingerprint: {offer}. Do not compare it with a value Cairn shows you. Secrets go to {home} and must be released within {window}. From: {from} on {machine}. No other prompt follows."
+            ),
+            MoveDirection::Return => format!(
+                "Move this Cairn installation back to {target}, from the copy made {made_at}. After the release Cairn runs on {target} and no longer on {machine}. Secrets go to {home} and must be released within {window}. Only the key that the Cairn app made on {target} for this can open them, and the app has checked that this is the one named here: {offer}. From: {from} on {machine}. No other prompt follows."
+            ),
+        };
         encode(
             &OperatorAct::InstallationMove {
                 move_id: &self.move_id,
@@ -397,6 +398,29 @@ impl SshDestination {
     }
 }
 
+// WHY: a record without one takes part in a move away.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "role",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ReturnTrip {
+    Leaving {
+        to_home: String,
+    },
+    // WHY: `held_key` is read before anything is installed. Read later, a key that `install` placed
+    // just before a stop would look like one this machine had all along.
+    Arriving {
+        final_home: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_key: Option<String>,
+    },
+    Replaced {
+        by: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveRecord {
@@ -405,7 +429,33 @@ pub struct MoveRecord {
     pub since_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<SshDestination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_trip: Option<ReturnTrip>,
     pub state: MovePhase,
+}
+
+impl MoveRecord {
+    pub fn direction(&self) -> MoveDirection {
+        match self.return_trip {
+            Some(ReturnTrip::Leaving { .. } | ReturnTrip::Arriving { .. }) => MoveDirection::Return,
+            Some(ReturnTrip::Replaced { .. }) | None => MoveDirection::Outbound,
+        }
+    }
+
+    pub fn final_home<'a>(&'a self, home: &'a Path) -> &'a Path {
+        match &self.return_trip {
+            Some(ReturnTrip::Arriving { final_home, .. }) => final_home,
+            _ => home,
+        }
+    }
+
+    // WHY: once it has started, the home is an ordinary one that its owner may move.
+    pub fn waits_elsewhere(&self, home: &Path) -> bool {
+        let final_home = self.final_home(home);
+        final_home != home
+            && !matches!(self.state, MovePhase::Arrived)
+            && home.canonicalize().ok().as_deref() != Some(final_home)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -416,8 +466,11 @@ pub struct MoveRecord {
 )]
 pub enum MoveStep {
     Connecting,
+    Pausing,
     Preparing,
+    Copying,
     Sending { sent: u64, total: u64 },
+    Receiving { received: u64, total: u64 },
     Restoring,
     Checking,
     Approving,
@@ -433,6 +486,36 @@ pub const STAGING_DIR: &str = "backup-staging";
 // copy behind.
 pub fn copy_folder(home: &Path) -> PathBuf {
     home.join(STAGING_DIR).join("installation-move")
+}
+
+fn beside(home: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let name = home
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{} has no usable name", home.display()))?;
+    Ok(home.with_file_name(format!("{name}{suffix}")))
+}
+
+pub fn stage_home(home: &Path) -> Result<PathBuf, String> {
+    beside(home, ".returning")
+}
+
+pub fn replaced_home(home: &Path, move_id: &str) -> Result<PathBuf, String> {
+    beside(home, &format!(".before-return-{move_id}"))
+}
+
+pub fn checkouts_file(home: &Path) -> PathBuf {
+    home.join("state/move-checkouts.json")
+}
+
+pub fn listed_checkouts(home: &Path) -> Result<serde_json::Value, String> {
+    let file = checkouts_file(home);
+    let failed = |error: &dyn std::fmt::Display| format!("read {}: {error}", file.display());
+    crate::owner_only::read(&file)
+        .map_err(|error| failed(&error))?
+        .map_or(Ok(serde_json::json!([])), |bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| failed(&error))
+        })
 }
 
 pub fn record_path(home: &Path) -> PathBuf {
@@ -503,6 +586,7 @@ pub fn start_mode(home: &Path) -> Result<StartMode, String> {
         return Ok(StartMode::Ordinary);
     };
     match read_record(home)? {
+        Some(record) if record.waits_elsewhere(home) => Err(refusal),
         Some(record) => match record.state {
             MovePhase::Quiet { .. } => Ok(StartMode::Quiet(record)),
             MovePhase::Incoming { .. } => Ok(StartMode::Incoming(record)),
@@ -519,6 +603,13 @@ pub fn ordinary_start_refusal(home: &Path) -> Option<String> {
         Ok(Some(record)) => record,
         Err(refusal) => return Some(refusal),
     };
+    if record.waits_elsewhere(home) {
+        return Some(format!(
+            "This home is being prepared to take the place of {}, so it does not start here (move {}).",
+            record.final_home(home).display(),
+            record.move_id
+        ));
+    }
     match record.state {
         MovePhase::Abandoned | MovePhase::Arrived => None,
         MovePhase::Released { .. } | MovePhase::Retired { .. } => {
@@ -585,6 +676,50 @@ mod tests {
     }
 
     #[test]
+    fn a_returning_home_starts_only_from_its_final_path() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (home, stage) = (root.join("home"), root.join("home.returning"));
+        let arriving = |state| MoveRecord {
+            return_trip: Some(ReturnTrip::Arriving {
+                final_home: home.clone(),
+                held_key: None,
+            }),
+            ..record(state)
+        };
+        let waiting = MovePhase::Incoming {
+            offer: None,
+            restored: None,
+            clearing: false,
+        };
+        for state in [waiting, installed()] {
+            write_record(&stage, &arriving(state.clone())).unwrap();
+            let refusal = start_mode(&stage).unwrap_err();
+            assert!(refusal.contains("take the place of"), "{refusal}");
+            assert_eq!(ordinary_start_refusal(&stage), Some(refusal), "{state:?}");
+        }
+        write_record(&home, &arriving(installed())).unwrap();
+        assert!(matches!(start_mode(&home), Ok(StartMode::First(_))));
+        write_record(&stage, &arriving(MovePhase::Arrived)).unwrap();
+        assert_eq!(start_mode(&stage), Ok(StartMode::Ordinary));
+        assert_eq!(
+            arriving(MovePhase::Arrived).direction(),
+            MoveDirection::Return
+        );
+        assert_eq!(record(released()).direction(), MoveDirection::Outbound);
+    }
+
+    #[test]
+    fn a_retired_copy_written_under_the_old_name_still_reads() {
+        let old = serde_json::json!({
+            "answer": "a", "binding": packet().binding, "keyId": "k_1", "challenge": "c",
+            "recipientFingerprint": "f", "keysDestroyed": true,
+        });
+        let copy: RetiredCopy = serde_json::from_value(old).unwrap();
+        assert!(copy.settled && !copy.data_key_kept);
+    }
+
+    #[test]
     fn a_destination_is_one_account_on_one_host() {
         let check = |target: &str| {
             SshDestination {
@@ -648,7 +783,7 @@ mod tests {
         terms.direction = MoveDirection::Return;
         assert_eq!(
             words(&terms),
-            format!("Move this Cairn installation back to halo, from the copy made 2026-12-29 12:00 UTC. After the release Cairn runs there and no longer here. Approve only if your own SSH or console session on halo shows this fingerprint: {offer}. Do not compare it with a value Cairn shows you. Secrets go to /home/cairn-orch/.cairn and must be released within 12 h. From: /Users/op/.cairn on mac-1. No other prompt follows.")
+            format!("Move this Cairn installation back to halo, from the copy made 2026-12-29 12:00 UTC. After the release Cairn runs on halo and no longer on mac-1. Secrets go to /home/cairn-orch/.cairn and must be released within 12 h. Only the key that the Cairn app made on halo for this can open them, and the app has checked that this is the one named here: {offer}. From: /Users/op/.cairn on mac-1. No other prompt follows.")
         );
     }
 
@@ -663,6 +798,7 @@ mod tests {
 
     fn record(state: MovePhase) -> MoveRecord {
         MoveRecord {
+            return_trip: None,
             version: RECORD_VERSION,
             destination: None,
             move_id: "move-1".into(),

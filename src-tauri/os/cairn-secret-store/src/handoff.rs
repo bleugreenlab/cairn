@@ -296,6 +296,13 @@ pub fn held_key_id(custody: &dyn KeyCustody) -> Result<Option<String>, String> {
     }
 }
 
+pub fn key_id_without_prompting(custody: &dyn KeyCustody) -> Option<String> {
+    match custody.load_without_prompting()? {
+        KeyRead::Present(dek) => Some(Keys::derive(&dek).key_id),
+        KeyRead::Absent | KeyRead::Unavailable(_) => None,
+    }
+}
+
 pub struct MovedStore {
     pub packet: KeyPacket,
     pub store: Vec<u8>,

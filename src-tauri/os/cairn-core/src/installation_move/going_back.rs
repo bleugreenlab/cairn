@@ -2,7 +2,7 @@ use std::path::Path;
 
 use cairn_common::installation_move::{
     read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MovePhase, MoveRecord, OtherSide,
-    RetiredCopy,
+    RetiredCopy, ReturnTrip,
 };
 use cairn_core_base::account::device_enrollment::remote_client;
 use cairn_core_base::storage::LocalDb;
@@ -84,8 +84,20 @@ pub fn ask_back(home: &Path) -> Result<RetireOrder, String> {
 
 const STARTED: &str = "This installation has already started here, so it cannot go back this way: what it did since would be lost";
 
+const IN_PLACE: &str = "The installation has already taken its place on this machine, so the return can no longer be undone. Start Cairn here instead";
+
+fn held_before(record: &MoveRecord, key_id: &str) -> bool {
+    matches!(&record.return_trip, Some(ReturnTrip::Arriving { held_key: Some(held), .. }) if held == key_id)
+}
+
 fn never_started_here(home: &Path, record: &MoveRecord) -> Result<(BoxOffer, MoveBinding), String> {
     match &record.state {
+        MovePhase::Installed { .. }
+            if matches!(record.return_trip, Some(ReturnTrip::Arriving { .. }))
+                && !record.waits_elsewhere(home) =>
+        {
+            Err(IN_PLACE.into())
+        }
         MovePhase::Installed { offer, binding } => Ok((offer.clone(), binding.clone())),
         MovePhase::Incoming { clearing: true, .. } => Err(BEING_CLEARED.into()),
         MovePhase::Incoming {
@@ -166,7 +178,8 @@ pub async fn retire(
                 key_id: claim.key_id.clone(),
                 challenge: claim.challenge.clone(),
                 recipient_fingerprint,
-                keys_destroyed: false,
+                settled: false,
+                data_key_kept: held_before(&record, &claim.key_id),
             };
             record.state = MovePhase::Retired {
                 copy: Some(Box::new(copy.clone())),
@@ -176,11 +189,14 @@ pub async fn retire(
             copy
         }
     };
-    if !copy.keys_destroyed {
-        // WHY: a key for some other store was never this move's to destroy.
-        match destroy_moved_key(custody, &copy.key_id) {
-            Ok(()) | Err(HandoffRefusal::AnotherKeyHeld) => {}
-            Err(refusal) => return Err(refusal.to_string()),
+    if !copy.settled {
+        // WHY: a key this machine held before the move, or one for some other store, was never this
+        // move's to destroy.
+        if !copy.data_key_kept {
+            match destroy_moved_key(custody, &copy.key_id) {
+                Ok(()) | Err(HandoffRefusal::AnotherKeyHeld) => {}
+                Err(refusal) => return Err(refusal.to_string()),
+            }
         }
         (one_use.destroy)(&copy.recipient_fingerprint)?;
         if !has(db, &record.move_id, MoveAct::Retired).await? {
@@ -189,11 +205,11 @@ pub async fn retire(
                 &record.move_id,
                 &copy.binding.installation_id,
                 MoveAct::Retired,
-                serde_json::json!({ "keyId": copy.key_id }),
+                serde_json::json!({ "keyId": copy.key_id, "dataKeyKept": copy.data_key_kept }),
             )
             .await?;
         }
-        copy.keys_destroyed = true;
+        copy.settled = true;
         record.state = MovePhase::Retired {
             copy: Some(Box::new(copy.clone())),
         };

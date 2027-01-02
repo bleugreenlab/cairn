@@ -114,9 +114,16 @@ pub fn refuse_data_key_other_than(
     custody: &dyn KeyCustody,
     expected: Option<&str>,
 ) -> Result<(), String> {
+    held_data_key(custody, expected).map(drop)
+}
+
+pub fn held_data_key(
+    custody: &dyn KeyCustody,
+    expected: Option<&str>,
+) -> Result<Option<String>, String> {
     let found = match held_key_id(custody) {
-        Ok(None) => return Ok(()),
-        Ok(held) if expected.is_some() && held.as_deref() == expected => return Ok(()),
+        Ok(None) => return Ok(None),
+        Ok(held) if expected.is_some() && held.as_deref() == expected => return Ok(held),
         Ok(Some(_)) => {
             "This machine already holds the data key of another Cairn installation".to_string()
         }

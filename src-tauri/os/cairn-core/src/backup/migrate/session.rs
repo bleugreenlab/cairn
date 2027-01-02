@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use cairn_common::atomic_rename::rename_noreplace;
 use cairn_common::home_retention::HOST_MOVE_DIR;
 use cairn_common::installation_move::MovedSnapshot;
 use cairn_storage::backup::manifest::GitSummary;
@@ -126,6 +127,10 @@ pub(super) fn placed_copy(home: &Path) -> Result<Option<PlacedCopy>, String> {
         .transpose()
 }
 
+pub fn restore_began(home: &Path) -> Result<bool, String> {
+    Ok(exists(&home.join(HOST_MOVE_DIR))? || exists(&placed_file(home))?)
+}
+
 pub fn placed_snapshot(home: &Path) -> Result<Option<MovedSnapshot>, String> {
     Ok(placed_copy(home)?.map(|placed| placed.copy))
 }
@@ -193,7 +198,7 @@ impl Session {
     pub fn begin(home: &Path, copy: &MovedSnapshot) -> Result<Self, String> {
         let mut session = Self::prepare(home, copy)?;
         let dir = home.join(HOST_MOVE_DIR);
-        if let Err(error) = std::fs::rename(&session.dir, &dir) {
+        if let Err(error) = rename_noreplace(&session.dir, &dir) {
             remove(&session.dir)?;
             return Err(format!(
                 "{} was not left by a restore that can be resumed ({error}); move it away first",
@@ -278,18 +283,24 @@ impl Session {
         target: &Path,
         repository: Option<GitSummary>,
     ) -> Result<(), String> {
-        if occupied(target) {
-            return Err(format!(
+        let taken = || {
+            format!(
                 "{} already exists; nothing there was changed",
                 target.display()
-            ));
+            )
+        };
+        if occupied(target) {
+            return Err(taken());
         }
         self.receipt.placements.push(Owned {
             repository,
             ..Owned::new(target, staged)?
         });
         self.save()?;
-        std::fs::rename(staged, target).map_err(at(target))?;
+        rename_noreplace(staged, target).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => taken(),
+            _ => at(target)(error),
+        })?;
         #[cfg(any(test, feature = "test-utils"))]
         if let Ok(hook) = PLACE_HOOK.try_with(Clone::clone) {
             hook(target);

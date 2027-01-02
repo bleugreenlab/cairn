@@ -117,6 +117,17 @@ pub async fn list(db: &LocalDb, move_id: &str) -> DbResult<Vec<MoveEvent>> {
     .await
 }
 
+pub async fn newest_detail(db: &LocalDb, act: MoveAct) -> DbResult<Option<Value>> {
+    db.query_opt_text(
+        "SELECT detail_json FROM installation_move_events WHERE act = ?1 \
+         ORDER BY rowid DESC LIMIT 1",
+        (act.as_str(),),
+    )
+    .await?
+    .map(|text| from_json("installation move", "detail", &text))
+    .transpose()
+}
+
 // WHY: read before migrations run, so the table may not exist yet. `retired` is written only on the
 // machine an installation went back from, and closes that copy as a release closes the source.
 pub async fn unresolved_release(db: &LocalDb) -> DbResult<Option<String>> {

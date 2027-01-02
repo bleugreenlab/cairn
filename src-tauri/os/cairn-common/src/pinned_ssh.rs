@@ -113,9 +113,9 @@ impl Connection {
         let log = dir.path().join("log");
         let stderr = std::fs::File::create(&log)
             .map_err(|error| format!("SSH could not be started: {error}"))?;
-        let mut command = crate::spawn::tokio_command(SSH);
+        let mut command = in_folder(SSH, dir.path());
         command
-            .args(shared(destination, config, dir.path()))
+            .args(shared(destination, config))
             .args(checks)
             .args(options(&["ControlMaster=yes"]))
             .args(["-N", "--", &destination.target])
@@ -126,7 +126,7 @@ impl Connection {
         let mut master = command
             .spawn()
             .map_err(|error| format!("SSH could not be started: {error}"))?;
-        let socket = socket(dir.path());
+        let socket = dir.path().join(SOCKET);
         let ready = async {
             loop {
                 if socket.exists() {
@@ -159,7 +159,7 @@ impl Connection {
 
     // WHY: `ControlMaster=no` alone would log in again once the master is gone.
     pub fn session_args(&self) -> Vec<String> {
-        let mut args = shared(&self.destination, self.config.as_deref(), self.dir.path());
+        let mut args = shared(&self.destination, self.config.as_deref());
         args.extend(options(&[
             "ControlMaster=no",
             "ProxyJump=none",
@@ -178,7 +178,7 @@ impl Connection {
         stdin: Vec<u8>,
         limit: Duration,
     ) -> Result<Vec<u8>, String> {
-        let mut command = crate::spawn::tokio_command(SSH);
+        let mut command = in_folder(SSH, self.dir.path());
         command
             .args(self.session_args())
             .args(["--", self.target()])
@@ -232,7 +232,7 @@ impl Connection {
     }
 }
 
-pub struct Upload {
+pub struct Transfer {
     child: Child,
     log: PathBuf,
     target: String,
@@ -240,12 +240,12 @@ pub struct Upload {
 
 impl Connection {
     // WHY: the script holds file names only. sftp stops at the first command that fails.
-    pub fn upload(&self, script: &str) -> Result<Upload, String> {
+    pub fn transfer(&self, script: &str) -> Result<Transfer, String> {
         let failed = |error: std::io::Error| format!("The copy could not be sent: {error}");
         let (batch, log) = (self.dir.path().join("batch"), self.dir.path().join("sftp"));
         std::fs::write(&batch, script).map_err(failed)?;
         let stderr = std::fs::File::create(&log).map_err(failed)?;
-        let child = crate::spawn::tokio_command(SFTP)
+        let child = in_folder(SFTP, self.dir.path())
             .arg("-q")
             .args(self.session_args())
             .arg("-b")
@@ -257,7 +257,7 @@ impl Connection {
             .kill_on_drop(true)
             .spawn()
             .map_err(failed)?;
-        Ok(Upload {
+        Ok(Transfer {
             child,
             log,
             target: self.target().to_string(),
@@ -265,7 +265,7 @@ impl Connection {
     }
 }
 
-impl Upload {
+impl Transfer {
     pub async fn wait(&mut self, limit: Duration) -> Option<Result<(), String>> {
         let ended = tokio::time::timeout(limit, self.child.wait()).await.ok()?;
         Some(match ended {
@@ -282,11 +282,17 @@ impl Upload {
     }
 }
 
-fn socket(dir: &Path) -> PathBuf {
-    dir.join("s")
+const SOCKET: &str = "s";
+
+// WHY: a socket's path may hold only about a hundred bytes, and a temp folder's can be longer. So every
+// program that uses it runs in its folder and names it from there.
+fn in_folder(program: &str, dir: &Path) -> tokio::process::Command {
+    let mut command = crate::spawn::tokio_command(program);
+    command.current_dir(dir);
+    command
 }
 
-fn shared(destination: &SshDestination, config: Option<&Path>, dir: &Path) -> Vec<String> {
+fn shared(destination: &SshDestination, config: Option<&Path>) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(config) = config {
         args.extend(["-F".to_string(), config.to_string_lossy().into_owned()]);
@@ -294,10 +300,9 @@ fn shared(destination: &SshDestination, config: Option<&Path>, dir: &Path) -> Ve
     if let Some(port) = destination.port {
         args.extend(options(&[&format!("Port={port}")]));
     }
-    let path = socket(dir).to_string_lossy().replace('%', "%%");
     args.extend(ssh_option_args(HostKeyPolicy::Strict));
     args.extend(options(&[
-        &format!("ControlPath=\"{path}\""),
+        &format!("ControlPath={SOCKET}"),
         "ControlPersist=no",
         "ForkAfterAuthentication=no",
         "RemoteCommand=none",

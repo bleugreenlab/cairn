@@ -5,8 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cairn_common::auth::SECRET_STORE_FILE;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::installation_move::{
-    read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MoveDirection, MovePhase,
-    MoveRecord,
+    read_record, write_record, BoxOffer, KeyPacket, MoveBinding, MovePhase, MoveRecord,
 };
 use cairn_core_base::issues::authorship::installation_machine_appearance;
 use cairn_core_base::storage::LocalDb;
@@ -129,7 +128,7 @@ async fn seal(
         by.scope,
         ReleaseStep {
             move_id: &move_id,
-            direction: MoveDirection::Outbound,
+            direction: read_record(home)?.ok_or(NOT_QUIET)?.direction(),
             offer: &request.offer,
             snapshot: &snapshot,
             source_machine: &cairn_core_base::account::device::machine_device_name(),

@@ -21,6 +21,8 @@ use serde::Serialize;
 
 use super::{backup_error, db_job, jj_job, SnapshotSource};
 
+pub(crate) use super::restore::resolved;
+pub use checkout::has_unsaved_work;
 pub use clear::{changed_since_restore, forget_placements, remove_restored};
 pub use export::export;
 pub use paths::{RestoreTarget, STORE_PATH_TABLES};
@@ -29,11 +31,11 @@ pub use preflight::{
     StoreHealth,
 };
 pub use restore::restore;
-pub use session::placed_snapshot;
+pub use session::{placed_snapshot, restore_began};
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use session::{PlaceHook, PLACE_HOOK};
-pub use verify::verify;
+pub use verify::{check_in_place, verify};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoveSize {

@@ -86,7 +86,7 @@ fn create_with_record(home_root: &Path, home: &Path, actor: &LaunchActor) -> std
     std::fs::create_dir(&staging)?;
     let published =
         std::fs::write(staging.join(CREATOR_RECORD), creator_record(actor)).and_then(|()| {
-            match crate::cow::rename_noreplace(&staging, home) {
+            match crate::cow::rename_noreplace_or_checked(&staging, home) {
                 Ok(()) => Ok(true),
                 Err(_) if home.symlink_metadata().is_ok() => Ok(false),
                 Err(error) => Err(error),

@@ -1,4 +1,4 @@
-use cairn_common::installation_move::{BoxOffer, MoveDirection, MoveTerms};
+use cairn_common::installation_move::{read_record, BoxOffer, MoveTerms, ReturnTrip};
 use serde::Deserialize;
 
 use super::export::{self, NOT_QUIET};
@@ -22,9 +22,18 @@ impl ApprovalRequest {
             return Err(NOT_QUIET.into());
         }
         let (move_id, snapshot) = export::newest(&orch.config_dir)?;
+        let record = read_record(&orch.config_dir)?.ok_or(NOT_QUIET)?;
+        if let Some(ReturnTrip::Leaving { to_home }) = &record.return_trip {
+            if *to_home != self.target_home {
+                return Err(format!(
+                    "This installation came from {to_home}, so it cannot return to {}",
+                    self.target_home
+                ));
+            }
+        }
         Ok(MoveTerms {
             move_id,
-            direction: MoveDirection::Outbound,
+            direction: record.direction(),
             target_name: self.target_name,
             target_home: self.target_home,
             source_machine: cairn_core_base::account::device::machine_device_name(),

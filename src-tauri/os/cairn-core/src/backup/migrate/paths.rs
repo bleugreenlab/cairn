@@ -27,6 +27,9 @@ pub const STORE_PATH_TABLES: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct RestoreTarget {
     pub home: PathBuf,
+    // WHY: where the files go when `home` is still taken. What the restore writes down names `home`,
+    // because the two folders change places before the restored one starts.
+    pub stage_home: Option<PathBuf>,
     pub repositories: BTreeMap<String, PathBuf>,
     pub projects_root: Option<PathBuf>,
     pub archive_path: Option<PathBuf>,
@@ -38,9 +41,15 @@ pub(super) struct PlannedProject {
     pub moved: MovedProject,
     pub repo: PathBuf,
     pub store: PathBuf,
+    pub repo_at: PathBuf,
+    pub store_at: PathBuf,
 }
 
 impl PlannedProject {
+    pub fn waits_for_its_place(&self) -> bool {
+        self.repo_at != self.repo
+    }
+
     pub fn repo_text(&self) -> String {
         self.repo.to_string_lossy().into_owned()
     }
@@ -53,7 +62,9 @@ impl PlannedProject {
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
     pub home: PathBuf,
+    pub home_at: PathBuf,
     pub archive: PathBuf,
+    pub archive_at: PathBuf,
     pub projects: Vec<PlannedProject>,
 }
 
@@ -90,15 +101,25 @@ fn exact(path: &Path) -> Result<(), String> {
 pub(super) fn occupied(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        Ok(meta) if meta.is_dir() => {
-            !std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
-        }
         Ok(_) => true,
     }
 }
 
 pub(super) fn plan(manifest: &MoveManifest, target: &RestoreTarget) -> Result<Plan, String> {
     exact(&target.home)?;
+    let home_at = target.stage_home.as_ref().unwrap_or(&target.home).clone();
+    let mut taken: Vec<(String, PathBuf)> = vec![("the Cairn home".into(), target.home.clone())];
+    if home_at != target.home {
+        exact(&home_at)?;
+        if home_at.parent() != target.home.parent() {
+            return Err(format!(
+                "{} is not beside {}, so the two cannot change places",
+                home_at.display(),
+                target.home.display()
+            ));
+        }
+        claim(&mut taken, "the staging home", &home_at)?;
+    }
     if let Some(unknown) = target.repositories.keys().find(|old| {
         !manifest
             .projects
@@ -117,10 +138,12 @@ pub(super) fn plan(manifest: &MoveManifest, target: &RestoreTarget) -> Result<Pl
         }
         None => target.home.join(ARCHIVE),
     };
-    let mut taken: Vec<(String, PathBuf)> = vec![("the Cairn home".into(), target.home.clone())];
-    if target.archive_path.is_some() && archive != target.home.join(ARCHIVE) {
+    let archive_at = if archive == target.home.join(ARCHIVE) {
+        home_at.join(ARCHIVE)
+    } else {
         claim(&mut taken, "the archive", &archive)?;
-    }
+        archive.clone()
+    };
     let mut projects = Vec::with_capacity(manifest.projects.len());
     for moved in &manifest.projects {
         let repo = if moved.workspace {
@@ -147,15 +170,28 @@ pub(super) fn plan(manifest: &MoveManifest, target: &RestoreTarget) -> Result<Pl
             claim(&mut taken, &moved.key, &repo)?;
             repo
         };
+        let store = cairn_core_base::jj::project_store_dir(&target.home, &repo);
+        let store_at = match store.strip_prefix(&target.home) {
+            Ok(inside) => home_at.join(inside),
+            Err(_) => store.clone(),
+        };
         projects.push(PlannedProject {
-            store: cairn_core_base::jj::project_store_dir(&target.home, &repo),
+            repo_at: if moved.workspace {
+                home_at.clone()
+            } else {
+                repo.clone()
+            },
+            store,
+            store_at,
             moved: moved.clone(),
             repo,
         });
     }
     Ok(Plan {
         home: target.home.clone(),
+        home_at,
         archive,
+        archive_at,
         projects,
     })
 }
@@ -349,6 +385,7 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let target = |repositories: &[(&str, PathBuf)]| RestoreTarget {
             home: root.join("home"),
+            stage_home: None,
             repositories: repositories
                 .iter()
                 .map(|(old, new)| (old.to_string(), new.clone()))
@@ -371,6 +408,28 @@ mod tests {
         assert_eq!(named.projects[0].repo, root.join("home"));
         assert_eq!(named.projects[1].repo, root.join("projects/app"));
         assert_eq!(named.projects[2].repo, root.join("projects/other"));
+
+        let staged_at = |stage: PathBuf| RestoreTarget {
+            stage_home: Some(stage),
+            ..target(&[("/old/play/app", root.join("projects/other"))])
+        };
+        let staged = plan(&two, &staged_at(root.join("home.returning"))).unwrap();
+        let (workspace, app) = (&staged.projects[0], &staged.projects[1]);
+        assert_eq!(staged.archive, root.join("home/archive"));
+        assert_eq!(staged.archive_at, root.join("home.returning/archive"));
+        assert_eq!(workspace.repo, root.join("home"));
+        assert_eq!(workspace.repo_at, root.join("home.returning"));
+        assert!(workspace.waits_for_its_place() && !app.waits_for_its_place());
+        for (project, before) in staged.projects.iter().zip(&named.projects) {
+            assert_eq!(project.store, before.store);
+            assert!(project
+                .store_at
+                .starts_with(root.join("home.returning/jj-stores")));
+        }
+        for stage in [root.join("home/inside"), root.join("elsewhere/home")] {
+            let shown = stage.display().to_string();
+            assert!(plan(&two, &staged_at(stage)).is_err(), "{shown}");
+        }
 
         let bad = [
             PathBuf::from("relative/app"),

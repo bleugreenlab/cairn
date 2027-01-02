@@ -139,6 +139,10 @@ pub(super) fn uncommitted(repo: &Path, untracked: bool) -> Result<usize, String>
         .map(|status| status.lines().filter(|line| !line.is_empty()).count())
 }
 
+pub fn has_unsaved_work(repo: &Path) -> Option<bool> {
+    uncommitted(repo, true).ok().map(|changes| changes > 0)
+}
+
 // WHY: a fresh restore holds nothing but its commit, so even a file that git ignores was put there by
 // someone afterwards.
 pub(super) fn holds_only_its_commit(repo: &Path) -> Result<bool, String> {

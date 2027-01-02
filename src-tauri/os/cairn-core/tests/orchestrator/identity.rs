@@ -310,6 +310,7 @@ async fn a_codex_sign_in_that_ends_after_the_pause_stores_nothing() {
     let listed = orch.config_dir.join("provider-accounts.yaml");
     let before = std::fs::read(&listed).unwrap();
     let quiet = MoveRecord {
+        return_trip: None,
         version: RECORD_VERSION,
         destination: None,
         move_id: "move-1".into(),

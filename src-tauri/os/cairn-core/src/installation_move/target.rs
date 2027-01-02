@@ -6,8 +6,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cairn_common::auth::SECRET_STORE_FILE;
 use cairn_common::home_retention::HOST_MOVE_DIR;
 use cairn_common::installation_move::{
-    read_record, remove_record, write_record, BoxOffer, KeyPacket, MoveBinding, MoveDirection,
-    MovePhase, MoveRecord, MovedSnapshot, RestoredCopy,
+    read_record, remove_record, write_record, BoxOffer, KeyPacket, MoveBinding, MovePhase,
+    MoveRecord, MovedSnapshot, RestoredCopy,
 };
 use cairn_core_base::issues::authorship::installation_machine_appearance;
 use cairn_core_base::storage::{LocalDb, TURSO_MIGRATIONS};
@@ -199,7 +199,8 @@ pub async fn restore(
         );
     }
     let target = RestoreTarget {
-        home: home.to_path_buf(),
+        home: record.final_home(home).to_path_buf(),
+        stage_home: Some(home.to_path_buf()),
         repositories: order.repositories,
         projects_root: order.projects_root,
         archive_path: order.archive_path,
@@ -264,7 +265,7 @@ pub fn clear(
         MovePhase::Incoming {
             offer, clearing, ..
         } => (offer.clone(), *clearing, false),
-        MovePhase::Retired { copy: Some(copy) } if copy.keys_destroyed => (None, false, true),
+        MovePhase::Retired { copy: Some(copy) } if copy.settled => (None, false, true),
         MovePhase::Retired { .. } => {
             return Err("This home still has to destroy its keys. Run `cairn-orch move retire` again, then clear it".into())
         }
@@ -327,8 +328,16 @@ pub fn clear(
     after("key")?;
     migrate::forget_placements(home)?;
     after("placements")?;
+    let staged = record.waits_elsewhere(home);
+    if staged {
+        super::returning::empty_stage(home)?;
+        after("emptied")?;
+    }
     remove_record(home)
         .map_err(|error| format!("The move's record could not be removed: {error}"))?;
+    if staged {
+        super::export::remove(home)?;
+    }
     Ok(true)
 }
 
@@ -348,14 +357,14 @@ fn scope(copy: &RestoredCopy) -> Result<SecurityKeyScope, String> {
 }
 
 fn step<'a>(
-    move_id: &'a str,
+    record: &'a MoveRecord,
     offer: &'a BoxOffer,
     copy: &'a RestoredCopy,
     home: &'a str,
 ) -> InstallStep<'a> {
     InstallStep {
-        move_id,
-        direction: MoveDirection::Outbound,
+        move_id: &record.move_id,
+        direction: record.direction(),
         offer,
         snapshot: &copy.snapshot,
         target_home: home,
@@ -375,10 +384,10 @@ pub async fn confirm(
         &scope(&copy)?,
         approval,
         &step(
-            &waiting.record.move_id,
+            &waiting.record,
             &waiting.offer,
             &copy,
-            &home.to_string_lossy(),
+            &waiting.record.final_home(home).to_string_lossy(),
         ),
         build,
         now_ms(),
@@ -412,7 +421,12 @@ pub async fn install(
         &db,
         &scope(&copy)?,
         &approval,
-        &step(&record.move_id, &offer, &copy, &home.to_string_lossy()),
+        &step(
+            &record,
+            &offer,
+            &copy,
+            &record.final_home(home).to_string_lossy(),
+        ),
     )
     .await?;
     let binding = MoveBinding {

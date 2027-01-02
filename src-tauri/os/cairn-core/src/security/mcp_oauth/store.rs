@@ -1318,6 +1318,7 @@ mod tests {
 
     fn record_move(state: MovePhase) {
         let record = MoveRecord {
+            return_trip: None,
             version: RECORD_VERSION,
             destination: None,
             move_id: "move-1".into(),

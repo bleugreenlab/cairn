@@ -76,8 +76,10 @@ mod platform {
     use std::fs::{self, File};
     use std::io;
     use std::io::Write as _;
+    #[cfg(target_os = "macos")]
+    use std::os::fd::AsRawFd as _;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    use std::os::fd::{AsRawFd, OwnedFd as Dir};
+    use std::os::fd::{AsFd as _, OwnedFd as Dir};
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
@@ -509,32 +511,12 @@ mod platform {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn rename_exclusive(from: &Dir, to: &Dir, name: &OsStr) -> io::Result<()> {
         let name = CString::new(name.as_bytes())?;
-        #[cfg(target_os = "linux")]
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                from.as_raw_fd(),
-                c"payload".as_ptr(),
-                to.as_raw_fd(),
-                name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let result = unsafe {
-            libc::renameatx_np(
-                from.as_raw_fd(),
-                c"payload".as_ptr(),
-                to.as_raw_fd(),
-                name.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        cairn_common::atomic_rename::rename_noreplace_at(
+            from.as_fd(),
+            c"payload",
+            to.as_fd(),
+            &name,
+        )
     }
     #[cfg(test)]
     mod tests {

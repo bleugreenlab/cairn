@@ -375,6 +375,40 @@ fn build(commit: Option<&str>) -> BuildIdentity {
 }
 
 #[tokio::test]
+async fn an_approval_counts_only_in_the_direction_it_was_signed_for() {
+    let local = desktop(VerificationMethod::DesktopCredential);
+    for (signed, asked) in [
+        (MoveDirection::Outbound, MoveDirection::Return),
+        (MoveDirection::Return, MoveDirection::Outbound),
+    ] {
+        let rig = rig(&format!("move-direction-{}", signed.as_str())).await;
+        let terms = terms(signed);
+        let approval = rig.approved(&terms, Signer::MacKey, &local).await;
+        let step = |direction| InstallStep {
+            move_id: "move-1",
+            direction,
+            offer: &terms.offer,
+            snapshot: &terms.snapshot,
+            target_home: &terms.target_home,
+        };
+        let refusal = authorize_install(&rig.db, &scope(), &approval, &step(asked))
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("other direction"), "{refusal}");
+        authorize_install(&rig.db, &scope(), &approval, &step(signed))
+            .await
+            .unwrap();
+
+        let mut turned = approval.clone();
+        turned.terms.direction = asked;
+        assert!(
+            verify(&rig.db, &scope(), &turned).await.is_err(),
+            "the direction is signed"
+        );
+    }
+}
+
+#[tokio::test]
 async fn release_needs_the_approved_step_and_the_targets_own_yes() {
     let local = desktop(VerificationMethod::DesktopCredential);
     let rig = rig("move-release-step").await;

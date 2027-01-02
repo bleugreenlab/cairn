@@ -19,7 +19,7 @@ const STORES: &str = "jj-stores";
 const SETTINGS: &str = "settings.yaml";
 
 fn refuse_live(plan: &Plan) -> Result<(), String> {
-    let home = &plan.home;
+    let home = &plan.home_at;
     let mut live: Vec<PathBuf> = db_set_paths(&home.join(SET_NAME)).to_vec();
     live.extend(
         [
@@ -39,13 +39,13 @@ fn refuse_live(plan: &Plan) -> Result<(), String> {
             found.display()
         ));
     }
-    if occupied(&plan.archive) {
-        return Err(format!("{} is not empty", plan.archive.display()));
+    if occupied(&plan.archive_at) {
+        return Err(format!("{} already exists", plan.archive_at.display()));
     }
     for project in plan.projects.iter().filter(|p| !p.moved.workspace) {
         if occupied(&project.repo) {
             return Err(format!(
-                "{} would go to {}, which already exists and is not empty",
+                "{} would go to {}, which already exists",
                 project.moved.key,
                 project.repo.display()
             ));
@@ -215,7 +215,7 @@ async fn build(
         checkouts.push((project, staged.checkout));
     }
 
-    let archive = session.stage_beside(&plan.archive)?.join(blobs::ARCHIVE);
+    let archive = session.stage_beside(&plan.archive_at)?.join(blobs::ARCHIVE);
     let has_archive = stage_tree(source, &index, blobs::ARCHIVE, &archive).await?;
     let buckets = session.work("buckets")?.join(blobs::BUCKETS);
     let has_buckets = stage_tree(source, &index, blobs::BUCKETS, &buckets).await?;
@@ -235,15 +235,15 @@ async fn build(
             if entry.file_name().eq_ignore_ascii_case(SETTINGS) && settings.is_some() {
                 continue;
             }
-            session.place(&entry.path(), &plan.home.join(entry.file_name()))?;
+            session.place(&entry.path(), &plan.home_at.join(entry.file_name()))?;
         }
     }
-    session.place(&stores, &plan.home.join(STORES))?;
+    session.place(&stores, &plan.home_at.join(STORES))?;
     if has_archive {
-        session.place(&archive, &plan.archive)?;
+        session.place(&archive, &plan.archive_at)?;
     }
     if has_buckets {
-        session.place(&buckets, &plan.home.join(blobs::BUCKETS))?;
+        session.place(&buckets, &plan.home_at.join(blobs::BUCKETS))?;
     }
     for (work, name, text) in [
         ("settings", SETTINGS, settings),
@@ -256,14 +256,14 @@ async fn build(
         if let Some(text) = text {
             let staged = session.work(work)?.join(name);
             write_private(&staged, &text)?;
-            session.place(&staged, &plan.home.join(name))?;
+            session.place(&staged, &plan.home_at.join(name))?;
         }
     }
     let report = check_all(manifest, parts, plan, &index, &database, jj_binary).await?;
 
     // WHY: a home without cairn.db reads as unfinished, so the main file goes last.
     let staged = db_set_paths(&database);
-    let live = db_set_paths(&plan.home.join(SET_NAME));
+    let live = db_set_paths(&plan.home_at.join(SET_NAME));
     for (from, to) in staged.iter().zip(&live).rev() {
         if from.exists() {
             session.place(from, to)?;
@@ -295,12 +295,13 @@ pub async fn restore(
     let manifest = &copy.manifest;
     let parts = read_parts(source, manifest).await?;
     let plan = plan(manifest, target)?;
-    let published = plan.home.join(SET_NAME);
-    if Session::settle_earlier(&plan.home, &copy.snapshot, &published)? == Earlier::Published {
+    let home = &plan.home_at;
+    let published = home.join(SET_NAME);
+    if Session::settle_earlier(home, &copy.snapshot, &published)? == Earlier::Published {
         return verify(source, copy, target).await;
     }
     refuse_live(&plan)?;
-    let mut session = Session::begin(&plan.home, &copy.snapshot)?;
+    let mut session = Session::begin(home, &copy.snapshot)?;
     match build(
         &mut session,
         source,
@@ -312,7 +313,7 @@ pub async fn restore(
     .await
     {
         Ok(report) => {
-            session.finish_published(&plan.home)?;
+            session.finish_published(home)?;
             Ok(report)
         }
         // WHY: not asked whether a checkout changed. This failure can be that one never came out clean.
