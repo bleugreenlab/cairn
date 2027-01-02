@@ -567,6 +567,22 @@ checks:
     - src-tauri/os/cairn-fleet/src/placement_dispatch.rs
     - src-tauri/os/cairn-fleet/src/shared_memory.rs
     - src-tauri/os/cairn-fleet/src/execution_lifetime.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/acquisition.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/claimed_attempts.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/command_claim.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/command_execution.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/command_grant.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/command_wait.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/completion.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/leader_preparation.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/outcome.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/pending.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/reports.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/residencies.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/residency_dispatch.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/results.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/stop.rs
+    - src-tauri/os/cairn-fleet/src/execution_lifetime/withdrawal.rs
     - src-tauri/os/cairn-fleet/src/rollout_runtime.rs
     - src-tauri/os/cairn-fleet/src/enrollment.rs
     - src-tauri/os/cairn-fleet/src/handle/listener.rs

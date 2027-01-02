@@ -1,20 +1,30 @@
 use super::waiting_report_tests::{claim_entry, enqueue_entry};
 use crate::coalescing::CoalescedWaitError;
 use crate::connection::executor_public_name;
-use crate::enrollment::{ExecutorDisconnectOrigin, ExecutorHello};
-use crate::enrollment::{LinkRemediation, LinkStallBounds, LinkStallCause};
+use crate::enrollment::{
+    ExecutorDisconnectOrigin, ExecutorHello, LinkRemediation, LinkStallBounds, LinkStallCause,
+};
 use crate::execution_lifetime::*;
 use crate::residency_store::residency_placement_request;
 use crate::resident_relay::ResidentProcessSubscription;
-use crate::testing::colocated_link_with_executing_leader;
-use crate::testing::{executing_fixture, fleet_entry_at, fleet_residency, fleet_residency_request};
-use cairn_common::executor_protocol::PersistentCellState;
-use cairn_common::executor_protocol::{CellExecutionMeta, ExecutorSubstrateReport};
-use cairn_common::executor_protocol::{CellOccupancy, CellResidency, PersistentCellLifecycle};
-use cairn_common::executor_protocol::{ExecutorSubstrateState, EXECUTOR_LINK_STALL_REMEDIATION_MS};
-use cairn_common::executor_protocol::{ResidentProcessEvent, ResidentProcessEventKind};
+use crate::runtime::FleetRuntime;
+use crate::testing::{
+    colocated_link_with_executing_leader, executing_fixture, fleet_entry_at, fleet_residency,
+    fleet_residency_request,
+};
+use crate::{queue, unix_time_ms, RequestIdentity};
+use cairn_common::executor_protocol::{
+    CellExecutionMeta, CellOccupancy, CellOutcome, CellResidency, CellUnavailableReason,
+    ClaimedAttemptAccount, ExecutorMessage, ExecutorSubstrateReport, ExecutorSubstrateState,
+    FleetSnapshot, PersistentCellLifecycle, PersistentCellState, ResidencyHolder,
+    ResidentProcessEvent, ResidentProcessEventKind, EXECUTOR_LINK_STALL_REMEDIATION_MS,
+};
 use cairn_common::wire_vocabulary::CellAdmissionKind;
-use tokio::sync::mpsc;
+use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 
 struct TestHost;
 

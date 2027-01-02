@@ -12555,6 +12555,11 @@ pub struct LearnedResourceEstimate {
 /// from several files instead of one. Its code moved unchanged, so it admits and
 /// stops the same work and sends the same reports, and a runner gets nothing
 /// wrong talking to an older executor.
+///
+/// The runner's tracking of work it has placed compiles from several files
+/// instead of one. The code that grants, waits on, cancels and settles that work
+/// moved unchanged, so the runner sends and accepts the same messages, and an
+/// older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
