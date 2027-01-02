@@ -1570,7 +1570,7 @@ checks:
   # nothing with the full workspace compile (rust-write-pins alone
   # averaged 1,745 s). Their tests are all in nextest's default profile, so
   # main's Linux whole-suite rust-tests row runs and records each one per test,
-  # keyed on every path an audited name can enter by (src-tauri/**, every
+  # keyed on every path an audited name can enter by (every crate, every
   # manifest, the declared out-of-tree inputs), and a branch's related selection
   # runs them whenever it touches their crates. A cross-crate break (a TLS
   # client added in another crate, a command registered without its
@@ -1622,9 +1622,14 @@ checks:
     # `mainImpact`. `impact` is a glob list, not a `scope`, so it folds no
     # extraInputs on its own: every out-of-tree file a crate declares is
     # restated here, and scripts/lib/rust-related.test.ts holds the two lists
-    # equal. The whole cargo workspace is one entry because every run compiles
-    # all of its test targets, and its crates' tests read packs, schemas,
-    # migrations and each other's fixtures.
+    # equal. Everything under src-tauri/ that selects a test is an input, because
+    # crates' tests read packs, schemas, migrations and each other's fixtures.
+    # It is listed entry by entry because an impact list cannot exclude, and
+    # src-tauri/source-audits/ selects no test here: a change confined to it
+    # would start this lane only to report an empty selection. Each entry is one
+    # file or one directory's `/**`, never a wildcard at the src-tauri/ root,
+    # where the lane's globset lets `*` cross into source-audits/.
+    # scripts/lib/input-reads.test.ts fails on a file the list misses.
     #
     # An `impact` entry outside src-tauri/ is one of three things, and the
     # selection has to agree with each:
@@ -1649,13 +1654,52 @@ checks:
     # branch change confined to them owes no branch verdict. A related run still
     # runs a scan whose own file the diff edits (its test module, or the crate
     # root that holds it) or whose binary its build already compiles; both are
-    # triggered through src-tauri/**.
+    # triggered through the src-tauri/ entries.
     # A branch can ask: `bun run test:rust --profile source-scans --no-fail-fast`.
     impact:
-    - src-tauri/**
-    # Already under src-tauri/** for globset; named so the input-reads audit's
-    # path.matchesGlob, which skips dot-directories, sees the runner's read.
-    - src-tauri/.config/nextest.toml
+    - src-tauri/.cargo/**
+    - src-tauri/.config/**
+    - src-tauri/.gitignore
+    - src-tauri/Cargo.lock
+    - src-tauri/Cargo.toml
+    - src-tauri/Info.dev.plist
+    - src-tauri/Info.plist
+    - src-tauri/THIRD-PARTY-NOTICES.md
+    - src-tauri/build-assets.json
+    - src-tauri/build-cmd.sh
+    - src-tauri/build.rs
+    - src-tauri/build_support/**
+    - src-tauri/cairn-exec/**
+    - src-tauri/cairn-exec-bin/**
+    - src-tauri/cairn-models-subscriptions/**
+    - src-tauri/cairn-orch/**
+    - src-tauri/cairn-release-sign/**
+    - src-tauri/cairn-server/**
+    - src-tauri/cairn-sim-helper/**
+    - src-tauri/cairn-transport/**
+    - src-tauri/cairn-voice/**
+    - src-tauri/capabilities/**
+    - src-tauri/deny.toml
+    - src-tauri/entitlements.plist
+    - src-tauri/hawk.toml
+    - src-tauri/icons/**
+    - src-tauri/native/**
+    - src-tauri/os/**
+    - src-tauri/packs/**
+    - src-tauri/resources/**
+    - src-tauri/search_migrations/**
+    - src-tauri/skip-manifest.toml
+    - src-tauri/src/**
+    - src-tauri/tauri.conf.json
+    - src-tauri/tauri.dev.conf.json
+    - src-tauri/tests/**
+    - src-tauri/thread_migrations/**
+    - src-tauri/turso_migrations/**
+    - src-tauri/update-channels.json
+    - src-tauri/vendor/**
+    - src-tauri/verification-specs/**
+    - src-tauri/windows-app-manifest.xml
+    - src-tauri/workflow-specs/**
     # cargo reads the repository root's configuration as an ancestor of
     # src-tauri; its [env] reaches every build.
     - .cargo/**
