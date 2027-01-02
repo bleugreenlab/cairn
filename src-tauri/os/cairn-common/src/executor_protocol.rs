@@ -12492,6 +12492,12 @@ pub struct LearnedResourceEstimate {
 /// has it open, and names a lock's holder itself instead of starting `lsof`. Each
 /// peer does this only on its own machine and sends no new message or field, so an
 /// older executor keeps using `lsof` and its runner reads the same reports.
+///
+/// The runner sends `Cancel` for an attempt an executor still reports at work
+/// after its run batch has settled, and repeats it until the report drops the
+/// attempt. The frame is the one every executor already handles, including for
+/// work granted on an earlier link. A repeat finds the attempt already stopping
+/// and changes nothing, so an older executor ends the work the same way.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]

@@ -1480,6 +1480,80 @@ pub async fn judge_unheard(orch: &Orchestrator) {
     orch.fleet.set_adopting(claimed);
 }
 
+#[doc(hidden)]
+pub async fn cancel_unclaimed(orch: &Orchestrator) -> usize {
+    // WHY: Until startup recovery finishes, a row can lack the claim that recovery restores.
+    if !orch.startup_readiness.is_ready() {
+        return 0;
+    }
+    let mut told = 0;
+    for attempt in orch.fleet.attempts_at_work() {
+        let (request_id, attempt_id) = &attempt.identity;
+        if detached::has_live_resolver(request_id)
+            || detached::batch_is_live(orch, request_id)
+            || orch.fleet.adoption_owner(&attempt.identity).is_some()
+            || orch.fleet.check_claim(&attempt.identity).is_some()
+            || !ended_unclaimed(orch, request_id).await
+        {
+            continue;
+        }
+        if orch.fleet.cancel_reported_attempt(&attempt) {
+            told += 1;
+            log::warn!(
+                "run batch {request_id} has settled and nothing would take its result, but {} still reports attempt {attempt_id} at work; cancelling it",
+                orch.fleet.executor_name_for_text(&attempt.executor_id)
+            );
+        }
+    }
+    told
+}
+
+async fn ended_unclaimed(orch: &Orchestrator, request_id: &str) -> bool {
+    let mut ended = false;
+    for db in orch.db.all_dbs().await {
+        let id = request_id.to_string();
+        let read = db
+            .read(move |c| {
+                let id = id.clone();
+                Box::pin(async move {
+                    let mut rows = c
+                        .query(
+                            "SELECT EXISTS (SELECT 1 FROM run_batch_detached WHERE request_id=?1 AND state='parked') \
+                                 OR EXISTS (SELECT 1 FROM run_batch_adopted_outcomes WHERE request_id=?1 AND state<>'delivered') \
+                             FROM run_batch_requests WHERE request_id=?1 AND ended_ms IS NOT NULL",
+                            params![id.as_str()],
+                        )
+                        .await?;
+                    let Some(row) = rows.next().await? else {
+                        return Ok(None);
+                    };
+                    let unsettled = row.i64(0)? != 0;
+                    drop(rows);
+                    Ok(Some(
+                        unsettled
+                            || durable_suspend::active_run_batch_wait_conn(c, &id)
+                                .await?
+                                .is_some()
+                            || claim_of(c, &id).await?.is_some(),
+                    ))
+                })
+            })
+            .await;
+        match read {
+            Ok(None) => {}
+            Ok(Some(false)) => ended = true,
+            Ok(Some(true)) => return false,
+            Err(error) => {
+                log::warn!(
+                    "could not read whether run batch {request_id} is still wanted: {error}"
+                );
+                return false;
+            }
+        }
+    }
+    ended
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 pub mod parked_cancel_testing {
 

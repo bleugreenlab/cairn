@@ -5373,6 +5373,7 @@ pub(crate) fn spawn_scheduler(orch: Orchestrator) {
                     if closed > 0 {
                         log::info!("closed {closed} run batch request(s) whose call had ended");
                     }
+                    adopted::cancel_unclaimed(&orch).await;
                 }
             }
         }

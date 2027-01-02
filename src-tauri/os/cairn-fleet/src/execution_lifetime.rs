@@ -2429,6 +2429,13 @@ pub enum RequestReport {
     Gone { inventoried: bool },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedAttempt {
+    pub executor_id: String,
+    pub generation: u64,
+    pub identity: RequestIdentity,
+}
+
 impl<H> FleetRuntime<H> {
     pub fn request_report(&self, request_id: &str, holder: Option<&str>) -> RequestReport {
         let restoring = self.link_restoration() == crate::placement::LinkRestoration::Restoring;
@@ -2522,7 +2529,7 @@ impl<H> FleetRuntime<H> {
     }
 
     pub fn cancel_reported_attempts(&self, request_id: &str) -> usize {
-        let granted: Vec<(String, u64, String)> = self
+        let granted: Vec<ReportedAttempt> = self
             .connections
             .lock()
             .iter()
@@ -2532,30 +2539,64 @@ impl<H> FleetRuntime<H> {
                     .granted_attempts
                     .iter()
                     .filter(|attempt| attempt.request_id == request_id)
-                    .map(|attempt| {
-                        (
-                            executor_id.clone(),
-                            entry.generation,
-                            attempt.attempt_id.clone(),
-                        )
+                    .map(|attempt| ReportedAttempt {
+                        executor_id: executor_id.clone(),
+                        generation: entry.generation,
+                        identity: (attempt.request_id.clone(), attempt.attempt_id.clone()),
                     })
                     .collect::<Vec<_>>()
             })
             .collect();
         granted
-            .into_iter()
-            .filter(|(executor_id, generation, attempt_id)| {
-                self.send_to(
-                    executor_id,
-                    *generation,
-                    ExecutorMessage::Cancel {
-                        request_id: request_id.to_string(),
-                        attempt_id: attempt_id.clone(),
-                    },
-                )
-                .is_ok()
-            })
+            .iter()
+            .filter(|attempt| self.cancel_reported_attempt(attempt))
             .count()
+    }
+
+    pub fn cancel_reported_attempt(&self, attempt: &ReportedAttempt) -> bool {
+        let (request_id, attempt_id) = attempt.identity.clone();
+        self.send_to(
+            &attempt.executor_id,
+            attempt.generation,
+            ExecutorMessage::Cancel {
+                request_id,
+                attempt_id,
+            },
+        )
+        .is_ok()
+    }
+
+    // WHY: `granted_attempts` also lists an attempt whose commands have ended and whose result
+    // waits for its acknowledgement, which a Cancel has nothing left to stop.
+    pub fn attempts_at_work(&self) -> Vec<ReportedAttempt> {
+        let connections = self.connections.lock();
+        let mut attempts = Vec::new();
+        for (executor_id, entry) in connections.iter() {
+            let snapshot = &entry.snapshot;
+            let identities: HashSet<RequestIdentity> =
+                snapshot
+                    .executing_requests
+                    .iter()
+                    .filter(|request| request.adopted.is_none())
+                    .map(|request| (request.request_id.clone(), request.attempt_id.clone()))
+                    .chain(
+                        snapshot.preparing_requests.iter().map(|request| {
+                            (request.request_id.clone(), request.attempt_id.clone())
+                        }),
+                    )
+                    .chain(
+                        snapshot.queued_requests.iter().map(|request| {
+                            (request.request_id.clone(), request.attempt_id.clone())
+                        }),
+                    )
+                    .collect();
+            attempts.extend(identities.into_iter().map(|identity| ReportedAttempt {
+                executor_id: executor_id.clone(),
+                generation: entry.generation,
+                identity,
+            }));
+        }
+        attempts
     }
 
     pub fn machine_last_running(&self, leader: &RequestIdentity) -> Option<String> {

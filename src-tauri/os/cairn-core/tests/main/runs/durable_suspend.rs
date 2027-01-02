@@ -1106,6 +1106,214 @@ mod adoption {
         assert!(resolution.contains("placed on exec-a"), "{resolution}");
     }
 
+    fn report_at_work(orch: &Orchestrator, machine: &str, attempts: &[(&str, &str)]) {
+        use cairn_fleet::handle::CoreFleetInternal2 as _;
+        let mut connections = orch.fleet.lock_connections();
+        let entry = connections
+            .get_mut(machine)
+            .expect("the machine is attached");
+        Arc::make_mut(&mut entry.snapshot).executing_requests = attempts
+            .iter()
+            .map(
+                |(request_id, attempt_id)| cairn_common::executor_protocol::ExecutingCellRequest {
+                    attempt_id: (*attempt_id).into(),
+                    ..cairn_fleet::testing::executing_fixture(request_id)
+                },
+            )
+            .collect();
+    }
+
+    fn cancels(frames: &mut UnboundedReceiver<ExecutorMessage>) -> Vec<(String, String)> {
+        let mut told = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            if let ExecutorMessage::Cancel {
+                request_id,
+                attempt_id,
+            } = frame
+            {
+                told.push((request_id, attempt_id));
+            }
+        }
+        told.sort();
+        told
+    }
+
+    async fn seed_request(orch: &Orchestrator, request_id: &str) {
+        cairn_core::runs::batches::ledger::testing::seed(
+            &orch.db.local,
+            request_id,
+            &format!("tool-of-{request_id}"),
+            "job-1",
+            "run-1",
+            "p",
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_settled_lost_while_it_ran_is_cancelled_until_its_machine_stops_listing_it() {
+        let (orch, base, _) = durable_env().await;
+        let mut record = run_batch_record(&base, false);
+        with_settlement(
+            &mut record,
+            PersistedSettlement::for_test(
+                None,
+                None,
+                Some(PlacedOn {
+                    executor_id: "exec-a".into(),
+                    name: "exec-a".into(),
+                }),
+            ),
+        );
+        cairn_core::runs::batches::ledger::testing::seed(
+            &orch.db.local,
+            "request-1",
+            &record.tool_use_id,
+            "job-1",
+            "run-1",
+            "p",
+            1,
+        )
+        .await;
+        park_record(&orch, &record).await;
+        adopted::judge_unheard(&orch).await;
+        assert!(resolution(&orch).await.contains("outcome is unknown"));
+        cairn_core::runs::batches::open_requests::close_ended(&orch).await;
+
+        let mut frames = orch
+            .fleet
+            .attach_reported_machine_for_test("exec-a", &[("request-1", "attempt-1")]);
+        report_at_work(&orch, "exec-a", &[("request-1", "attempt-1")]);
+        let told = vec![("request-1".to_string(), "attempt-1".to_string())];
+        for pass in ["first", "repeated"] {
+            assert_eq!(adopted::cancel_unclaimed(&orch).await, 1, "{pass}");
+            assert_eq!(cancels(&mut frames), told, "{pass}");
+        }
+
+        report_at_work(&orch, "exec-a", &[]);
+        assert_eq!(
+            adopted::cancel_unclaimed(&orch).await,
+            0,
+            "an attempt whose commands ended has nothing left to cancel"
+        );
+        assert!(cancels(&mut frames).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_batch_cancelled_while_its_machine_was_away_is_cancelled_there_on_return() {
+        use cairn_core::runs::batches::cancel;
+        let (orch, _base, _) = durable_env().await;
+        let db = &orch.db.local;
+        seed_request(&orch, "request-1").await;
+        detached::insert(
+            db,
+            &detached::DetachedBatch {
+                job_id: "job-1".into(),
+                run_id: "run-1".into(),
+                lost_evidence: None,
+                ..detached::testing::running("request-1")
+            },
+        )
+        .await
+        .unwrap();
+        let report = cancel::cancel_batch(&orch, db, "request-1", "operator", Duration::ZERO).await;
+        assert_eq!(report, cancel::CancelReport::SettledUnheld);
+        cairn_core::runs::batches::open_requests::close_ended(&orch).await;
+
+        let mut frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        report_at_work(&orch, "exec-a", &[("request-1", "attempt-1")]);
+        adopted::cancel_unclaimed(&orch).await;
+        assert_eq!(
+            cancels(&mut frames),
+            vec![("request-1".to_string(), "attempt-1".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn work_something_still_waits_for_is_never_cancelled_as_unclaimed() {
+        let (orch, base, _) = durable_env().await;
+        let db = &orch.db.local;
+        let act = cairn_common::requests::fenced_command_cell_request_id("act");
+        let requests = [
+            "request-1",
+            "running",
+            "parked",
+            "publishing",
+            "resolver",
+            "live",
+            "open",
+            "lost",
+            "settled",
+            act.as_str(),
+        ];
+        for request_id in requests {
+            seed_request(&orch, request_id).await;
+        }
+        db.execute(
+            "UPDATE run_batch_requests SET \"end\"='detached', ended_ms=2 WHERE request_id<>'open'",
+            (),
+        )
+        .await
+        .unwrap();
+        park_record(&orch, &run_batch_record(&base, false)).await;
+        for (request_id, state) in [
+            ("running", detached::DetachedState::Running),
+            ("parked", detached::DetachedState::Parked),
+            ("lost", detached::DetachedState::Lost),
+            ("settled", detached::DetachedState::Settled),
+        ] {
+            detached::insert(
+                db,
+                &detached::DetachedBatch {
+                    job_id: "job-1".into(),
+                    run_id: "run-1".into(),
+                    state,
+                    ..detached::testing::running(request_id)
+                },
+            )
+            .await
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO run_batch_adopted_outcomes(request_id,attempt_id,job_id,executor_id,machine,outcome_json,state,received_ms) VALUES('publishing','a','job-1','exec-a','exec-a','{}','publishing',1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let _resolver = detached::LiveResolver::claim("resolver");
+        let _live = detached::LiveBatch::claim_for_test("live");
+        orch.fleet.register_operator_act(&act, "act", "exec-a");
+
+        let mut frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        report_at_work(
+            &orch,
+            "exec-a",
+            &requests.map(|request_id| (request_id, if request_id == act { "act" } else { "a" })),
+        );
+        adopted::cancel_unclaimed(&orch).await;
+        assert_eq!(
+            cancels(&mut frames),
+            vec![
+                ("lost".to_string(), "a".to_string()),
+                ("settled".to_string(), "a".to_string())
+            ]
+        );
+
+        db.execute(
+            "UPDATE agent_waits SET state='resolving' WHERE id='wait-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        report_at_work(&orch, "exec-a", &[("request-1", "a")]);
+        assert_eq!(
+            adopted::cancel_unclaimed(&orch).await,
+            0,
+            "its answer is still being delivered"
+        );
+    }
+
     #[tokio::test]
     async fn a_batch_its_machine_still_holds_stays_parked() {
         let (orch, base, _) = durable_env().await;
