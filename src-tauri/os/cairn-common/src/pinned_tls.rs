@@ -57,6 +57,13 @@ impl Pins {
         })
     }
 
+    pub fn with_own_refusals(&self) -> Self {
+        Self {
+            observed: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn take_refused(&self) -> Option<String> {
         self.observed.lock().ok().and_then(|mut slot| slot.take())
     }

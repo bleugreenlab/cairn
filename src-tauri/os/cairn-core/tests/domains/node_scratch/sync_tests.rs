@@ -398,9 +398,10 @@ impl World {
         let peer = self.a.peer;
         Machine {
             replicas: Replicas::new(self._temp.path().join("c/node-scratch")),
-            transport: ScratchTransport::live(cairn_tls::client().clone(), move || {
-                Some(held.lock().unwrap().clone())
-            })
+            transport: ScratchTransport::live(
+                || cairn_tls::client().clone(),
+                move || Some(held.lock().unwrap().clone()),
+            )
             .with_protocol(Some(peer)),
             writer: "wc",
             token: String::new(),
@@ -1083,7 +1084,7 @@ async fn a_call_refused_while_a_newer_credential_arrived_is_sent_once_more() {
         let reads = Arc::new(AtomicUsize::new(0));
         let c = Machine {
             replicas: Replicas::new(world._temp.path().join("c/node-scratch")),
-            transport: ScratchTransport::live(cairn_tls::client().clone(), {
+            transport: ScratchTransport::live(|| cairn_tls::client().clone(), {
                 let reads = reads.clone();
                 move || {
                     Some(if reads.fetch_add(1, Ordering::SeqCst) == 0 {

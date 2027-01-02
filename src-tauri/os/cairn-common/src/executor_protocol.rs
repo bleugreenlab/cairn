@@ -12498,6 +12498,12 @@ pub struct LearnedResourceEstimate {
 /// attempt. The frame is the one every executor already handles, including for
 /// work granted on an earlier link. A repeat finds the attempt already stopping
 /// and changes nothing, so an older executor ends the work the same way.
+///
+/// An executor that accepts a listener advertisement uses its certificate pins for
+/// object, bucket and scratch requests at once, as it already did for its next
+/// dial. The advertisement, its acknowledgement and the requests are unchanged. An
+/// older executor accepts and acknowledges the same advertisement, and its
+/// transfers adopt a rotated certificate when it next restarts.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
