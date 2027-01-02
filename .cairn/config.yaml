@@ -1410,14 +1410,14 @@ checks:
   # The platform test selections (cairn/7557): the tests that exist because of
   # `cfg(target_os = ...)` code, in crates whose dependency closures stop below
   # cairn-core, so each lane compiles in seconds to minutes rather than the
-  # whole suite's half hour. cairn-exec's platform paths are compiled by
-  # macos-compile and executor-windows-check, but neither platform test lane
-  # runs cairn-exec tests. `test:rust suite` reports the fixed selection as
-  # the lane's whole suite, so a main row
-  # qualifies. Both lanes started red on 11-24 (cairn/7578).
+  # whole suite's half hour. cairn-exec's lib tests run in macos-tests; on
+  # Windows its platform paths are only compiled, by executor-windows-check.
+  # `test:rust suite` reports the fixed selection as the lane's whole suite, so
+  # a main row qualifies. Both lanes started red on 11-24 (cairn/7578).
   #
   # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
-  # (the Seatbelt profile) and cairn-common (launchd, process identity), and
+  # (the Seatbelt profile), cairn-common (launchd, process identity) and
+  # cairn-exec (cells, process reaping, clone seeding), and
   # the macOS-gated tests of cairn-core's lib and integration targets (including
   # the operator's self-rebuild path) and of cairn-transport's lib (including
   # the workspace export, which splits an APFS clone only on macOS). Each
@@ -1425,12 +1425,17 @@ checks:
   # mechanically each run: every module and #[test] fn whose cfg requires
   # target_os = "macos" (the cairn-cfg-gates walk, held by its tests), building
   # only the integration targets that hold one. A Linux verdict does not speak
-  # for them. Measured 12-31 on bginf-studio: 1,493 s, 1,483 tests, all but
-  # 16 s of it setup and compiling (904 s on another Mac the same day). The
-  # three crates alone took about 50 s (12-11); the rest is the test binaries of
-  # cairn-core and cairn-transport, which no other main lane builds on macOS.
+  # for them. cairn-exec runs whole rather than --os-gated because its macOS
+  # failures have been in `cfg(unix)` and ungated tests, which behave
+  # differently on APFS, under Seatbelt and in macOS process reaping.
+  # Measured 01-01 on the colocated Mac: 903 s, 3,266 tests, 185 s of it
+  # testing; the run before cairn-exec joined took 882 s there, 43 s of it
+  # testing. Most of the compile is the test binaries of cairn-core and
+  # cairn-transport, which no other main lane builds on macOS. On a Mac that
+  # cannot nest Seatbelt, 21 of cairn-exec's 1,729 tests record a declared
+  # nested-sandbox-exec skip.
   macos-tests:
-    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core --os-gated macos:cairn-transport
+    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common -p cairn-exec --lib --no-fail-fast --os-gated macos:cairn-core --os-gated macos:cairn-transport
     executor:
       os: macos
       requiredToolchains:
@@ -1444,6 +1449,7 @@ checks:
     - rust:cairn-procmem
     - rust:cairn-sandbox
     - rust:cairn-common
+    - rust:cairn-exec
     - rust:cairn-core
     - rust:cairn-transport
     impact:
