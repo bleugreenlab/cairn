@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -12,10 +12,11 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio_rustls::TlsStream;
 use zeroize::Zeroizing;
 
+use crate::clock::Tick;
 use crate::tls::{self, HANDSHAKE_TIMEOUT};
 use crate::{Fingerprint, Identity, PairingError};
 
-pub const RESUME_IDLE: Duration = Duration::from_secs(7200);
+pub use cairn_common::cairnos_act::RESUME_IDLE;
 pub const SETUP_ID_BYTES: usize = 36;
 const VERSION: u8 = 2;
 const PAIR: u8 = 1;
@@ -59,23 +60,22 @@ pub struct Offer {
 #[derive(Clone, Copy, Debug)]
 pub struct ResumePin {
     pub peer: Fingerprint,
-    observed: Instant,
+    observed: Option<Tick>,
     idle_when_observed: Duration,
 }
 
 impl ResumePin {
-    // WHY: idle time is kept beside the Instant, not subtracted from it, because the result can precede the monotonic clock's origin just after a reboot.
     pub fn from_stored(peer: Fingerprint, idle: Duration) -> Self {
         Self {
             peer,
-            observed: Instant::now(),
+            observed: Tick::now(),
             idle_when_observed: idle,
         }
     }
 
     pub fn idle(&self) -> Option<Duration> {
-        Instant::now()
-            .checked_duration_since(self.observed)?
+        self.observed?
+            .elapsed()?
             .checked_add(self.idle_when_observed)
     }
 }
@@ -83,15 +83,41 @@ impl ResumePin {
 #[derive(Clone)]
 struct LivePin {
     peer: Fingerprint,
-    activity: Arc<SyncMutex<Instant>>,
+    activity: Arc<SyncMutex<Option<Tick>>>,
+    latest: Arc<SyncMutex<Latest>>,
     approval_session_claimed: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Latest {
+    channel: Arc<()>,
+    held: bool,
+}
+
+// WHY: from the ready signal until the permit, the orchestrator may have recorded proceed on this connection. A newer connection would start from the beginning and strand that record, so none is accepted meanwhile.
+pub(crate) struct Held(Arc<SyncMutex<Latest>>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .held = false;
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Stick {
+    pub(crate) setup_id: String,
+    pub(crate) approval_keys_digest: [u8; 32],
 }
 
 impl LivePin {
     fn new(peer: Fingerprint) -> Self {
         Self {
             peer,
-            activity: Arc::new(SyncMutex::new(Instant::now())),
+            activity: Arc::new(SyncMutex::new(Tick::now())),
+            latest: Arc::default(),
             approval_session_claimed: Arc::default(),
         }
     }
@@ -100,7 +126,29 @@ impl LivePin {
         *self
             .activity
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
+            .unwrap_or_else(|error| error.into_inner()) = Tick::now();
+    }
+
+    fn latest(&self) -> std::sync::MutexGuard<'_, Latest> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn replaceable(&self) -> Result<(), PairingError> {
+        if self.latest().held {
+            return Err(PairingError::Busy);
+        }
+        Ok(())
+    }
+
+    fn replace(&self) -> Result<Arc<()>, PairingError> {
+        let mut latest = self.latest();
+        if latest.held {
+            return Err(PairingError::Busy);
+        }
+        latest.channel = Arc::new(());
+        Ok(latest.channel.clone())
     }
 
     fn snapshot(&self) -> ResumePin {
@@ -119,6 +167,7 @@ pub struct Paired<S> {
     stream: TlsStream<S>,
     pin: LivePin,
     pub(crate) box_certificate: Option<Fingerprint>,
+    pub(crate) stick: Option<Stick>,
     pub(crate) channel: Arc<()>,
     pub(crate) abandoned: bool,
 }
@@ -136,6 +185,7 @@ impl<S> Paired<S> {
             stream,
             pin: LivePin::new(peer),
             box_certificate: None,
+            stick: None,
             channel: Arc::new(()),
             abandoned: false,
         }
@@ -143,6 +193,19 @@ impl<S> Paired<S> {
 
     pub fn pin(&self) -> ResumePin {
         self.pin.snapshot()
+    }
+
+    pub(crate) fn is_latest(&self) -> bool {
+        Arc::ptr_eq(&self.pin.latest().channel, &self.channel)
+    }
+
+    pub(crate) fn hold(&self) -> Option<Held> {
+        let mut latest = self.pin.latest();
+        if latest.held || !Arc::ptr_eq(&latest.channel, &self.channel) {
+            return None;
+        }
+        latest.held = true;
+        Some(Held(self.pin.latest.clone()))
     }
 
     pub(crate) fn claim_approval_session(&self) -> bool {
@@ -188,6 +251,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Paired<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.abandoned {
+            return Poll::Ready(Err(abandoned()));
+        }
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
@@ -199,6 +265,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Paired<S> {
 pub struct BoxPairing {
     identity: Identity,
     offer: Zeroizing<[u8; OFFER_BYTES]>,
+    stick: Stick,
     pins: Vec<Fingerprint>,
     connections: Semaphore,
     paired: Mutex<Option<LivePin>>,
@@ -210,6 +277,7 @@ impl BoxPairing {
         setup_id: &str,
         token: &StickToken,
         pins: Vec<Fingerprint>,
+        approval_keys_digest: [u8; 32],
     ) -> Result<Self, PairingError> {
         if !(1..=2).contains(&pins.len()) || !is_setup_id(setup_id.as_bytes()) {
             return Err(PairingError::Protocol);
@@ -220,6 +288,10 @@ impl BoxPairing {
         Ok(Self {
             identity,
             offer,
+            stick: Stick {
+                setup_id: setup_id.to_owned(),
+                approval_keys_digest,
+            },
             pins,
             connections: Semaphore::new(MAX_CONNECTIONS),
             paired: Mutex::new(None),
@@ -249,6 +321,7 @@ impl BoxPairing {
             if paired.as_ref().is_some_and(|pin| pin.peer != peer) {
                 return Err(PairingError::Protocol);
             }
+            paired.as_ref().map_or(Ok(()), LivePin::replaceable)?;
             match (parse_request(request)?, paired.as_ref()) {
                 (Request::Resume, Some(pin)) => {
                     check_idle(pin.snapshot())?;
@@ -259,22 +332,26 @@ impl BoxPairing {
                     return Err(PairingError::Refused);
                 }
                 // WHY: a paired box offers its token again to the orchestrator it is pinned to, because that orchestrator may have lost the connection before it heard the outcome.
-                (Request::Pair, _) => {
+                (Request::Pair, existing) => {
+                    let in_time = || existing.map_or(Ok(()), |pin| check_idle(pin.snapshot()));
+                    in_time()?;
                     send(&mut stream, self.offer.as_ref()).await?;
                     match read::<1, _>(&mut stream).await? {
-                        [ACCEPTED] => {}
+                        [ACCEPTED] => in_time()?,
                         [REFUSED] => return Err(PairingError::Refused),
                         _ => return Err(PairingError::Protocol),
                     }
                 }
             }
             let pin = paired.get_or_insert_with(|| LivePin::new(peer)).clone();
+            let channel = pin.replace()?;
             pin.record_activity();
             Ok(Paired {
                 stream,
                 pin,
                 box_certificate: Some(self.identity.fingerprint()),
-                channel: Arc::new(()),
+                stick: Some(self.stick.clone()),
+                channel,
                 abandoned: false,
             })
         })

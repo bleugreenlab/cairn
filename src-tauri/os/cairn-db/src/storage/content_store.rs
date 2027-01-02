@@ -194,6 +194,7 @@ mod tests {
         const NOT_INLINE_REFERENCES: &[&str] = &[
             "archival_blobs.hash",
             "attachment_objects.hash",
+            "box_setups.approval_keys_digest",
             "bucket_blobs.sha256",
             "bucket_objects.sha256",
             "bucket_projection_pins.sha256",

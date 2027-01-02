@@ -81,6 +81,8 @@ pub struct BoxSetup {
     pub box_challenge_for: Option<ChallengeFor>,
     pub removal_asked_boot_ms: Option<i64>,
     pub approval_accepted: bool,
+    pub approval_keys_digest: [u8; 32],
+    pub closed_from: Option<SetupState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -92,7 +94,12 @@ pub struct DoesNotFit {
 }
 
 impl BoxSetup {
-    pub fn new(stick_id: String, now_ms: i64, expires_at_ms: i64) -> Self {
+    pub fn new(
+        stick_id: String,
+        now_ms: i64,
+        expires_at_ms: i64,
+        approval_keys_digest: [u8; 32],
+    ) -> Self {
         let mut bytes = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
         Self {
@@ -118,6 +125,8 @@ impl BoxSetup {
             box_challenge_for: None,
             removal_asked_boot_ms: None,
             approval_accepted: false,
+            approval_keys_digest,
+            closed_from: None,
         }
     }
 
@@ -140,6 +149,7 @@ impl BoxSetup {
     }
 
     pub fn close(&mut self, reason: ClosedReason) {
+        self.closed_from = Some(self.state);
         self.state = SetupState::Closed;
         self.closed_reason = Some(reason);
     }
@@ -148,7 +158,8 @@ impl BoxSetup {
 const COLUMNS: &str = "id,revision,state,closed_reason,box_pin,stick_id,other_box_tried,\
      removal_asked_at_ms,removal_seen_at_ms,act_json,ceremony_id,executor_id,\
      replaces_executor_id,removal_json,connected_at_ms,connection,created_at_ms,\
-     expires_at_ms,box_challenge,box_challenge_for,removal_asked_boot_ms,approval_accepted";
+     expires_at_ms,box_challenge,box_challenge_for,removal_asked_boot_ms,approval_accepted,\
+     approval_keys_digest,closed_from";
 
 fn unreadable() -> DbError {
     DbError::internal("unreadable box setup")
@@ -202,6 +213,11 @@ fn setup(row: &Row) -> DbResult<BoxSetup> {
             .transpose()?,
         removal_asked_boot_ms: row.opt_i64(20)?,
         approval_accepted: row.i64(21)? != 0,
+        approval_keys_digest: bytes(&row.text(22)?)?,
+        closed_from: row
+            .opt_text(23)?
+            .map(|state| SetupState::parse(&state))
+            .transpose()?,
     })
 }
 
@@ -244,6 +260,10 @@ fn values(setup: &BoxSetup) -> DbResult<Vec<Value>> {
             .map_or(Value::Null, |kind| Value::Text(kind.as_str().into())),
         integer(setup.removal_asked_boot_ms),
         Value::Integer(i64::from(setup.approval_accepted)),
+        Value::Text(lower_hex(&setup.approval_keys_digest)),
+        setup
+            .closed_from
+            .map_or(Value::Null, |state| Value::Text(state.as_str().into())),
     ])
 }
 
@@ -255,7 +275,7 @@ pub async fn insert(db: &LocalDb, new: &BoxSetup) -> DbResult<()> {
             conn.execute(
                 &format!(
                     "INSERT INTO box_setups({COLUMNS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,\
-                     ?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"
+                     ?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"
                 ),
                 values,
             )
@@ -287,8 +307,9 @@ async fn advance_conn(conn: &TrackedConnection, values: Vec<Value>) -> DbResult<
              other_box_tried=?7,removal_asked_at_ms=?8,removal_seen_at_ms=?9,act_json=?10,\
              ceremony_id=?11,executor_id=?12,replaces_executor_id=?13,removal_json=?14,\
              connected_at_ms=?15,connection=?16,expires_at_ms=?18,box_challenge=?19,\
-             box_challenge_for=?20,removal_asked_boot_ms=?21,approval_accepted=?22 \
-             WHERE id=?1 AND revision=?2-1 AND state<>'closed' AND stick_id=?6 AND created_at_ms=?17",
+             box_challenge_for=?20,removal_asked_boot_ms=?21,approval_accepted=?22,closed_from=?24 \
+             WHERE id=?1 AND revision=?2-1 AND state<>'closed' AND stick_id=?6 AND created_at_ms=?17 \
+             AND approval_keys_digest=?23",
             values,
         )
         .await?;
@@ -303,7 +324,7 @@ pub async fn close(db: &LocalDb, id: &str, revision: u64, reason: ClosedReason) 
         Box::pin(async move {
             let changed = conn
                 .execute(
-                    "UPDATE box_setups SET state='closed',closed_reason=?3 \
+                    "UPDATE box_setups SET closed_from=state,state='closed',closed_reason=?3 \
                      WHERE id=?1 AND revision=?2 AND state<>'closed'",
                     vec![
                         Value::Text(id),
@@ -362,7 +383,7 @@ mod tests {
     #[tokio::test]
     async fn applying_one_change_twice_changes_nothing_the_second_time() {
         let db = migrated_test_db("box-setups-advance").await;
-        let first = BoxSetup::new("stick".into(), 1000, 9000);
+        let first = BoxSetup::new("stick".into(), 1000, 9000, [7; 32]);
         insert(&db, &first).await.unwrap();
         assert_eq!(get(&db, &first.id).await.unwrap(), Some(first.clone()));
 
@@ -381,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_setup_stays_closed() {
         let db = migrated_test_db("box-setups-closed").await;
-        let first = BoxSetup::new("stick".into(), 1000, 9000);
+        let first = BoxSetup::new("stick".into(), 1000, 9000, [7; 32]);
         insert(&db, &first).await.unwrap();
         assert!(advance(&db, &paired(&first)).await.unwrap());
         let stored = get(&db, &first.id).await.unwrap().unwrap();
@@ -407,13 +428,14 @@ mod tests {
         assert!(open(&db).await.unwrap().is_empty());
         let closed = get(&db, &first.id).await.unwrap().unwrap();
         assert_eq!(closed.closed_reason, Some(ClosedReason::Cancelled));
+        assert_eq!(closed.closed_from, Some(SetupState::Paired));
     }
 
     #[tokio::test]
     async fn a_row_cannot_claim_an_approval_or_pairing_it_does_not_name() {
         let db = migrated_test_db("box-setups-shape").await;
         for state in [SetupState::Paired, SetupState::Approved, SetupState::Closed] {
-            let mut wrong = BoxSetup::new("stick".into(), 1000, 9000);
+            let mut wrong = BoxSetup::new("stick".into(), 1000, 9000, [7; 32]);
             wrong.state = state;
             if state == SetupState::Approved {
                 wrong.box_pin = Some([1; 32]);
@@ -438,7 +460,7 @@ mod tests {
             for letter in ["x", "\u{e9}", "\u{1f600}"] {
                 for (length, fits) in [(min - 1, false), (min, true), (max, true), (max + 1, false)]
                 {
-                    let mut row = BoxSetup::new("stick".into(), 1000, 9000);
+                    let mut row = BoxSetup::new("stick".into(), 1000, 9000, [7; 32]);
                     row.replaces_executor_id = Some("old".into());
                     row.removal_json = Some("{}".into());
                     *field(&mut row) = Some(letter.repeat(length));
@@ -450,7 +472,7 @@ mod tests {
                     }
                 }
             }
-            let mut row = BoxSetup::new("stick".into(), 1000, 9000);
+            let mut row = BoxSetup::new("stick".into(), 1000, 9000, [7; 32]);
             for with_zero in ["\0", "\0abc", "abc\0"] {
                 *field(&mut row) = Some(with_zero.into());
                 assert!(row.check().is_err());

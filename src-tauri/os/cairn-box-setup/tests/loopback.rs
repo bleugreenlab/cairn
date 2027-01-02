@@ -34,7 +34,8 @@ fn endpoint() {
     runtime.block_on(async move {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let token = StickToken::generate().unwrap();
-        let endpoint = BoxPairing::new(identity(generated()), SETUP, &token, vec![pin]).unwrap();
+        let endpoint =
+            BoxPairing::new(identity(generated()), SETUP, &token, vec![pin], [0; 32]).unwrap();
         // WHY: This executable and its stdout pipe are a test-only fixture; a real token only ever travels on a stick.
         let port = listener.local_addr().unwrap().port();
         println!("{ENDPOINT_MARKER}{port} {}", hex::encode(token.as_bytes()));

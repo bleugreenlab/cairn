@@ -2,6 +2,8 @@ use tokio::io::{duplex, DuplexStream};
 
 use super::*;
 use crate::approval::{ApprovalError, ApprovalSession};
+use crate::approval_keys::tests::security_key;
+use crate::wire::PinnedKey;
 
 pub(crate) const SETUP: &str = "bxs_0123456789abcdef0123456789abcdef";
 pub(crate) const TOKEN: [u8; 32] = [0xA7; 32];
@@ -14,14 +16,32 @@ pub(crate) fn identity() -> Identity {
     )
 }
 
-pub(crate) fn stick_box(orchestrator: &Identity) -> BoxPairing {
+pub(crate) fn stick_box_for(
+    orchestrator: &Identity,
+    installation_id: &str,
+    keys: &[PinnedKey],
+) -> BoxPairing {
     BoxPairing::new(
         identity(),
         SETUP,
         &StickToken::new(TOKEN),
         vec![orchestrator.fingerprint()],
+        crate::approval_keys_digest(installation_id, keys).unwrap(),
     )
     .unwrap()
+}
+
+pub(crate) fn stick_box(orchestrator: &Identity) -> BoxPairing {
+    stick_box_for(
+        orchestrator,
+        "installation",
+        &[security_key(1), security_key(2)],
+    )
+}
+
+fn leave_idle(paired: &Paired<DuplexStream>) {
+    let mut activity = paired.pin.activity.lock().unwrap();
+    *activity = activity.map(|tick| tick.shifted(-(RESUME_IDLE.as_millis() as i64)));
 }
 
 async fn admit(offer: Offer) -> Result<Offer, PairingError> {
@@ -143,7 +163,8 @@ async fn a_connection_lost_after_pairing_still_opens_one_approval_session() {
     let pin = paired.unwrap().0.pin();
     let lost = accepted.unwrap();
     let open = |paired: &Paired<DuplexStream>| {
-        ApprovalSession::from_pairing(paired, "installation".into(), SETUP.into(), Vec::new())
+        let keys = vec![security_key(1), security_key(2)];
+        ApprovalSession::from_pairing(paired, "installation".into(), SETUP.into(), keys)
     };
     let (left, right) = duplex(4096);
     let (client, resumed) = tokio::join!(resume(left, &orchestrator, pin), endpoint.accept(right));
@@ -153,6 +174,34 @@ async fn a_connection_lost_after_pairing_still_opens_one_approval_session() {
     for connection in [&resumed, &lost] {
         assert!(matches!(open(connection), Err(ApprovalError::KeysFixed)));
     }
+}
+
+#[tokio::test]
+async fn a_box_takes_only_the_setup_and_approval_keys_its_stick_names() {
+    let orchestrator = identity();
+    let endpoint = stick_box(&orchestrator);
+    let (client, accepted) = pair_with(&orchestrator, &endpoint).await;
+    let _client = client.unwrap();
+    let accepted = accepted.unwrap();
+    let open = |installation: &str, setup: &str, keys: &[u8]| {
+        let keys = keys.iter().copied().map(security_key).collect();
+        ApprovalSession::from_pairing(&accepted, installation.into(), setup.into(), keys)
+    };
+    for keys in [&[][..], &[3], &[1], &[1, 3], &[1, 2, 3], &[1, 2, 2]] {
+        assert!(matches!(
+            open("installation", SETUP, keys),
+            Err(ApprovalError::Keys)
+        ));
+    }
+    assert!(matches!(
+        open("another", SETUP, &[1, 2]),
+        Err(ApprovalError::Keys)
+    ));
+    assert!(matches!(
+        open("installation", "bxs_other", &[1, 2]),
+        Err(ApprovalError::Target)
+    ));
+    assert!(open("installation", SETUP, &[2, 1]).is_ok());
 }
 
 #[tokio::test]
@@ -167,11 +216,30 @@ async fn an_unpaired_or_idle_box_refuses_to_resume() {
 
     let (paired, accepted) = pair_with(&orchestrator, &endpoint).await;
     paired.unwrap();
-    *accepted.unwrap().pin.activity.lock().unwrap() -= RESUME_IDLE;
+    leave_idle(&accepted.unwrap());
     let (left, right) = duplex(4096);
     let (resumed, refused) = tokio::join!(resume(left, &orchestrator, pin), endpoint.accept(right));
     assert!(resumed.is_err());
     assert!(matches!(refused, Err(PairingError::Timeout)));
+}
+
+#[tokio::test]
+async fn an_idle_box_refuses_a_repeated_pair_and_offers_no_token() {
+    let orchestrator = identity();
+    let endpoint = stick_box(&orchestrator);
+    let (paired, accepted) = pair_with(&orchestrator, &endpoint).await;
+    paired.unwrap();
+    leave_idle(&accepted.unwrap());
+    for _ in 0..2 {
+        let (left, right) = duplex(4096);
+        let unasked = |_| async { panic!("an idle box sent its token") };
+        let (paired, accepted) = tokio::join!(
+            pair::<_, (), PairingError, _, _>(left, &orchestrator, unasked),
+            endpoint.accept(right)
+        );
+        assert!(paired.is_err());
+        assert!(matches!(accepted, Err(PairingError::Timeout)));
+    }
 }
 
 #[test]
@@ -193,6 +261,7 @@ async fn a_stick_with_two_pins_pairs_with_either_orchestrator_and_then_only_that
             SETUP,
             &StickToken::new(TOKEN),
             vec![old.fingerprint(), new.fingerprint()],
+            [0; 32],
         )
         .unwrap();
         let (paired, accepted) = pair_with(&identity(), &endpoint).await;
@@ -311,6 +380,11 @@ fn resume_rejects_idle_and_future_pins() {
     assert!(check_idle(stored(RESUME_IDLE)).is_err());
     assert!(check_idle(stored(Duration::MAX)).is_err());
     let mut future = stored(Duration::ZERO);
-    future.observed += RESUME_IDLE;
+    future.observed = future
+        .observed
+        .map(|tick| tick.shifted(RESUME_IDLE.as_millis() as i64));
     assert!(check_idle(future).is_err());
+    let mut no_clock = stored(Duration::ZERO);
+    no_clock.observed = None;
+    assert!(check_idle(no_clock).is_err());
 }

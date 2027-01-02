@@ -228,7 +228,7 @@ fn a_file_with_a_reused_inode_and_another_birth_time_is_discarded() {
 }
 
 #[test]
-fn a_host_restart_ends_unpaired_setups_and_their_tokens_only() {
+fn a_host_restart_ends_every_setup_and_deletes_its_token() {
     let f = Fixture::new();
     open(&f.reopen(), "waiting");
     open(&f.reopen(), "installing");
@@ -237,24 +237,40 @@ fn a_host_restart_ends_unpaired_setups_and_their_tokens_only() {
 
     assert_eq!(found(&f.reopen()), Found::HostRestarted);
     assert_eq!(found(&f.reopen()), Found::Intact);
-    assert_eq!(ended(&f.reopen(), "waiting"), Some(Ended::HostRestarted));
-    assert_eq!(ended(&f.reopen(), "installing"), None);
-    assert!(!holds_token(&f.reopen(), "waiting"));
-    assert!(holds_token(&f.reopen(), "installing"));
-    let (paired, revision) = f
-        .reopen()
+    for (id, revision) in [("waiting", 1), ("installing", 2)] {
+        assert_eq!(ended(&f.reopen(), id), Some(Ended::HostRestarted));
+        assert!(!holds_token(&f.reopen(), id));
+        assert_eq!(
+            f.reopen()
+                .transact(|tx| tx.advance(id, revision, "late".into(), |_| Ok(()))),
+            Err(CustodyError::NotOpen)
+        );
+        assert_eq!(
+            f.reopen().transact(|tx| tx.record_activity(id, revision)),
+            Err(CustodyError::NotOpen)
+        );
+    }
+}
+
+#[test]
+fn a_last_step_still_waiting_for_the_database_outlives_a_host_restart() {
+    let f = Fixture::new();
+    open(&f.reopen(), "a");
+    f.reopen()
         .transact(|tx| {
-            let setup = tx.get("installing").unwrap();
-            Ok((setup.paired, setup.revision()))
+            tx.advance("a", 1, "joined".into(), |setup| {
+                setup.token = None;
+                Ok(())
+            })
         })
         .unwrap();
-    assert!(paired);
-    assert_eq!(revision, 2);
-    assert_eq!(
-        f.reopen()
-            .transact(|tx| tx.advance("waiting", 1, "late".into(), |_| Ok(()))),
-        Err(CustodyError::NotOpen)
-    );
+    f.machine.restart();
+    assert_eq!(ended(&f.reopen(), "a"), None);
+    let change = f
+        .reopen()
+        .transact(|tx| Ok(tx.get("a").unwrap().change.clone()))
+        .unwrap();
+    assert_eq!(change, "joined");
 }
 
 #[test]
@@ -281,30 +297,30 @@ fn expiry_holds_when_the_clock_goes_back_before_anything_reads_the_file() {
 }
 
 #[test]
-fn idle_time_is_kept_across_a_restart_and_a_clock_set_back() {
+fn a_paired_setup_ends_at_the_idle_limit_even_with_the_clock_set_back() {
     const MINUTE: i64 = 60_000;
     let f = Fixture::new();
     let idle = || {
-        let custody = f.reopen();
-        let held = custody.transact(|tx| Ok(tx.get("a").cloned())).unwrap();
-        custody.now().unwrap().since(held.unwrap().active())
+        f.reopen()
+            .transact(|tx| Ok(tx.now().since(tx.get("a").unwrap().active())))
+            .unwrap()
     };
+    open(&f.reopen(), "waiting");
     open(&f.reopen(), "a");
     pair(&f.reopen(), "a", 1);
     f.machine.advance(30 * MINUTE);
     assert_eq!(idle(), Some(30 * MINUTE));
     f.machine.advance(-29 * MINUTE);
     assert_eq!(idle(), Some(30 * MINUTE));
-    f.machine.advance(29 * MINUTE);
-
-    f.machine.restart();
-    f.machine.advance(5 * MINUTE);
-    assert_eq!(idle(), Some(35 * MINUTE));
-    f.machine.advance(10 * MINUTE);
-    f.machine.advance(-9 * MINUTE);
-    assert_eq!(idle(), Some(45 * MINUTE));
-    f.machine.advance(-60 * MINUTE);
-    assert_eq!(idle(), None);
+    f.machine.advance(90 * MINUTE - 1);
+    assert_eq!(ended(&f.reopen(), "a"), None);
+    f.machine.advance(1);
+    assert_eq!(
+        f.reopen().transact(|tx| tx.record_activity("a", 2)),
+        Err(CustodyError::NotOpen)
+    );
+    assert_eq!(ended(&f.reopen(), "a"), Some(Ended::Idle));
+    assert_eq!(ended(&f.reopen(), "waiting"), None);
 }
 
 #[test]
@@ -513,7 +529,7 @@ fn a_late_or_failed_change_leaves_newer_state_alone() {
 }
 
 #[test]
-fn activity_never_moves_back_and_needs_the_current_revision() {
+fn activity_needs_the_current_revision_and_a_clock_behind_it_ends_the_setup() {
     let f = Fixture::new();
     open(&f.reopen(), "a");
     pair(&f.reopen(), "a", 1);
@@ -530,8 +546,8 @@ fn activity_never_moves_back_and_needs_the_current_revision() {
     record(2).unwrap();
     assert_eq!(active(), START + 10);
     f.machine.advance(-5);
-    record(2).unwrap();
-    assert_eq!(active(), START + 10);
+    assert_eq!(record(2), Err(CustodyError::NotOpen));
+    assert_eq!(ended(&f.reopen(), "a"), Some(Ended::ClockWentBack));
 }
 
 #[test]

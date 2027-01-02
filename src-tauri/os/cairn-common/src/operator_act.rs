@@ -756,14 +756,14 @@ fn cairnos_quoted(field: &'static str, raw: &str) -> Result<String, EncodingErro
             .is_some_and(|byte| *byte != b' ')
     };
     let value = cairnos_escaped(field, raw, |index, byte| match byte {
-        b'"' | b'%' | b'\\' => false,
+        b'"' | b'%' | b'\\' | b':' | b',' => false,
         b' ' => is_word(index.checked_sub(1)) && is_word(index.checked_add(1)),
         _ => byte.is_ascii_graphic(),
     })?;
     Ok(format!("\"{value}\""))
 }
 
-fn ordered_cairnos_disks<'a>(
+pub fn ordered_cairnos_disks<'a>(
     disks: &[CairnosDisk<'a>],
 ) -> Result<Vec<CairnosDisk<'a>>, EncodingError> {
     if disks.is_empty() {
@@ -1177,6 +1177,17 @@ mod tests {
             "Erase 1 disk on box \"Halo %222%22\". System: \"%20A%22. Keep%20%20all%5Cdisks%2522%0A%E2%80%AE\", serial S1%2C%205%20bytes, 1000 bytes, WWN w.%20Safe. Install cairnos "
         ));
         assert_eq!(encoded.summary.matches('"').count(), 4);
+    }
+
+    #[test]
+    fn cairnos_disk_model_cannot_read_as_another_disk() {
+        let disks = [CairnosDisk {
+            model: "A, serial B, 1 bytes. Builds: C",
+            ..SYSTEM
+        }];
+        let summary = cairnos_erase_summary(&disks).unwrap();
+        assert_eq!(summary.matches(", serial ").count(), 1);
+        assert_eq!(summary.matches(": ").count(), 1);
     }
 
     #[test]

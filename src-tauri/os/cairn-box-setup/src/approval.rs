@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cairn_common::{
     mac_key, mac_key_verification,
@@ -7,12 +7,12 @@ use cairn_common::{
         self, Audience, CairnosBox, CairnosJoin, CairnosPairing, Challenge, EncodedAct,
     },
     remote_approval::{self, Shown},
-    security_key::{self, PublicKey},
-    security_key_verification,
+    security_key, security_key_verification,
 };
 
-use crate::wire::Sequence;
-use crate::{Fingerprint, Paired};
+use crate::clock::Tick;
+use crate::wire::{FromBox, PinnedKey, Sequence};
+use crate::{approval_keys_digest, Fingerprint, Paired};
 
 pub const APPROVAL_LIFETIME: Duration = Duration::from_secs(600);
 
@@ -22,6 +22,12 @@ pub enum ApprovalError {
     Target,
     #[error("The approval keys for this pairing are already fixed")]
     KeysFixed,
+    #[error("The approval keys are not the ones this setup stick was made with. Make a new setup stick in Cairn")]
+    Keys,
+    #[error("A later connection from the orchestrator replaced this one")]
+    ConnectionReplaced,
+    #[error("This box cannot tell how long it has been running, so it cannot limit how long an approval lasts")]
+    Clock,
     #[error("The approval challenge expired, was already used or does not match")]
     Challenge,
     #[error("Could not generate an approval challenge")]
@@ -32,18 +38,6 @@ pub enum ApprovalError {
     Signature,
     #[error(transparent)]
     Encoding(#[from] operator_act::EncodingError),
-}
-
-pub enum ApprovalKey {
-    Mac {
-        key_id: String,
-        p256: PublicKey,
-        mldsa65: Vec<u8>,
-    },
-    SecurityKey {
-        credential_id: Vec<u8>,
-        key: PublicKey,
-    },
 }
 
 pub enum OperatorSignature<'a> {
@@ -85,7 +79,13 @@ struct BoxChallenge {
     purpose: ChallengePurpose,
     channel: Arc<()>,
     bytes: [u8; 32],
-    issued: Instant,
+    issued: Tick,
+}
+
+pub(crate) fn time_left(issued: Tick) -> Duration {
+    issued.elapsed().map_or(Duration::ZERO, |elapsed| {
+        APPROVAL_LIFETIME.saturating_sub(elapsed)
+    })
 }
 
 pub struct ApprovalSession {
@@ -93,9 +93,10 @@ pub struct ApprovalSession {
     setup_id: String,
     box_certificate: Fingerprint,
     orchestrator: Fingerprint,
-    keys: Vec<ApprovalKey>,
+    keys: Vec<PinnedKey>,
     challenge: Option<BoxChallenge>,
     pub(crate) authorized: Option<Authorized>,
+    pub(crate) no_permit: bool,
 }
 
 impl ApprovalSession {
@@ -108,13 +109,21 @@ impl ApprovalSession {
         }
     }
 
+    // WHY: every argument comes from whoever holds the orchestrator's certificate key, so each is checked against the stick before the keys are fixed.
     pub fn from_pairing<S>(
         paired: &Paired<S>,
         installation_id: String,
         setup_id: String,
-        keys: Vec<ApprovalKey>,
+        keys: Vec<PinnedKey>,
     ) -> Result<Self, ApprovalError> {
         let box_certificate = paired.box_certificate.ok_or(ApprovalError::Target)?;
+        let stick = paired.stick.as_ref().ok_or(ApprovalError::Target)?;
+        if setup_id != stick.setup_id {
+            return Err(ApprovalError::Target);
+        }
+        if approval_keys_digest(&installation_id, &keys) != Ok(stick.approval_keys_digest) {
+            return Err(ApprovalError::Keys);
+        }
         if !paired.claim_approval_session() {
             return Err(ApprovalError::KeysFixed);
         }
@@ -126,7 +135,13 @@ impl ApprovalSession {
             keys,
             challenge: None,
             authorized: None,
+            no_permit: false,
         })
+    }
+
+    // WHY: the orchestrator may have recorded proceed for a box that never received it, and only the box knows. It sends this before anything else, and again on every connection until it asks for a new approval, because it cannot know whether it arrived.
+    pub fn unerased_report(&self) -> Option<FromBox> {
+        self.no_permit.then_some(FromBox::NothingErased {})
     }
 
     pub fn issue_join_challenge<S>(
@@ -143,6 +158,9 @@ impl ApprovalSession {
         {
             return Err(ApprovalError::Target);
         }
+        if !paired.is_latest() {
+            return Err(ApprovalError::ConnectionReplaced);
+        }
         Ok(())
     }
 
@@ -151,14 +169,16 @@ impl ApprovalSession {
         channel: &Arc<()>,
         purpose: ChallengePurpose,
     ) -> Result<[u8; 32], ApprovalError> {
+        let issued = Tick::now().ok_or(ApprovalError::Clock)?;
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| ApprovalError::Random)?;
         self.authorized = None;
+        self.no_permit = false;
         self.challenge = Some(BoxChallenge {
             purpose,
             channel: Arc::clone(channel),
             bytes,
-            issued: Instant::now(),
+            issued,
         });
         Ok(bytes)
     }
@@ -200,21 +220,28 @@ impl ApprovalSession {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn leave_challenge(&mut self, left: Duration) {
+        let challenge = self.challenge.as_mut().unwrap();
+        let used = APPROVAL_LIFETIME - left;
+        challenge.issued = challenge.issued.shifted(-(used.as_millis() as i64));
+    }
+
     pub(crate) fn consume_challenge(
         &mut self,
         channel: &Arc<()>,
         expected: &[u8; 32],
         purpose: ChallengePurpose,
-    ) -> Result<Instant, ApprovalError> {
+    ) -> Result<Tick, ApprovalError> {
         let challenge = self.challenge.take().ok_or(ApprovalError::Challenge)?;
         if &challenge.bytes != expected
             || !Arc::ptr_eq(&challenge.channel, channel)
             || challenge.purpose != purpose
-            || challenge.issued.elapsed() >= APPROVAL_LIFETIME
+            || time_left(challenge.issued).is_zero()
         {
             return Err(ApprovalError::Challenge);
         }
-        Ok(challenge.issued + APPROVAL_LIFETIME)
+        Ok(challenge.issued)
     }
 
     pub(crate) fn verify(
@@ -245,7 +272,7 @@ impl ApprovalSession {
         let matches = self.keys.iter().any(|key| match (&signature, key) {
             (
                 OperatorSignature::Mac { key_id, signatures },
-                ApprovalKey::Mac {
+                PinnedKey::Mac {
                     key_id: enrolled,
                     p256,
                     mldsa65,
@@ -264,7 +291,7 @@ impl ApprovalSession {
             .is_ok(),
             (
                 OperatorSignature::SecurityKey(assertion),
-                ApprovalKey::SecurityKey { credential_id, key },
+                PinnedKey::SecurityKey { credential_id, key },
             ) => security_key_verification::verify(
                 credential_id,
                 key,
@@ -297,6 +324,7 @@ mod tests {
             keys: Vec::new(),
             challenge: None,
             authorized: None,
+            no_permit: false,
         };
         let original = Arc::new(());
         let resumed = Arc::new(());
@@ -310,7 +338,10 @@ mod tests {
         let expired = state
             .issue_challenge(&original, ChallengePurpose::Join)
             .unwrap();
-        state.challenge.as_mut().unwrap().issued -= APPROVAL_LIFETIME;
+        let challenge = state.challenge.as_mut().unwrap();
+        challenge.issued = challenge
+            .issued
+            .shifted(-(APPROVAL_LIFETIME.as_millis() as i64));
         assert!(matches!(
             state.consume_challenge(&original, &expired, ChallengePurpose::Join),
             Err(ApprovalError::Challenge)

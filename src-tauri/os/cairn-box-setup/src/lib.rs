@@ -1,5 +1,7 @@
 pub mod act;
 pub mod approval;
+mod approval_keys;
+mod clock;
 pub mod erase;
 pub mod image;
 mod label;
@@ -7,6 +9,7 @@ mod pairing;
 mod tls;
 pub mod wire;
 
+pub use approval_keys::{approval_keys_digest, ApprovalKeysRefused};
 pub use label::box_label;
 
 pub use pairing::{

@@ -23,7 +23,6 @@ pub struct RemovalRequest {
 pub struct BoxAdmission {
     pub act: SetupAct,
     pub ceremony_id: String,
-    pub executor_id: String,
     pub expected_device_id: Option<String>,
     pub platform: RemotePlatform,
     pub lifetime: Duration,
@@ -38,7 +37,7 @@ pub struct AdmittedBox {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AdmissionRefused {
-    #[error("No spent approval on this installation covers this box setup")]
+    #[error("No approval spent on this installation in the last day covers this box setup")]
     NotApproved,
     #[error("The approval and the request disagree about replacing a machine")]
     RemovalNotApproved,
@@ -71,13 +70,6 @@ fn unavailable(error: impl ToString) -> AdmissionRefused {
 
 static ADMISSIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub fn new_box_executor_id(box_name: &str) -> String {
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let name = safe_executor_id(box_name);
-    let name = if name.is_empty() { "box" } else { &name };
-    format!("{name}-{}", &suffix[..12])
-}
-
 fn box_config(
     admission: &BoxAdmission,
     approved: &BoxSetupAttestation,
@@ -101,6 +93,7 @@ fn box_config(
             ));
         }
     }
+    let executor_id = admission.act.executor_id();
     let config = RemoteExecutorConfig {
         host: None,
         ssh_user: None,
@@ -108,11 +101,11 @@ fn box_config(
         binary_path: None,
         cairn_home: None,
         setup_id: Some(approved.setup_id.clone()),
-        executor_id: admission.executor_id.clone(),
         device_id: admission
             .expected_device_id
             .clone()
-            .unwrap_or_else(|| derive_device_id(&admission.executor_id)),
+            .unwrap_or_else(|| derive_device_id(&executor_id)),
+        executor_id,
         display_name: admission.act.target().box_name.clone(),
         project_ids: Vec::new(),
         bootstrapped_at_unix_ms: None,
@@ -268,7 +261,8 @@ pub async fn admit_box(
         (None, None) => None,
         _ => return Err(AdmissionRefused::RemovalNotApproved),
     };
-    let id = admission.executor_id.as_str();
+    let executor_id = admission.act.executor_id();
+    let id = executor_id.as_str();
     if let Some(refusal) = standing(&orch.databases().local, &approved.setup_id, id)
         .await
         .map_err(unavailable)?

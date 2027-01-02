@@ -2,15 +2,17 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use cairn_box_setup::act::SetupAct;
-use cairn_box_setup::{Fingerprint, PairingError, StickToken, RESUME_IDLE};
-use cairn_common::operator_act::{Audience, Challenge, OperatorActType};
-use cairn_common::security_key::RP_ID;
+use cairn_box_setup::erase::{AnswerBy, EraseError};
+use cairn_box_setup::wire::{PinnedKey, ToBox};
+use cairn_box_setup::{
+    approval_keys_digest, ApprovalKeysRefused, Fingerprint, PairingError, StickToken,
+};
+pub use cairn_db::storage::box_setup_approval::APPROVE_COMMAND;
+use cairn_db::storage::box_setup_approval::{approves, usable_approval_keys};
 use cairn_db::storage::box_setups::{
     self, BoxSetup, ChallengeFor, ClosedReason, DoesNotFit, SetupState,
 };
-use cairn_db::storage::security_key_ceremonies::{
-    self as ceremonies, CeremonyContext, CeremonyId, CeremonyState,
-};
+use cairn_db::storage::security_key_ceremonies::{self as ceremonies, CeremonyId};
 use cairn_db::storage::security_keys::SecurityKeyScope;
 use cairn_db::storage::LocalDb;
 use cairn_secret_store::box_setup_custody::{
@@ -18,11 +20,10 @@ use cairn_secret_store::box_setup_custody::{
 };
 
 use crate::grant::{
-    GrantIssuer, GrantRefused, GrantRequest, RemovalOrder, Replacement, Ticket, TICKET_LIFETIME,
+    GrantIssuer, GrantRefused, GrantRequest, RemovalOrder, Ticket, TICKET_LIFETIME,
 };
-use crate::pairing::SessionLink;
+use crate::pairing::{await_new_approval, SessionLink};
 
-pub const APPROVE_COMMAND: &str = "box_setup_approve";
 const STICK_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
 const REMOVAL_WINDOW_MS: i64 = 60 * 1000;
 const MAX_OPEN_SETUPS: usize = 16;
@@ -53,6 +54,14 @@ pub enum HostError {
     OtherBoxTried,
     #[error("The approval does not match this box setup")]
     ApprovalMismatch,
+    #[error("No approval key is set up. Set up a Mac key or a security key before you make a setup stick")]
+    NoApprovalKey,
+    #[error("Your approval keys changed after this setup stick was made, so the box will refuse them; make a new stick")]
+    ApprovalKeysChanged,
+    #[error("The box had stopped waiting before this could be recorded, so nothing was erased; it will ask for approval again when it reconnects")]
+    StoppedWaiting,
+    #[error(transparent)]
+    Erase(#[from] EraseError),
     #[error("This cannot be recorded for the box setup: {0}")]
     DoesNotFit(#[from] DoesNotFit),
     #[error("Erasing may have started, so this setup can no longer be cancelled")]
@@ -93,6 +102,7 @@ pub struct StickSeed {
     pub token: StickToken,
     pub installation_id: String,
     pub orchestrator_pins: Vec<Fingerprint>,
+    pub approval_keys_digest: [u8; 32],
     pub expires_at_ms: i64,
 }
 
@@ -100,7 +110,6 @@ pub struct StickSeed {
 pub struct Approval {
     pub act: SetupAct,
     pub ceremony_id: String,
-    pub executor_id: String,
     pub removal: Option<RemovalOrder>,
 }
 
@@ -108,12 +117,31 @@ pub struct Approval {
 pub struct Status {
     pub state: SetupState,
     pub closed_reason: Option<ClosedReason>,
+    pub closed_from: Option<SetupState>,
     pub another_box_tried_the_stick: bool,
     pub stick_removed_when_asked: bool,
+    pub approval_keys_changed: bool,
     pub expires_at_ms: i64,
 }
 
 impl Status {
+    pub fn after_restart(&self) -> Option<&'static str> {
+        if self.closed_reason != Some(ClosedReason::HostRestarted) {
+            return None;
+        }
+        Some(match self.closed_from? {
+            SetupState::Waiting | SetupState::Paired | SetupState::Approved => {
+                "The machine that runs Cairn restarted, which ends every box setup. Nothing was erased. Make a new stick to start again."
+            }
+            SetupState::Proceeding | SetupState::Installed => {
+                "The machine that runs Cairn restarted, which ends every box setup. The box may already have erased its disks and finished installing. Make a new stick to finish."
+            }
+            SetupState::Ticketed | SetupState::Joined | SetupState::Closed => {
+                "The machine that runs Cairn restarted, which ends every box setup. The box can still join if it already has its ticket, which lasts an hour. If it does not join, make a new stick."
+            }
+        })
+    }
+
     pub fn warning(&self) -> Option<&'static str> {
         if !self.another_box_tried_the_stick {
             return None;
@@ -255,17 +283,7 @@ impl Host {
         row: &BoxSetup,
         reason: ClosedReason,
     ) -> Result<HostError, HostError> {
-        self.close_if(row, |_| true, reason).await
-    }
-
-    async fn close_if(
-        &self,
-        row: &BoxSetup,
-        still: impl FnOnce(&Custody) -> bool + Send + 'static,
-        reason: ClosedReason,
-    ) -> Result<HostError, HostError> {
-        self.change_if(row, still, |next| next.close(reason))
-            .await?;
+        self.change(row, |next| next.close(reason)).await?;
         self.forget(&row.id).await?;
         Ok(HostError::NotOpen(Some(reason)))
     }
@@ -299,7 +317,9 @@ impl Host {
     pub(crate) async fn current_and_idle(&self, id: &str) -> Result<(BoxSetup, u64), HostError> {
         loop {
             let setup = id.to_owned();
-            let held = self.custody(move |tx| Ok(tx.get(&setup).cloned())).await?;
+            let (held, now) = self
+                .custody(move |tx| Ok((tx.get(&setup).cloned(), tx.now())))
+                .await?;
             #[cfg(test)]
             pause(&self.inner.between_reads).await;
             let row = self.stored(id).await?;
@@ -315,53 +335,34 @@ impl Host {
                 Some(held) => match held.ended() {
                     Some(Ended::HostRestarted) => Err(ClosedReason::HostRestarted),
                     Some(Ended::Expired) => Err(ClosedReason::Expired),
+                    Some(Ended::Idle) => Err(ClosedReason::Idle),
                     Some(Ended::ClockWentBack) => Err(ClosedReason::ClockWentBack),
                     None => serde_json::from_str::<BoxSetup>(&held.change)
                         .ok()
                         .filter(|latest| latest.id == row.id && latest.revision == held.revision())
-                        .map(|latest| (latest, held.active()))
+                        .map(|latest| (latest, now.since(held.active())))
                         .ok_or(ClosedReason::RecordMismatch),
                 },
             };
-            let checked = match latest {
-                Err(reason) => Err(reason),
+            let reason = match latest {
+                Err(reason) => reason,
                 Ok((latest, _)) if row.revision.checked_add(1) == revision => {
                     match box_setups::advance(&self.inner.db, &latest).await {
                         Ok(true) => continue,
                         Ok(false) if self.stored(id).await? != row => continue,
-                        Ok(false) => Err(ClosedReason::RecordMismatch),
-                        Err(error) if error.is_constraint() => Err(ClosedReason::ChangeRefused),
+                        Ok(false) => ClosedReason::RecordMismatch,
+                        Err(error) if error.is_constraint() => ClosedReason::ChangeRefused,
                         Err(error) => return Err(record(error)),
                     }
                 }
-                Ok((latest, active)) if latest == row => Ok(active),
-                Ok(_) => Err(ClosedReason::RecordMismatch),
-            };
-            let active = match checked {
-                Ok(active) => active,
-                Err(reason) => match self.discard(&row, revision, reason).await? {
-                    Some(closed) => return Err(closed),
-                    None => continue,
-                },
-            };
-            let idle = self
-                .now()?
-                .since(active)
-                .and_then(|idle| u64::try_from(idle).ok());
-            let reason = match idle {
-                None => ClosedReason::ClockWentBack,
-                Some(idle)
-                    if row.box_pin.is_some() && u128::from(idle) >= RESUME_IDLE.as_millis() =>
-                {
-                    ClosedReason::Idle
+                Ok((latest, idle)) if latest == row => {
+                    let idle = idle.and_then(|idle| u64::try_from(idle).ok());
+                    return Ok((row, idle.unwrap_or(u64::MAX)));
                 }
-                Some(idle) => return Ok((row, idle)),
+                Ok(_) => ClosedReason::RecordMismatch,
             };
-            let unchanged = move |held: &Custody| held.active() == active;
-            match self.close_if(&row, unchanged, reason).await {
-                Ok(closed) => return Err(closed),
-                Err(HostError::Custody(CustodyError::Stale)) => continue,
-                Err(error) => return Err(error),
+            if let Some(closed) = self.discard(&row, revision, reason).await? {
+                return Err(closed);
             }
         }
     }
@@ -380,12 +381,66 @@ impl Host {
             Err(HostError::NotOpen(_)) => self.stored(id).await?,
             Err(error) => return Err(error),
         };
+        let needs_keys = matches!(
+            row.state,
+            SetupState::Waiting | SetupState::Paired | SetupState::Approved
+        );
         Ok(Status {
             state: row.state,
             closed_reason: row.closed_reason,
+            closed_from: row.closed_from,
+            approval_keys_changed: needs_keys && !self.keys_match(&row).await?,
             another_box_tried_the_stick: row.other_box_tried,
             stick_removed_when_asked: row.removal_seen_at_ms.is_some(),
             expires_at_ms: row.expires_at_ms,
+        })
+    }
+
+    async fn approval_keys(&self) -> Result<Vec<PinnedKey>, HostError> {
+        let now_ms = self.now()?.wall_ms;
+        let usable = usable_approval_keys(&self.inner.db, &self.inner.scope, now_ms)
+            .await
+            .map_err(record)?;
+        let mac = usable.mac_key.map(|key| PinnedKey::Mac {
+            key_id: key.id.as_str().to_owned(),
+            p256: key.p256,
+            mldsa65: key.mldsa65,
+        });
+        Ok(usable
+            .security_keys
+            .into_iter()
+            .map(|key| PinnedKey::SecurityKey {
+                credential_id: key.credential_id,
+                key: key.public_key,
+            })
+            .chain(mac)
+            .collect())
+    }
+
+    fn digest(&self, keys: &[PinnedKey]) -> Result<[u8; 32], ApprovalKeysRefused> {
+        approval_keys_digest(self.inner.scope.installation_id(), keys)
+    }
+
+    async fn keys_match(&self, row: &BoxSetup) -> Result<bool, HostError> {
+        let keys = self.approval_keys().await?;
+        Ok(self.digest(&keys) == Ok(row.approval_keys_digest))
+    }
+
+    pub async fn details(
+        &self,
+        link: &SessionLink,
+        endpoints: Vec<String>,
+    ) -> Result<ToBox, HostError> {
+        let row = self.current_session(link).await?;
+        let approval_keys = self.approval_keys().await?;
+        if self.digest(&approval_keys) != Ok(row.approval_keys_digest) {
+            return Err(HostError::ApprovalKeysChanged);
+        }
+        Ok(ToBox::Details {
+            installation_id: self.inner.scope.installation_id().to_owned(),
+            setup_id: row.id,
+            approval_keys,
+            endpoints,
         })
     }
 
@@ -394,14 +449,14 @@ impl Host {
         row: &BoxSetup,
         edit: impl FnOnce(&mut BoxSetup),
     ) -> Result<BoxSetup, HostError> {
-        self.change_if(row, |_| true, edit).await
+        self.change_if(row, || true, edit).await
     }
 
     // WHY: it runs in its own task, so a caller dropped at a deadline cannot leave the change half made.
     async fn change_if(
         &self,
         row: &BoxSetup,
-        still: impl FnOnce(&Custody) -> bool + Send + 'static,
+        still: impl FnOnce() -> bool + Send + 'static,
         edit: impl FnOnce(&mut BoxSetup),
     ) -> Result<BoxSetup, HostError> {
         let expected = row.revision;
@@ -414,20 +469,34 @@ impl Host {
         let before = row.clone();
         tokio::spawn(async move {
             let (id, paired) = (next.id.clone(), next.box_pin.is_some());
+            let expires_at_ms = next.expires_at_ms;
             let over = matches!(next.state, SetupState::Closed | SetupState::Joined);
-            host.custody(move |tx| {
-                tx.advance(&id, expected, change, |held| {
-                    if !still(held) {
-                        return Err(CustodyError::Stale);
-                    }
-                    held.paired = paired;
-                    if over {
-                        held.token = None;
-                    }
-                    Ok(())
+            let saved = host
+                .custody(move |tx| {
+                    tx.advance(&id, expected, change, |held| {
+                        if !still() {
+                            return Err(CustodyError::Stale);
+                        }
+                        held.paired = paired;
+                        held.expires_at_ms = expires_at_ms;
+                        if over {
+                            held.token = None;
+                        }
+                        Ok(())
+                    })
                 })
-            })
-            .await?;
+                .await;
+            match saved {
+                Ok(_) => {}
+                // WHY: a limit passed between reading the setup and changing it, and reading it again says which.
+                Err(HostError::NotOpen(None)) => {
+                    return Err(match host.current(&next.id).await {
+                        Err(closed) => closed,
+                        Ok(_) => HostError::NotOpen(None),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
             #[cfg(test)]
             pause(&host.inner.between_writes).await;
             let advanced = match box_setups::advance(&host.inner.db, &next).await {
@@ -490,9 +559,15 @@ impl Host {
         if !(1..=2).contains(&orchestrator_pins.len()) {
             return Err(HostError::Pairing(PairingError::Protocol));
         }
+        let digest =
+            self.digest(&self.approval_keys().await?)
+                .map_err(|refused| match refused {
+                    ApprovalKeysRefused::Empty => HostError::NoApprovalKey,
+                    duplicate @ ApprovalKeysRefused::Duplicate => record(duplicate),
+                })?;
         let now = self.now()?.wall_ms;
         let stick_id = CeremonyId::mint().as_str().replace("skc_", "stk_");
-        let setup = BoxSetup::new(stick_id.clone(), now, now + STICK_LIFETIME_MS);
+        let setup = BoxSetup::new(stick_id.clone(), now, now + STICK_LIFETIME_MS, digest);
         let token = StickToken::generate()?;
         self.open(&setup, TokenDigest::new(token.digest())).await?;
         Ok(StickSeed {
@@ -501,6 +576,7 @@ impl Host {
             token,
             installation_id: self.inner.scope.installation_id().to_owned(),
             orchestrator_pins,
+            approval_keys_digest: digest,
             expires_at_ms: setup.expires_at_ms,
         })
     }
@@ -529,7 +605,7 @@ impl Host {
                 .custody(move |tx| tx.record_activity(&row.id, row.revision))
                 .await
             {
-                Err(HostError::Custody(CustodyError::Stale)) => {}
+                Err(HostError::Custody(CustodyError::Stale) | HostError::NotOpen(None)) => {}
                 recorded => return recorded,
             }
         }
@@ -575,7 +651,15 @@ impl Host {
 
     pub async fn stick_removal_reported(&self, link: &SessionLink) -> Result<(), HostError> {
         loop {
-            let row = self.current_session(link).await?;
+            let mut row = self.current_session(link).await?;
+            if row.state == SetupState::Ticketed {
+                // WHY: a ticket being made can still be undone by a refused removal, and then this report must close the setup, so it waits for that answer.
+                let _not_issuing = self.connect(&link.setup_id)?;
+                row = self.current_session(link).await?;
+                if row.state == SetupState::Ticketed {
+                    return Ok(());
+                }
+            }
             if !matches!(row.state, SetupState::Paired | SetupState::Approved) {
                 return Err(HostError::WrongStep(row.state));
             }
@@ -621,42 +705,7 @@ impl Host {
         else {
             return Ok(false);
         };
-        let act_type = if act.is_install() {
-            OperatorActType::CairnosInstall
-        } else {
-            OperatorActType::CairnosJoin
-        };
-        let issued_for_it = ceremony.context
-            == CeremonyContext::OperatorAct {
-                act_type,
-                version: u32::from(cairn_common::operator_act::VERSION),
-                command: APPROVE_COMMAND.into(),
-            };
-        // WHY: the ceremony stores only the act's hash, so its setup, pin and role are checked by encoding this act again under that ceremony's own challenge.
-        let Ok(nonce) = id.as_str().as_bytes()[4..].try_into() else {
-            return Ok(false);
-        };
-        let (Ok(issued_at_ms), Ok(expires_at_ms)) = (
-            u64::try_from(ceremony.created_at_ms),
-            u64::try_from(ceremony.expires_at_ms),
-        ) else {
-            return Ok(false);
-        };
-        let encoded = act.encode(
-            Audience {
-                installation_id: self.inner.scope.installation_id(),
-                rp_id: RP_ID,
-            },
-            Challenge {
-                nonce,
-                issued_at_ms,
-                expires_at_ms,
-            },
-        );
-        Ok(ceremony.state == CeremonyState::Consumed
-            && issued_for_it
-            && self.act_matches(row, act)
-            && encoded.is_ok_and(|act| act.client_data_hash() == ceremony.client_data_hash))
+        Ok(self.act_matches(row, act) && approves(&ceremony, act, self.now()?.wall_ms))
     }
 
     async fn spent_act(&self, row: &BoxSetup) -> Result<(SetupAct, String), HostError> {
@@ -686,6 +735,9 @@ impl Host {
         {
             return Err(HostError::ApprovalMismatch);
         }
+        if !self.keys_match(&row).await? {
+            return Err(HostError::ApprovalKeysChanged);
+        }
         Ok(row)
     }
 
@@ -699,6 +751,7 @@ impl Host {
         {
             return Err(HostError::ApprovalMismatch);
         }
+        let executor_id = approval.act.executor_id();
         let act = serde_json::to_string(&approval.act).map_err(record)?;
         let removal = approval
             .removal
@@ -710,7 +763,7 @@ impl Host {
             next.state = SetupState::Approved;
             next.act_json = Some(act);
             next.ceremony_id = Some(approval.ceremony_id);
-            next.executor_id = Some(approval.executor_id);
+            next.executor_id = Some(executor_id);
             next.replaces_executor_id = replaces;
             next.removal_json = removal;
         })
@@ -718,7 +771,12 @@ impl Host {
         Ok(())
     }
 
-    pub async fn record_proceed(&self, link: &SessionLink) -> Result<(), HostError> {
+    // WHY: the lock on the sealed file can be held for longer than a box waits for its answer. Recording proceed after that would strand the setup, so the limit is checked again under the lock.
+    pub(crate) async fn record_proceed(
+        &self,
+        link: &SessionLink,
+        answer_by: AnswerBy,
+    ) -> Result<(), HostError> {
         let row = self.current_session(link).await?;
         if row.state != SetupState::Approved {
             return Err(HostError::WrongStep(row.state));
@@ -729,11 +787,38 @@ impl Host {
         if !self.spent_act(&row).await?.0.is_install() {
             return Err(HostError::WrongStep(row.state));
         }
-        self.change(&row, |next| {
-            next.state = SetupState::Proceeding;
-        })
-        .await?;
-        Ok(())
+        if !self.keys_match(&row).await? {
+            return Err(HostError::ApprovalKeysChanged);
+        }
+        let recorded = self
+            .change_if(
+                &row,
+                move || !answer_by.passed(),
+                |next| next.state = SetupState::Proceeding,
+            )
+            .await;
+        match recorded {
+            Err(HostError::Custody(CustodyError::Stale)) if answer_by.passed() => {
+                Err(HostError::StoppedWaiting)
+            }
+            recorded => recorded.map(drop),
+        }
+    }
+
+    // WHY: a box accepts no new connection while it may still get a permit, so once it reports this it can never use the proceed that was recorded. Erasing needs a new challenge and a new signature.
+    pub async fn nothing_erased(&self, link: &SessionLink) -> Result<(), HostError> {
+        loop {
+            let row = self.current_session(link).await?;
+            match row.state {
+                SetupState::Proceeding => {}
+                SetupState::Paired => return Ok(()),
+                state => return Err(HostError::WrongStep(state)),
+            }
+            match self.change(&row, await_new_approval).await {
+                Err(HostError::Custody(CustodyError::Stale)) => {}
+                changed => return changed.map(drop),
+            }
+        }
     }
 
     pub async fn join_accepted(&self, link: &SessionLink) -> Result<(), HostError> {
@@ -780,22 +865,20 @@ impl Host {
         if row.state == SetupState::Approved && !row.approval_accepted {
             return Err(HostError::WrongStep(row.state));
         }
-        let replaces = match (&act.target().replaces, &row.removal_json) {
-            (None, None) => None,
-            (Some(executor_id), Some(removal)) => Some(Replacement {
-                executor_id: executor_id.clone(),
-                removal: serde_json::from_str(removal).map_err(record)?,
-            }),
-            _ => return Err(HostError::ApprovalMismatch),
-        };
+        let removal: Option<RemovalOrder> = row
+            .removal_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(record)?;
+        if act.target().replaces.is_some() != removal.is_some() {
+            return Err(HostError::ApprovalMismatch);
+        }
         let request = GrantRequest {
-            setup_id: row.id.clone(),
-            executor_id: row.executor_id.clone().ok_or(HostError::ApprovalMismatch)?,
-            expected_device_id: None,
-            display_name: act.target().box_name.clone(),
+            act,
             approval_ceremony_id,
             lifetime: TICKET_LIFETIME,
-            replaces,
+            removal,
         };
         let before = row.state;
         let row = if before == SetupState::Ticketed {

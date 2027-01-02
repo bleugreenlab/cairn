@@ -11,9 +11,10 @@ use crate::lease::{acquire_credential_lease, DEFAULT_LEASE_WAIT};
 use crate::seal::Keys;
 use crate::store::{restrict, Shared};
 use cairn_common::auth::BOX_SETUP_CUSTODY_FILE;
+use cairn_common::cairnos_act::RESUME_IDLE;
 use cairn_common::private_file::staged_prefix;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const LEASE_SCOPE: &str = "box-setup-custody";
 const STAGED_SUFFIX: &str = ".tmp";
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -39,6 +40,7 @@ pub enum CustodyError {
 pub enum Ended {
     HostRestarted,
     Expired,
+    Idle,
     ClockWentBack,
 }
 
@@ -77,11 +79,9 @@ impl Moment {
         boot_ms: 0,
     };
 
-    fn latest(self, other: Self) -> Self {
-        Self {
-            wall_ms: self.wall_ms.max(other.wall_ms),
-            boot_ms: self.boot_ms.max(other.boot_ms),
-        }
+    fn boot_ms_at(self, wall_ms: i64) -> i64 {
+        self.boot_ms
+            .saturating_add(wall_ms.saturating_sub(self.wall_ms))
     }
 
     pub fn since(self, earlier: Self) -> Option<i64> {
@@ -181,14 +181,27 @@ impl Custody {
         self.active
     }
 
-    // WHY: a paired setup keeps the hash of its used token. It can pair nothing else, and it is what recognises a second box or a repeated acceptance.
-    fn end(&mut self, why: Ended) -> bool {
-        if self.paired || self.ended.is_some() {
-            return false;
+    // WHY: a paired setup keeps the hash of its used token. It can pair nothing else, and it is what recognises a second box or a repeated acceptance. The last step of a setup removes it, and that step must still reach the database.
+    fn is_open(&self) -> bool {
+        self.ended.is_none() && self.token.is_some()
+    }
+
+    // WHY: the time since boot starts again with the host, which would leave only the wall clock to show how long a setup was away, so a restart ends every setup instead. It also ends one put back from before the restart.
+    fn ends(&self, restarted: bool, went_back: bool, now: Moment) -> Option<Ended> {
+        if restarted {
+            return Some(Ended::HostRestarted);
         }
-        self.token = None;
-        self.ended = Some(why);
-        true
+        let Some(idle_ms) = now.since(self.active) else {
+            return Some(Ended::ClockWentBack);
+        };
+        if went_back && !self.paired {
+            return Some(Ended::ClockWentBack);
+        }
+        if now.wall_ms >= self.expires_at_ms || now.boot_ms >= self.expires_boot_ms {
+            return Some(Ended::Expired);
+        }
+        (self.paired && i128::from(idle_ms) >= RESUME_IDLE.as_millis() as i128)
+            .then_some(Ended::Idle)
     }
 }
 
@@ -215,6 +228,10 @@ impl CustodyTransaction<'_> {
         self.found
     }
 
+    pub fn now(&self) -> Moment {
+        self.now
+    }
+
     pub fn get(&self, setup_id: &str) -> Option<&Custody> {
         self.setups.get(setup_id)
     }
@@ -228,10 +245,7 @@ impl CustodyTransaction<'_> {
             return Err(CustodyError::Stale);
         }
         custody.active = self.now;
-        custody.expires_boot_ms = self
-            .now
-            .boot_ms
-            .saturating_add(custody.expires_at_ms - self.now.wall_ms);
+        custody.expires_boot_ms = self.now.boot_ms_at(custody.expires_at_ms);
         self.setups.insert(setup_id.to_owned(), custody);
         self.changed = true;
         self.grows = true;
@@ -252,7 +266,7 @@ impl CustodyTransaction<'_> {
     pub fn record_activity(&mut self, setup_id: &str, expected: u64) -> Result<(), CustodyError> {
         let now = self.now;
         let current = self.at_revision(setup_id, expected)?;
-        current.active = current.active.latest(now);
+        current.active = now;
         self.changed = true;
         Ok(())
     }
@@ -268,7 +282,10 @@ impl CustodyTransaction<'_> {
         let current = self.at_revision(setup_id, expected)?;
         let mut next = current.clone();
         apply(&mut next)?;
-        next.active = next.active.latest(now);
+        next.active = now;
+        if next.expires_at_ms != current.expires_at_ms {
+            next.expires_boot_ms = now.boot_ms_at(next.expires_at_ms);
+        }
         next.revision = expected.checked_add(1).ok_or(CustodyError::Stale)?;
         next.change = change;
         let revision = next.revision;
@@ -532,29 +549,14 @@ impl BoxSetupCustody {
 
 fn retire(state: &mut State, found: Found, now: Moment) -> bool {
     let restarted = found == Found::HostRestarted;
-    let went_back =
-        now.wall_ms < state.seen.wall_ms || (!restarted && now.boot_ms < state.seen.boot_ms);
-    let seen = state.seen;
+    let went_back = now.wall_ms < state.seen.wall_ms || now.boot_ms < state.seen.boot_ms;
     let mut retired = restarted;
-    for custody in state.setups.values_mut() {
-        if restarted {
-            // WHY: the time since boot starts again, so a paired setup's last activity becomes a moment before this boot, as long ago as either clock shows.
-            let idle_before = seen.boot_ms.saturating_sub(custody.active.boot_ms);
-            let idle_by_wall = now.wall_ms.saturating_sub(custody.active.wall_ms);
-            custody.active.boot_ms = idle_before
-                .saturating_neg()
-                .min(now.boot_ms.saturating_sub(idle_by_wall));
+    for custody in state.setups.values_mut().filter(|held| held.is_open()) {
+        if let Some(why) = custody.ends(restarted, went_back, now) {
+            custody.token = None;
+            custody.ended = Some(why);
+            retired = true;
         }
-        let why = if restarted {
-            Ended::HostRestarted
-        } else if went_back {
-            Ended::ClockWentBack
-        } else if now.wall_ms >= custody.expires_at_ms || now.boot_ms >= custody.expires_boot_ms {
-            Ended::Expired
-        } else {
-            continue;
-        };
-        retired |= custody.end(why);
     }
     retired
 }

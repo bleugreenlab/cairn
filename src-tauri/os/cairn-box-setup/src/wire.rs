@@ -247,6 +247,7 @@ pub enum FromBox {
     },
     InstallComplete {},
     JoinAccepted {},
+    NothingErased {},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,11 +341,18 @@ impl Sequence {
             (Step::Staging, FromBox::ImageStaged { .. }) => Step::InstallChallenged,
             (Step::Erasing, FromBox::InstallComplete {}) => Step::Installed,
             (Step::JoinApproved, FromBox::JoinAccepted {}) => Step::JoinAccepted,
-            // WHY: removal after an approval always closes the setup, so nothing may follow it.
+            // WHY: the box cannot know whether proceed was recorded, so it sends this whenever it was ready and got no permit. If nothing was recorded the orchestrator may already have sent Details, and the report changes nothing.
+            (Step::Erasing, FromBox::NothingErased {}) => Step::Paired,
+            (step @ (Step::Paired | Step::Detailed), FromBox::NothingErased {}) => step,
+            // WHY: no ticket can have been recorded yet, so removal always closes the setup and nothing may follow it.
+            (Step::InstallApproved | Step::JoinApproved, FromBox::StickRemoved {}) => {
+                Step::StickRemoved
+            }
+            // WHY: once a join is accepted its ticket may already be recorded, and the replaced machine gone, when this report arrives. Only the orchestrator knows, so it either closes the setup or delivers the ticket, and the box must still take it.
             (
-                Step::InstallApproved | Step::JoinApproved | Step::JoinAccepted | Step::JoinResumed,
+                step @ (Step::JoinAccepted | Step::JoinResumed | Step::Ticketed),
                 FromBox::StickRemoved {},
-            ) => Step::StickRemoved,
+            ) => step,
             (
                 step @ (Step::Paired
                 | Step::Detailed
@@ -577,13 +585,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nothing_follows_stick_removal_after_an_approval() {
-        for step in [
-            Step::InstallApproved,
-            Step::JoinApproved,
-            Step::JoinAccepted,
-            Step::JoinResumed,
-        ] {
+    fn nothing_follows_stick_removal_before_a_join_is_accepted_or_an_install_proceeds() {
+        for step in [Step::InstallApproved, Step::JoinApproved] {
             let mut sequence = Sequence(step);
             sequence.from_box(&FromBox::StickRemoved {}).unwrap();
             for message in [
@@ -603,6 +606,43 @@ pub(crate) mod tests {
                 assert!(sequence.from_box(&message).is_err());
             }
             assert!(sequence.ready().is_err());
+        }
+    }
+
+    #[test]
+    fn a_removal_report_that_crosses_a_ticket_leaves_both_ends_ticketed() {
+        let (mut on_box, mut on_host) =
+            (Sequence(Step::JoinAccepted), Sequence(Step::JoinAccepted));
+        let removed = FromBox::StickRemoved {};
+        on_box.from_box(&removed).unwrap();
+        on_host.to_box(&ticket()).unwrap();
+        on_host.from_box(&removed).unwrap();
+        on_box.to_box(&ticket()).unwrap();
+        assert_eq!(on_box.0, on_host.0);
+    }
+
+    #[test]
+    fn a_box_that_got_no_permit_says_so_and_both_ends_start_again() {
+        let report = FromBox::NothingErased {};
+        for (on_host, details_first) in [
+            (Sequence::resumed_after_proceed(), false),
+            (Sequence::paired(), false),
+            (Sequence::paired(), true),
+        ] {
+            let (mut on_host, mut on_box) = (on_host, Sequence::paired());
+            on_box.from_box(&report).unwrap();
+            if details_first {
+                on_host.to_box(&details()).unwrap();
+                on_host.from_box(&report).unwrap();
+            } else {
+                on_host.from_box(&report).unwrap();
+                on_host.to_box(&details()).unwrap();
+            }
+            on_box.to_box(&details()).unwrap();
+            assert_eq!(on_host.0, on_box.0);
+        }
+        for step in [Step::InstallApproved, Step::Installed, Step::Ticketed] {
+            assert!(Sequence(step).from_box(&report).is_err());
         }
     }
 

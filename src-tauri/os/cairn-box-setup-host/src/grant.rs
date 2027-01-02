@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use cairn_box_setup::act::SetupAct;
 use cairn_common::identity::PrincipalRef;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -17,21 +18,13 @@ pub struct RemovalOrder {
     pub acknowledged: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Replacement {
-    pub executor_id: String,
-    pub removal: RemovalOrder,
-}
-
+// WHY: the setup, name, role, executor id and replaced machine are read from the signed act, so a request cannot disagree with what was approved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRequest {
-    pub setup_id: String,
-    pub executor_id: String,
-    pub expected_device_id: Option<String>,
-    pub display_name: String,
+    pub act: SetupAct,
     pub approval_ceremony_id: String,
     pub lifetime: Duration,
-    pub replaces: Option<Replacement>,
+    pub removal: Option<RemovalOrder>,
 }
 
 // WHY: no Debug or Display, so the grant cannot reach a log through its holder.

@@ -192,8 +192,9 @@ The setup encoder creates the full summary itself, while the ordered fields
 retain their raw strings (except the constructed `erase` descriptor and
 hexadecimal values). The box name and disk models appear in double quotes
 with printable ASCII and single spaces between words kept. A quote, percent
-sign, backslash, control or non-ASCII byte, and any leading, trailing or
-repeated space is percent-escaped, so a value cannot end its own quotes.
+sign, backslash, colon, comma, control or non-ASCII byte, and any leading,
+trailing or repeated space is percent-escaped, so a value cannot end its own
+quotes or read like another disk's entry.
 Every other variable token uses the storage descriptor escaping, which
 leaves no spaces or punctuation beyond `-._~` and the escape itself.
 Install starts with

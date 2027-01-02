@@ -17,10 +17,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::duplex;
 
 use super::*;
-use crate::approval::{ApprovalKey, ApprovalProof, OperatorSignature};
+use crate::approval::{ApprovalProof, OperatorSignature};
 use crate::image::tests::verified_image_fixture;
-use crate::pairing::tests::{identity, pair_with, stick_box, SETUP};
-use crate::wire::{self, tests::ticket};
+use crate::pairing::tests::{identity, pair_with, stick_box_for, SETUP};
+use crate::wire::{self, tests::ticket, PinnedKey};
 
 const CEREMONY: &str = "approval-1";
 const INSTALLATION: &str = "installation-1";
@@ -40,8 +40,8 @@ impl Mac {
         }
     }
 
-    fn pinned(&self) -> ApprovalKey {
-        ApprovalKey::Mac {
+    fn pinned(&self) -> PinnedKey {
+        PinnedKey::Mac {
             key_id: MAC_ID.into(),
             p256: mac_key::p256_from_x963(
                 self.p256.verifying_key().to_encoded_point(false).as_bytes(),
@@ -181,10 +181,82 @@ enum Case {
     Replay,
     Cancel,
     RemoteCancel,
+    NotRecorded,
+    ResumedWhileReady,
+    NearlyExpired,
     Disconnect,
     RemovedBeforeReady,
     RemovedWhileReady,
     AnsweredTooLate,
+}
+
+struct TwoDisks {
+    swapped: bool,
+}
+
+struct TwoDisksHandle(CairnosDisk<'static>);
+
+const BUILDS: CairnosDisk<'static> = CairnosDisk {
+    use_: CairnosDiskUse::Builds,
+    model: "Disk B",
+    serial: "disk-b",
+    size_bytes: 2000,
+    wwn: None,
+};
+
+impl ExclusiveDisk for TwoDisksHandle {
+    fn read_descriptor(&mut self) -> io::Result<CairnosDisk<'_>> {
+        Ok(self.0)
+    }
+}
+
+impl DiskAccess for TwoDisks {
+    type Exclusive = TwoDisksHandle;
+
+    fn open_exclusive(&mut self, approved: &CairnosDisk<'_>) -> io::Result<Self::Exclusive> {
+        let system = (approved.serial == "disk-a") != self.swapped;
+        Ok(TwoDisksHandle(if system {
+            disk_descriptor()
+        } else {
+            BUILDS
+        }))
+    }
+
+    fn inventory_serials(&mut self) -> io::Result<Vec<String>> {
+        Ok(vec!["disk-b".into(), "disk-a".into()])
+    }
+}
+
+#[test]
+fn the_writer_gets_each_disk_with_its_signed_use_whatever_order_it_was_sent_in() {
+    let sent = [BUILDS, disk_descriptor()];
+    let opened = open_approved(&mut TwoDisks { swapped: false }, &sent).unwrap();
+    let given: Vec<_> = opened
+        .iter()
+        .map(|opened| (opened.disk_use, opened.disk.0.serial))
+        .collect();
+    assert_eq!(
+        given,
+        [
+            (CairnosDiskUse::System, "disk-a"),
+            (CairnosDiskUse::Builds, "disk-b")
+        ]
+    );
+    assert!(matches!(
+        open_approved(&mut TwoDisks { swapped: true }, &sent),
+        Err(EraseError::Disks)
+    ));
+}
+
+#[test]
+fn an_answer_has_a_limit() {
+    assert!(!AnswerBy::within(RECORD_WINDOW).passed());
+    assert!(AnswerBy::within(Duration::ZERO).passed());
+    let no_clock = AnswerBy {
+        asked: None,
+        within: RECORD_WINDOW,
+    };
+    assert!(no_clock.passed());
 }
 
 #[tokio::test(start_paused = true)]
@@ -207,6 +279,9 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
         Case::Replay,
         Case::Cancel,
         Case::RemoteCancel,
+        Case::NotRecorded,
+        Case::ResumedWhileReady,
+        Case::NearlyExpired,
         Case::Disconnect,
         Case::RemovedBeforeReady,
         Case::RemovedWhileReady,
@@ -214,32 +289,26 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
     ] {
         let mac = Mac::fixture();
         let orchestrator = identity();
-        let endpoint = stick_box(&orchestrator);
-        let (client, server) = pair_with(&orchestrator, &endpoint).await;
-        let (mut client, offer) = client.unwrap();
-        let box_fingerprint = offer.box_pin;
-        let mut server = server.unwrap();
         let signer = SigningKey::from_seed(SigAlg::Ed25519, &[15; 32]).unwrap();
-        let security_key = ApprovalKey::SecurityKey {
+        let security_key = PinnedKey::SecurityKey {
             credential_id: vec![73; 32],
             key: security_key::PublicKey::Ed25519 {
                 x: signer.public_key().try_into().unwrap(),
             },
         };
-        let mut session = ApprovalSession::from_pairing(
-            &server,
-            INSTALLATION.into(),
-            SETUP.into(),
-            vec![mac.pinned(), security_key],
-        )
-        .unwrap();
-        assert!(ApprovalSession::from_pairing(
-            &server,
-            INSTALLATION.into(),
-            SETUP.into(),
-            Vec::new()
-        )
-        .is_err());
+        let keys = vec![mac.pinned(), security_key];
+        let endpoint = stick_box_for(&orchestrator, INSTALLATION, &keys);
+        let (client, server) = pair_with(&orchestrator, &endpoint).await;
+        let (mut client, offer) = client.unwrap();
+        let box_fingerprint = offer.box_pin;
+        let mut server = server.unwrap();
+        let mut session =
+            ApprovalSession::from_pairing(&server, INSTALLATION.into(), SETUP.into(), keys.clone())
+                .unwrap();
+        assert!(matches!(
+            ApprovalSession::from_pairing(&server, INSTALLATION.into(), SETUP.into(), keys),
+            Err(ApprovalError::KeysFixed)
+        ));
 
         let image = verified_image_fixture();
         let box_challenge = session.issue_install_challenge(&server, &image).unwrap();
@@ -329,6 +398,9 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
                     .client_data_hash(),
             );
         }
+        if case == Case::NearlyExpired {
+            session.leave_challenge(ERASE_COUNTDOWN + PROCEED_TIMEOUT);
+        }
         if case == Case::Replay {
             session
                 .consume_challenge(&server.channel, &box_challenge, image_challenge(&image))
@@ -364,6 +436,8 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
                 | Case::SwappedDisk
                 | Case::DuplicateSerial
                 | Case::RemoteCancel
+                | Case::NotRecorded
+                | Case::ResumedWhileReady
         );
         let pin = client.pin();
         let mut host_sequence = Sequence::install_approved();
@@ -376,14 +450,37 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
                 };
                 if waits {
                     tokio::time::sleep(PROCEED_TIMEOUT + Duration::from_secs(1)).await;
-                    let _ = ready.decide(true).await;
+                    let _ = ready.proceed(|_| async { Ok::<_, EraseError>(()) }).await;
                     let next = tokio::time::timeout(
                         Duration::from_secs(1),
                         wire::receive::<_, FromBox>(&mut client),
                     );
                     assert!(!matches!(next.await, Ok(Ok(_))));
+                } else if case == Case::ResumedWhileReady {
+                    let (left, right) = duplex(4096);
+                    let (resumed, accepted) = tokio::join!(
+                        crate::resume(left, &orchestrator, pin),
+                        endpoint.accept(right)
+                    );
+                    assert!(resumed.is_err());
+                    assert!(matches!(accepted, Err(PairingError::Busy)));
+                    ready
+                        .proceed(|_| async { Ok::<_, EraseError>(()) })
+                        .await
+                        .unwrap();
+                } else if case == Case::RemoteCancel {
+                    ready.cancel().await.unwrap();
                 } else {
-                    ready.decide(case != Case::RemoteCancel).await.unwrap();
+                    let recorded = ready
+                        .proceed(|_| async {
+                            if case == Case::NotRecorded {
+                                Err(EraseError::Cancelled)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .await;
+                    assert_eq!(recorded.is_ok(), case != Case::NotRecorded);
                 }
             }
             if case == Case::RemovedBeforeReady {
@@ -435,6 +532,7 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
                     assert!(matches!(result, Err(EraseError::Unanswered)));
                     assert!(box_sequence.from_box(&removed).is_err());
                     assert!(wire::send(&mut server, &removed).await.is_err());
+                    assert!(server.flush().await.is_err());
                     assert!(wire::receive::<_, wire::ToBox>(&mut server).await.is_err());
                 }
                 _ => {}
@@ -442,6 +540,24 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
             result
         };
         let (result, ()) = tokio::join!(box_side, decision);
+        let no_permit = matches!(
+            case,
+            Case::SwappedDisk
+                | Case::DuplicateSerial
+                | Case::NotRecorded
+                | Case::Disconnect
+                | Case::RemovedWhileReady
+                | Case::AnsweredTooLate
+        );
+        let report = session.unerased_report();
+        assert_eq!(report.is_some(), no_permit);
+        if let Some(report) = report {
+            session.resumed_sequence().from_box(&report).unwrap();
+            if matches!(case, Case::SwappedDisk | Case::DuplicateSerial) {
+                box_sequence.from_box(&report).unwrap();
+                host_sequence.from_box(&report).unwrap();
+            }
+        }
         if case == Case::RemovedWhileReady {
             session
                 .resumed_sequence()
@@ -454,7 +570,7 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
             .from_box(&FromBox::InstallComplete {});
         assert_eq!(finished.is_ok(), result.is_ok());
         match case {
-            Case::Local | Case::Remote | Case::SecurityKey => {
+            Case::Local | Case::Remote | Case::SecurityKey | Case::ResumedWhileReady => {
                 for sequence in [&mut box_sequence, &mut host_sequence] {
                     assert!(sequence.from_box(&FromBox::StickRemoved {}).is_err());
                     sequence.from_box(&FromBox::InstallComplete {}).unwrap();
@@ -463,7 +579,8 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
                 result
                     .unwrap()
                     .erase(|_, disks| {
-                        let file = &mut disks[0].file;
+                        assert_eq!(disks[0].disk_use, CairnosDiskUse::System);
+                        let file = &mut disks[0].disk.file;
                         let mut original = [0; SENTINEL.len()];
                         file.read_exact(&mut original)?;
                         assert_eq!(original, SENTINEL);
@@ -484,6 +601,12 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
             }
             _ => {
                 let error = result.err().unwrap();
+                if case == Case::NearlyExpired {
+                    assert!(matches!(
+                        error,
+                        EraseError::Approval(ApprovalError::Challenge)
+                    ));
+                }
                 assert_eq!(
                     case == Case::NoSystemDisk,
                     matches!(
@@ -496,6 +619,15 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
                 assert_eq!(disk.opens, 0);
                 assert_eq!(fs::read(&disk.path).unwrap(), SENTINEL);
             }
+        }
+        if matches!(case, Case::ResumedWhileReady | Case::NotRecorded) {
+            let (left, right) = duplex(4096);
+            let (resumed, accepted) = tokio::join!(
+                crate::resume(left, &orchestrator, pin),
+                endpoint.accept(right)
+            );
+            resumed.unwrap();
+            accepted.unwrap();
         }
         if case == Case::JoinProof {
             let nonce = session.issue_join_challenge(&server).unwrap();
@@ -517,6 +649,10 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
             );
             let _client = client.unwrap();
             let resumed = resumed.unwrap();
+            assert!(matches!(
+                session.authorize_join(&server, &join, signed_local(&signatures)),
+                Err(ApprovalError::ConnectionReplaced)
+            ));
             assert!(matches!(
                 session.authorize_join(&resumed, &join, signed_local(&signatures)),
                 Err(ApprovalError::Challenge)

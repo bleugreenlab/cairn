@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::operator_act::{
@@ -6,6 +8,9 @@ use crate::operator_act::{
     OperatorActType,
 };
 use crate::wire_vocabulary::BoxSetupAttestation;
+
+pub const RESUME_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+pub const PAIRED_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 macro_rules! wire_enum {
     ($name:ident as $act:ident { $($variant:ident),+ }) => {
@@ -72,6 +77,11 @@ impl SetupAct {
         match self {
             Self::Install { target, .. } | Self::Join { target, .. } => target,
         }
+    }
+
+    // WHY: the signature covers the setup id and not an executor id, so the id is derived and nobody can supply another.
+    pub fn executor_id(&self) -> String {
+        self.target().setup_id.replacen("bxs_", "box-", 1)
     }
 
     pub fn is_install(&self) -> bool {

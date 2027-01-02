@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cairn_box_setup::act::*;
+use cairn_box_setup::erase::AnswerBy;
 use cairn_box_setup::*;
 use cairn_common::operator_act::{Audience, Challenge, OperatorActType};
 use cairn_common::security_key::RP_ID;
@@ -13,6 +14,7 @@ use cairn_db::storage::security_key_ceremonies::{
 };
 use cairn_db::storage::security_keys::SecurityKeyScope;
 use cairn_db::storage::LocalDb;
+use cairn_db::turso::Value;
 use cairn_secret_store::box_setup_custody::{FileMarks, Machine};
 use cairn_secret_store::custody::{KeyCustody, MemoryCustody};
 use cairn_secret_store::SealedFileStore;
@@ -103,6 +105,45 @@ fn removal() -> RemovalOrder {
     }
 }
 
+fn in_time() -> AnswerBy {
+    AnswerBy::within(Duration::from_secs(60))
+}
+
+fn approval_key(byte: u8) -> wire::PinnedKey {
+    wire::PinnedKey::SecurityKey {
+        credential_id: vec![byte; 32],
+        key: cairn_common::security_key::PublicKey::Ed25519 { x: [byte; 32] },
+    }
+}
+
+async fn enroll(db: &LocalDb, byte: u8) {
+    let key = cairn_common::security_key::PublicKey::Ed25519 { x: [byte; 32] };
+    db.execute(
+        "INSERT OR IGNORE INTO security_keys (id,kind,installation_id,credential_scope,label,         credential_id,public_key_cose,algorithm,rp_id,sign_count,attestation_format,aaguid,         state,created_at_ms,activated_at_ms) VALUES (?1,'fido2','installation-1','desktop',         'key',?2,?3,'ed25519',?4,0,'none',?5,'active',1,1)",
+        vec![
+            Value::Text(format!(
+                "security-key:sk_{}",
+                format!("{byte:02x}").repeat(16)
+            )),
+            Value::Blob(vec![byte; 32]),
+            Value::Blob(key.to_cose()),
+            Value::Text(RP_ID.into()),
+            Value::Blob(vec![0; 16]),
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+async fn revoke_keys(db: &LocalDb) {
+    db.execute(
+        "UPDATE security_keys SET state='revoked',revoked_at_ms=2 WHERE state='active'",
+        (),
+    )
+    .await
+    .unwrap();
+}
+
 fn scope() -> SecurityKeyScope {
     SecurityKeyScope::new("installation-1", "desktop").unwrap()
 }
@@ -153,6 +194,10 @@ impl Rig {
         });
         let grants = Arc::new(Grants::default());
         let host = host(&home, &key, &machine, grants.clone()).await;
+        let db = LocalDb::open_migrated_for_test(home.join("cairn.db"))
+            .await
+            .unwrap();
+        enroll(&db, 1).await;
         Self {
             _dir: None,
             home,
@@ -200,6 +245,7 @@ impl Rig {
             setup_id,
             &StickToken::new(token),
             vec![self.orchestrator.fingerprint()],
+            approval_keys_digest("installation-1", &[approval_key(1)]).unwrap(),
         )
         .unwrap()
     }
@@ -366,7 +412,6 @@ impl Rig {
         Approval {
             act: act.clone(),
             ceremony_id: id.as_str().into(),
-            executor_id: "exec-new".into(),
             removal: act.target().replaces.as_ref().map(|_| removal()),
         }
     }
@@ -457,7 +502,7 @@ async fn a_second_box_after_approval_stops_the_proceed_and_the_ticket() {
         rig.approve(id, &act).await;
         assert!(rig.pair(id, &rig.boot_box(id, token)).await.is_err());
         let refused = if install {
-            rig.host.record_proceed(&session.link).await
+            rig.host.record_proceed(&session.link, in_time()).await
         } else {
             rig.host.ticket(&session.link).await.map(drop)
         };
@@ -599,7 +644,10 @@ async fn a_stick_that_cannot_be_written_goes_all_the_way_to_a_ticket() {
         .await
         .unwrap();
     rig.host.approved(id, approval).await.unwrap();
-    rig.host.record_proceed(&session.link).await.unwrap();
+    rig.host
+        .record_proceed(&session.link, in_time())
+        .await
+        .unwrap();
     rig.host.install_reported(&session.link).await.unwrap();
     let ticket = rig.host.ticket(&session.link).await.unwrap();
     assert_eq!(ticket.grant(), GRANT);
@@ -610,24 +658,30 @@ async fn a_stick_that_cannot_be_written_goes_all_the_way_to_a_ticket() {
 }
 
 #[tokio::test]
-async fn a_reboot_after_proceed_still_ends_in_one_ticket_without_a_second_signature() {
+async fn a_cairn_restart_after_proceed_still_ends_in_one_ticket_without_a_second_signature() {
     let mut rig = Rig::new().await;
     let (id, endpoint, first) = rig.ready().await;
     let act = rig.install(&id).await;
     rig.approve(&id, &act).await;
-    rig.host.record_proceed(&first.link).await.unwrap();
-    rig.reboot();
+    rig.host
+        .record_proceed(&first.link, in_time())
+        .await
+        .unwrap();
     rig.restart().await;
     let session = rig.resume(&id, &endpoint).await.unwrap();
     assert!(matches!(
-        rig.host.record_proceed(&session.link).await,
+        rig.host.record_proceed(&session.link, in_time()).await,
         Err(HostError::WrongStep(SetupState::Proceeding))
     ));
     rig.host.install_reported(&session.link).await.unwrap();
     rig.host.ticket(&session.link).await.unwrap();
     let issued = rig.grants.issued.lock().unwrap().clone();
     assert_eq!(issued.len(), 1);
-    assert_eq!(issued[0].executor_id, "exec-new");
+    assert_eq!(issued[0].act, act);
+    assert_eq!(
+        Some(issued[0].act.executor_id()),
+        rig.row(&id).await.executor_id
+    );
     assert_eq!(issued[0].lifetime, Duration::from_secs(3600));
 }
 
@@ -678,8 +732,11 @@ async fn an_earlier_open_connection_cannot_report_after_a_later_one() {
     rig.host.stick_removal_reported(&second.link).await.unwrap();
     let act = rig.install(&id).await;
     rig.approve(&id, &act).await;
-    replaced(rig.host.record_proceed(&first.link).await);
-    rig.host.record_proceed(&second.link).await.unwrap();
+    replaced(rig.host.record_proceed(&first.link, in_time()).await);
+    rig.host
+        .record_proceed(&second.link, in_time())
+        .await
+        .unwrap();
     replaced(rig.host.install_reported(&first.link).await);
     rig.host.install_reported(&second.link).await.unwrap();
     replaced(rig.host.ticket(&first.link).await.map(drop));
@@ -736,7 +793,7 @@ async fn a_join_gets_its_ticket_without_an_erase_step_and_a_refused_removal_give
     assert!(rig.host.approved(&id, without_order).await.is_err());
     rig.host.approved(&id, approval).await.unwrap();
     assert!(matches!(
-        rig.host.record_proceed(&session.link).await,
+        rig.host.record_proceed(&session.link, in_time()).await,
         Err(HostError::WrongStep(SetupState::Approved))
     ));
     assert!(matches!(
@@ -752,13 +809,8 @@ async fn a_join_gets_its_ticket_without_an_erase_step_and_a_refused_removal_give
     *rig.grants.refuse.lock().unwrap() = None;
     rig.host.ticket(&session.link).await.unwrap();
     let issued = rig.grants.issued.lock().unwrap().clone();
-    assert_eq!(
-        issued[0].replaces,
-        Some(Replacement {
-            executor_id: "exec-old".into(),
-            removal: removal()
-        })
-    );
+    assert_eq!(issued[0].act, act);
+    assert_eq!(issued[0].removal, Some(removal()));
 }
 
 #[tokio::test]
@@ -835,7 +887,7 @@ async fn a_database_one_revision_behind_never_makes_an_unspent_approval_count() 
     .await
     .unwrap();
     assert!(matches!(
-        rig.host.record_proceed(&session.link).await,
+        rig.host.record_proceed(&session.link, in_time()).await,
         Err(HostError::ApprovalMismatch)
     ));
     let closed = rig.row(&id).await.closed_reason;
@@ -899,7 +951,7 @@ async fn a_repeated_removal_report_stops_an_approved_setup() {
             Err(HostError::NotOpen(Some(ClosedReason::RemovalMismatch)))
         ));
         let next = if install {
-            rig.host.record_proceed(&session.link).await
+            rig.host.record_proceed(&session.link, in_time()).await
         } else {
             rig.host.ticket(&session.link).await.map(drop)
         };
@@ -917,7 +969,10 @@ async fn activity_recorded_while_an_idle_close_is_decided_keeps_the_setup_open()
     let (id, _endpoint, session) = rig.ready().await;
     let act = rig.install(&id).await;
     rig.approve(&id, &act).await;
-    rig.host.record_proceed(&session.link).await.unwrap();
+    rig.host
+        .record_proceed(&session.link, in_time())
+        .await
+        .unwrap();
     rig.advance(2 * HOUR - 1);
     let (hold, reached, go_on) = pause();
     *rig.host.inner.between_reads.lock().unwrap() = Some(hold);
@@ -1021,6 +1076,26 @@ fn details_message(id: &str) -> wire::ToBox {
         approval_keys: Vec::new(),
         endpoints: Vec::new(),
     }
+}
+
+fn approval_message(act: SetupAct) -> wire::ToBox {
+    wire::ToBox::Approval(Box::new(wire::SignedAct {
+        act,
+        ceremony_id: "ceremony".into(),
+        installation_id: "installation-1".into(),
+        nonce: [0; 32],
+        issued_at_ms: 1,
+        expires_at_ms: 2,
+        shown: None,
+        signature: wire::Signature::Mac(cairn_common::mac_key::Assertion {
+            ceremony_id: "ceremony".into(),
+            key_id: "key".into(),
+            signatures: cairn_common::mac_key::Signatures {
+                p256: Vec::new(),
+                mldsa65: Vec::new(),
+            },
+        }),
+    }))
 }
 
 fn ticket_message() -> wire::ToBox {
@@ -1147,7 +1222,7 @@ async fn a_host_stopped_between_the_two_writes_of_a_step_finishes_that_step() {
         let running = async move {
             let _ = match step {
                 "approve" => stopped.approved(&setup, approval).await,
-                "proceed" => stopped.record_proceed(&link).await,
+                "proceed" => stopped.record_proceed(&link, in_time()).await,
                 "ticket" => stopped.ticket(&link).await.map(drop),
                 _ => stopped.cancel(&setup).await,
             };
@@ -1323,10 +1398,13 @@ async fn an_accepted_join_survives_a_reconnection_and_a_lost_acceptance_does_not
 async fn a_change_the_row_cannot_hold_is_refused_and_the_setup_can_still_be_cancelled() {
     let rig = Rig::new().await;
     let (id, _endpoint, _) = rig.ready().await;
-    let act = rig.join(&id, None).await;
+    let act = rig.join(&id, Some("exec-old")).await;
     let before = rig.row(&id).await;
     let approval = Approval {
-        executor_id: "x".repeat(201),
+        removal: Some(RemovalOrder {
+            provenance: "x".repeat(8193),
+            ..removal()
+        }),
         ..rig.ceremony(&act, true).await
     };
     assert!(rig.host.approved(&id, approval).await.is_err());
@@ -1366,25 +1444,7 @@ async fn both_ends_accept_stick_removal_after_approval_and_the_setup_closes() {
         })
         .unwrap();
     rig.approve(&id, &act).await;
-    sequence
-        .to_box(&wire::ToBox::Approval(Box::new(wire::SignedAct {
-            act,
-            ceremony_id: "ceremony".into(),
-            installation_id: "installation-1".into(),
-            nonce: [0; 32],
-            issued_at_ms: 1,
-            expires_at_ms: 2,
-            shown: None,
-            signature: wire::Signature::Mac(cairn_common::mac_key::Assertion {
-                ceremony_id: "ceremony".into(),
-                key_id: "key".into(),
-                signatures: cairn_common::mac_key::Signatures {
-                    p256: Vec::new(),
-                    mldsa65: Vec::new(),
-                },
-            }),
-        })))
-        .unwrap();
+    sequence.to_box(&approval_message(act)).unwrap();
     sequence.from_box(&wire::FromBox::StickRemoved {}).unwrap();
     assert!(matches!(
         rig.host.stick_removal_reported(&session.link).await,
@@ -1400,34 +1460,33 @@ async fn a_stick_removed_while_the_box_waits_for_proceed_closes_the_setup_once_t
         let act = rig.install(&id).await;
         rig.approve(&id, &act).await;
         if proceed_recorded {
-            rig.host.record_proceed(&first.link).await.unwrap();
+            rig.host
+                .record_proceed(&first.link, in_time())
+                .await
+                .unwrap();
         }
         let mut session = rig.resume(&id, &endpoint).await.unwrap();
         assert!(matches!(
-            rig.host.record_proceed(&first.link).await,
+            rig.host.record_proceed(&first.link, in_time()).await,
             Err(HostError::ConnectionReplaced)
         ));
         let removed = wire::FromBox::StickRemoved {};
-        wire::Sequence::paired().from_box(&removed).unwrap();
-        let reason = if proceed_recorded {
-            assert!(session.sequence.from_box(&removed).is_err());
+        if proceed_recorded {
             assert!(matches!(
                 rig.host.cancel(&id).await,
                 Err(HostError::TooLate)
             ));
-            rig.stick().await;
-            rig.advance(2 * HOUR);
-            ClosedReason::Idle
-        } else {
-            session.sequence.from_box(&removed).unwrap();
-            assert!(matches!(
-                rig.host.stick_removal_reported(&session.link).await,
-                Err(HostError::NotOpen(Some(ClosedReason::RemovalMismatch)))
-            ));
-            ClosedReason::RemovalMismatch
-        };
+        }
+        let mut on_box = wire::Sequence::paired();
+        for sequence in [&mut on_box, &mut session.sequence] {
+            sequence.from_box(&wire::FromBox::NothingErased {}).unwrap();
+            sequence.from_box(&removed).unwrap();
+        }
+        rig.host.nothing_erased(&session.link).await.unwrap();
+        let reason = ClosedReason::RemovalMismatch;
+        closed_by(rig.host.stick_removal_reported(&session.link).await, reason);
         assert!(matches!(
-            rig.host.record_proceed(&session.link).await,
+            rig.host.record_proceed(&session.link, in_time()).await,
             Err(HostError::NotOpen(Some(found))) if found == reason
         ));
         assert!(rig.grants.issued.lock().unwrap().is_empty());
@@ -1440,7 +1499,10 @@ async fn a_completed_install_that_lost_its_ticket_resumes_and_receives_it() {
     let (id, endpoint, first) = rig.ready().await;
     let act = rig.install(&id).await;
     rig.approve(&id, &act).await;
-    rig.host.record_proceed(&first.link).await.unwrap();
+    rig.host
+        .record_proceed(&first.link, in_time())
+        .await
+        .unwrap();
     rig.host.install_reported(&first.link).await.unwrap();
     for state in [SetupState::Installed, SetupState::Ticketed] {
         assert_eq!(rig.row(&id).await.state, state);
@@ -1451,7 +1513,11 @@ async fn a_completed_install_that_lost_its_ticket_resumes_and_receives_it() {
         session.sequence.from_box(&complete).unwrap();
         rig.host.install_reported(&session.link).await.unwrap();
         assert_eq!(rig.row(&id).await.state, state);
-        assert!(rig.host.record_proceed(&session.link).await.is_err());
+        assert!(rig
+            .host
+            .record_proceed(&session.link, in_time())
+            .await
+            .is_err());
         rig.host.ticket(&session.link).await.unwrap();
         session.sequence.to_box(&ticket_message()).unwrap();
         on_box.to_box(&ticket_message()).unwrap();
@@ -1471,6 +1537,457 @@ async fn a_join_that_lost_its_ticket_resumes_and_receives_it() {
     let mut on_box = wire::Sequence::resumed_after_join_approval();
     for sequence in [&mut session.sequence, &mut on_box] {
         sequence.to_box(&ticket_message()).unwrap();
+    }
+}
+
+fn closed_by<T>(result: Result<T, HostError>, reason: ClosedReason) {
+    match result {
+        Err(HostError::NotOpen(Some(found))) => assert_eq!(found, reason),
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("the setup is still open"),
+    }
+}
+
+#[tokio::test]
+async fn a_host_restart_ends_a_paired_setup_however_recent_the_clock_makes_it_look() {
+    let mut rig = Rig::new().await;
+    let (id, endpoint, _) = rig.ready().await;
+    let last_active = rig.machine.now_ms();
+    rig.advance(10 * HOUR);
+    rig.reboot();
+    rig.machine.now.store(last_active, Ordering::SeqCst);
+    rig.advance(1000);
+    rig.restart().await;
+    closed_by(
+        rig.resume(&id, &endpoint).await,
+        ClosedReason::HostRestarted,
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restarted {
+    Nothing,
+    Cairn,
+    Host,
+}
+
+#[tokio::test]
+async fn a_cancelled_setup_put_back_whole_stays_closed_once_the_host_restarts() {
+    for restarted in [Restarted::Nothing, Restarted::Cairn, Restarted::Host] {
+        let mut rig = Rig::new().await;
+        let (id, endpoint, _) = rig.ready().await;
+        let act = rig.join(&id, None).await;
+        rig.approve(&id, &act).await;
+        let sealed = rig.home.join("box-setup.sealed");
+        let saved = rig.home.join("saved");
+        std::fs::hard_link(&sealed, &saved).unwrap();
+        let old = rig.row(&id).await;
+        rig.host.cancel(&id).await.unwrap();
+
+        let db = rig.db().await;
+        db.execute("DELETE FROM box_setups", ()).await.unwrap();
+        box_setups::insert(&db, &old).await.unwrap();
+        std::fs::rename(&saved, &sealed).unwrap();
+        if restarted == Restarted::Host {
+            rig.reboot();
+        }
+        if restarted != Restarted::Nothing {
+            rig.restart().await;
+        }
+        let resumed = rig.resume(&id, &endpoint).await;
+        if restarted == Restarted::Host {
+            closed_by(resumed, ClosedReason::HostRestarted);
+            assert!(rig.grants.issued.lock().unwrap().is_empty());
+        } else {
+            assert!(resumed.is_ok(), "a known limit: {restarted:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_restart_ends_a_setup_at_every_step_and_a_new_stick_starts_again() {
+    for state in [
+        SetupState::Paired,
+        SetupState::Approved,
+        SetupState::Proceeding,
+        SetupState::Installed,
+        SetupState::Ticketed,
+    ] {
+        let mut rig = Rig::new().await;
+        let (id, endpoint, session) = rig.ready().await;
+        let link = &session.link;
+        if state != SetupState::Paired {
+            let act = rig.install(&id).await;
+            rig.approve(&id, &act).await;
+        }
+        if !matches!(state, SetupState::Paired | SetupState::Approved) {
+            rig.host.record_proceed(link, in_time()).await.unwrap();
+        }
+        if matches!(state, SetupState::Installed | SetupState::Ticketed) {
+            rig.host.install_reported(link).await.unwrap();
+        }
+        if state == SetupState::Ticketed {
+            rig.host.ticket(link).await.unwrap();
+        }
+        assert_eq!(rig.row(&id).await.state, state);
+        let issued = rig.grants.issued.lock().unwrap().len();
+
+        rig.reboot();
+        rig.restart().await;
+        closed_by(
+            rig.resume(&id, &endpoint).await,
+            ClosedReason::HostRestarted,
+        );
+        closed_by(rig.host.ticket(link).await, ClosedReason::HostRestarted);
+        assert_eq!(rig.grants.issued.lock().unwrap().len(), issued);
+        let status = rig.host.status(&id).await.unwrap();
+        assert_eq!(status.closed_from, Some(state));
+        let said = status.after_restart().unwrap();
+        let untouched = matches!(state, SetupState::Paired | SetupState::Approved);
+        assert_eq!(said.contains("Nothing was erased"), untouched, "{said}");
+        assert!(said.contains("ake a new stick"), "{said}");
+        rig.ready().await;
+    }
+}
+
+#[tokio::test]
+async fn a_resume_whose_handshake_crosses_the_idle_limit_is_refused() {
+    let rig = Rig::new().await;
+    let (id, endpoint, _) = rig.ready().await;
+    rig.advance(2 * HOUR - 1);
+    let (left, mut relay_left) = duplex(4096);
+    let (mut relay_right, right) = duplex(4096);
+    let relay = async {
+        let mut hello = vec![0; 4096];
+        let read = relay_left.read(&mut hello).await.unwrap();
+        rig.advance(1);
+        relay_right.write_all(&hello[..read]).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut relay_left, &mut relay_right).await;
+    };
+    let exchange = async {
+        tokio::join!(
+            rig.host.resume(&id, left, &rig.orchestrator),
+            endpoint.accept(right)
+        )
+        .0
+    };
+    tokio::pin!(relay);
+    tokio::pin!(exchange);
+    let resumed = tokio::select! {
+        resumed = &mut exchange => resumed,
+        () = &mut relay => exchange.await,
+    };
+    closed_by(resumed, ClosedReason::Idle);
+}
+
+#[tokio::test]
+async fn a_removal_report_after_a_recorded_ticket_still_ends_in_that_ticket() {
+    let rig = Rig::new().await;
+    let (id, endpoint, first) = rig.ready().await;
+    let act = rig.join(&id, None).await;
+    rig.approve(&id, &act).await;
+    rig.host.ticket(&first.link).await.unwrap();
+    let mut session = rig.resume(&id, &endpoint).await.unwrap();
+    let mut on_box = wire::Sequence::resumed_after_join_approval();
+    for sequence in [&mut on_box, &mut session.sequence] {
+        sequence.from_box(&wire::FromBox::StickRemoved {}).unwrap();
+    }
+    rig.host
+        .stick_removal_reported(&session.link)
+        .await
+        .unwrap();
+    rig.host.ticket(&session.link).await.unwrap();
+    for sequence in [&mut session.sequence, &mut on_box] {
+        sequence.to_box(&ticket_message()).unwrap();
+    }
+    rig.host.joined(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_paired_setup_ends_a_day_after_pairing_however_busy_it_is() {
+    for clock_set_back in [false, true] {
+        let rig = Rig::new().await;
+        let seed = rig.stick().await;
+        let id = &seed.setup_id;
+        rig.advance(23 * HOUR);
+        let endpoint = rig.boot_box(id, *seed.token.as_bytes());
+        let session = rig.pair(id, &endpoint).await.unwrap();
+        let expires = rig.machine.now_ms() + 24 * HOUR;
+        assert_eq!(rig.host.status(id).await.unwrap().expires_at_ms, expires);
+        for _ in 0..23 {
+            rig.advance(HOUR);
+            rig.host.record_activity(&session.link).await.unwrap();
+        }
+        rig.advance(HOUR);
+        if clock_set_back {
+            rig.advance(1 - HOUR);
+        }
+        closed_by(
+            rig.host.record_activity(&session.link).await,
+            ClosedReason::Expired,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stick_needs_an_approval_key_and_names_every_usable_one() {
+    let rig = Rig::new().await;
+    let db = rig.db().await;
+    enroll(&db, 2).await;
+    let seed = rig.stick().await;
+    assert_eq!(
+        seed.approval_keys_digest,
+        approval_keys_digest(&seed.installation_id, &[approval_key(2), approval_key(1)]).unwrap()
+    );
+    revoke_keys(&db).await;
+    let refused = rig
+        .host
+        .make_stick(vec![rig.orchestrator.fingerprint()])
+        .await;
+    assert!(matches!(refused, Err(HostError::NoApprovalKey)));
+}
+
+#[tokio::test]
+async fn a_key_added_or_removed_after_the_stick_was_made_needs_a_new_stick() {
+    for added in [true, false] {
+        let rig = Rig::new().await;
+        let (id, _endpoint, session) = rig.ready().await;
+        let details = rig.host.details(&session.link, Vec::new()).await.unwrap();
+        assert!(matches!(
+            details,
+            wire::ToBox::Details { approval_keys, setup_id, installation_id, .. }
+                if approval_keys == [approval_key(1)]
+                    && setup_id == id
+                    && installation_id == "installation-1"
+        ));
+        let (approved, _other, other_session) = rig.ready().await;
+        let act = rig.install(&approved).await;
+        rig.approve(&approved, &act).await;
+        let act = rig.install(&id).await;
+        let approval = rig.ceremony(&act, true).await;
+        assert!(!rig.host.status(&id).await.unwrap().approval_keys_changed);
+
+        let db = rig.db().await;
+        if added {
+            enroll(&db, 2).await;
+        } else {
+            revoke_keys(&db).await;
+        }
+        assert!(rig.host.status(&id).await.unwrap().approval_keys_changed);
+        let refused = [
+            rig.host.details(&session.link, Vec::new()).await.map(drop),
+            rig.host.approved(&id, approval).await,
+            rig.host
+                .record_proceed(&other_session.link, in_time())
+                .await,
+        ];
+        for refused in refused {
+            assert!(matches!(refused, Err(HostError::ApprovalKeysChanged)));
+        }
+        rig.host.cancel(&id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_proceed_saved_after_the_box_gave_up_is_undone_when_the_box_returns() {
+    let rig = Rig::new().await;
+    let (id, endpoint, first) = rig.ready().await;
+    let act = rig.install(&id).await;
+    let old = rig.ceremony(&act, true).await;
+    rig.host.approved(&id, old.clone()).await.unwrap();
+    let (hold, reached, go_on) = pause();
+    *rig.host.inner.between_writes.lock().unwrap() = Some(hold);
+    let answer_by = AnswerBy::within(Duration::from_millis(500));
+    let (recorded, ()) = tokio::join!(rig.host.record_proceed(&first.link, answer_by), async {
+        reached.await.unwrap();
+        while !answer_by.passed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        go_on.send(()).unwrap();
+    });
+    recorded.unwrap();
+    assert_eq!(rig.row(&id).await.state, SetupState::Proceeding);
+
+    let (left, right) = duplex(4096);
+    let (session, on_box) = tokio::join!(
+        rig.host.resume(&id, left, &rig.orchestrator),
+        endpoint.accept(right)
+    );
+    let (mut session, mut on_box) = (session.unwrap(), on_box.unwrap());
+    assert!(matches!(
+        rig.host.nothing_erased(&first.link).await,
+        Err(HostError::ConnectionReplaced)
+    ));
+    wire::send(&mut on_box, &wire::FromBox::NothingErased {})
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.receive().await.unwrap(),
+        wire::FromBox::NothingErased {}
+    ));
+    for _ in 0..2 {
+        rig.host.nothing_erased(session.link()).await.unwrap();
+    }
+    let row = rig.row(&id).await;
+    assert_eq!((row.state, row.ceremony_id), (SetupState::Paired, None));
+    let details = rig.host.details(session.link(), Vec::new()).await.unwrap();
+    session.send(&details).await.unwrap();
+
+    assert!(matches!(
+        rig.host.approved(&id, old).await,
+        Err(HostError::ApprovalMismatch)
+    ));
+    let act = rig.install(&id).await;
+    rig.approve(&id, &act).await;
+    rig.host
+        .record_proceed(session.link(), in_time())
+        .await
+        .unwrap();
+    rig.host.install_reported(session.link()).await.unwrap();
+    assert!(matches!(
+        rig.host.nothing_erased(session.link()).await,
+        Err(HostError::WrongStep(SetupState::Installed))
+    ));
+    rig.host.ticket(session.link()).await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Proceed {
+    Recorded,
+    Refused,
+}
+
+#[tokio::test]
+async fn a_box_hears_proceed_only_after_its_own_setup_has_recorded_it() {
+    const READY: u8 = 0x51;
+    const PROCEED: u8 = 0x52;
+    let reported = |text: &str| wire::Reported::new(text).unwrap();
+    for case in [Proceed::Recorded, Proceed::Refused] {
+        let rig = Rig::new().await;
+        let (id, endpoint, _) = rig.ready().await;
+        let (left, right) = duplex(4096);
+        let (session, on_box) = tokio::join!(
+            rig.host.resume(&id, left, &rig.orchestrator),
+            endpoint.accept(right)
+        );
+        let (mut session, mut on_box) = (session.unwrap(), on_box.unwrap());
+        let act = rig.install(&id).await;
+        rig.approve(&id, &act).await;
+        let sequence = &mut session.sequence;
+        sequence.to_box(&details_message(&id)).unwrap();
+        sequence
+            .from_box(&wire::FromBox::InstallSummary {
+                hardware: wire::Hardware {
+                    model: reported("box"),
+                    cores: 8,
+                    memory_bytes: 1,
+                    architecture: reported("amd64"),
+                    disks: Vec::new(),
+                    route_tested: true,
+                },
+            })
+            .unwrap();
+        sequence
+            .to_box(&wire::ToBox::StageImage {
+                reference: "image".into(),
+                digest: [8; 32],
+                sequence: 4,
+                signed_manifest: Vec::new(),
+                manifest_signature: Vec::new(),
+            })
+            .unwrap();
+        sequence
+            .from_box(&wire::FromBox::ImageStaged { challenge: [7; 32] })
+            .unwrap();
+        sequence.to_box(&approval_message(act)).unwrap();
+        if case == Proceed::Refused {
+            revoke_keys(&rig.db().await).await;
+        }
+
+        let mut ready = [9; 33];
+        ready[0] = READY;
+        on_box.write_all(&ready).await.unwrap();
+        on_box.flush().await.unwrap();
+        let BeforeProceed::Ready(asked) = session.await_erase_ready().await.unwrap() else {
+            panic!("the box is ready");
+        };
+        let answered = asked.proceed(&rig.host).await;
+        drop(session);
+        let mut answer = Vec::new();
+        let _ = on_box.read_to_end(&mut answer).await;
+        let state = rig.row(&id).await.state;
+        if case == Proceed::Recorded {
+            answered.unwrap();
+            assert_eq!((answer[0], &answer[1..]), (PROCEED, &ready[1..]));
+            assert_eq!(state, SetupState::Proceeding);
+        } else {
+            let why = answered.unwrap_err();
+            assert!(matches!(why, HostError::ApprovalKeysChanged), "{why}");
+            assert!(answer.is_empty(), "{case:?}");
+            assert_eq!(state, SetupState::Approved);
+        }
+    }
+}
+
+#[tokio::test]
+async fn proceed_is_not_recorded_if_the_lock_is_held_until_the_box_stops_waiting() {
+    let rig = Rig::new().await;
+    let (id, _endpoint, session) = rig.ready().await;
+    let act = rig.install(&id).await;
+    rig.approve(&id, &act).await;
+    let store = SealedFileStore::open(&rig.home, rig.key.clone(), Duration::from_secs(10));
+    let custody = store.box_setup_custody(rig.machine.clone());
+    let (held, wait) = oneshot::channel();
+    let answer_by = AnswerBy::within(Duration::from_millis(500));
+    let holder = std::thread::spawn(move || {
+        custody
+            .transact(|_| {
+                held.send(()).unwrap();
+                while !answer_by.passed() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(())
+            })
+            .unwrap();
+    });
+    wait.await.unwrap();
+    assert!(matches!(
+        rig.host.record_proceed(&session.link, answer_by).await,
+        Err(HostError::StoppedWaiting)
+    ));
+    holder.join().unwrap();
+    assert_eq!(rig.row(&id).await.state, SetupState::Approved);
+    rig.host.cancel(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_removal_report_while_a_ticket_is_made_is_settled_by_the_answer() {
+    for refused in [false, true] {
+        let rig = Rig::new().await;
+        let (id, _endpoint, session) = rig.ready().await;
+        let act = rig.join(&id, None).await;
+        rig.approve(&id, &act).await;
+        if refused {
+            *rig.grants.refuse.lock().unwrap() = Some(GrantRefused::RemovalRefused("busy".into()));
+        }
+        let (hold, reached, go_on) = pause();
+        *rig.grants.hold.lock().unwrap() = Some(hold);
+        let (ticket, ()) = tokio::join!(rig.host.ticket(&session.link), async {
+            reached.await.unwrap();
+            assert!(matches!(
+                rig.host.stick_removal_reported(&session.link).await,
+                Err(HostError::Busy)
+            ));
+            go_on.send(()).unwrap();
+        });
+        assert_eq!(ticket.is_err(), refused);
+        let reported = rig.host.stick_removal_reported(&session.link).await;
+        if refused {
+            closed_by(reported, ClosedReason::RemovalMismatch);
+        } else {
+            reported.unwrap();
+            rig.host.joined(&id).await.unwrap();
+        }
     }
 }
 
@@ -1634,7 +2151,7 @@ impl TableGrants {
             .query_opt_i64(
                 format!(
                     "SELECT COUNT(*) FROM executor_enrollment_grants \
-                     WHERE expected_enrolled_endpoint_id='exec-new' AND consumed_at {consumed}"
+                     WHERE expected_enrolled_endpoint_id LIKE 'box-%' AND consumed_at {consumed}"
                 ),
                 (),
             )
@@ -1650,11 +2167,12 @@ impl GrantIssuer for TableGrants {
         use cairn_core_base::account::device_enrollment::{
             revoke_with_outcome, DeviceKind, RevocationOutcome,
         };
-        if let Some(replaced) = &request.replaces {
+        let executor_id = request.act.executor_id();
+        if let Some(replaced) = &request.act.target().replaces {
             let outcome = revoke_with_outcome(
                 &self.0,
                 DeviceKind::Executor,
-                &replaced.executor_id,
+                replaced,
                 "old-device",
                 "runner",
             )
@@ -1670,15 +2188,15 @@ impl GrantIssuer for TableGrants {
         self.0
             .execute(
                 "DELETE FROM executor_enrollment_grants WHERE expected_enrolled_endpoint_id=?1",
-                (request.executor_id.clone(),),
+                (executor_id.clone(),),
             )
             .await
             .unwrap();
         cairn_core_base::account::executor_enrollment::create_grant(
             &self.0,
             "runner",
-            Some(&request.executor_id),
-            request.expected_device_id.as_deref(),
+            Some(&executor_id),
+            None,
             request.lifetime.as_secs() as i64,
         )
         .await
