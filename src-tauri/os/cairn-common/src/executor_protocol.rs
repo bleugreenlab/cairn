@@ -12560,6 +12560,11 @@ pub struct LearnedResourceEstimate {
 /// instead of one. The code that grants, waits on, cancels and settles that work
 /// moved unchanged, so the runner sends and accepts the same messages, and an
 /// older executor gets nothing wrong.
+///
+/// cairn/11762 does not move the number. An executor's copy of a node's scratch
+/// compiles from several files instead of one. Its code moved unchanged, so it
+/// makes the same requests, sends the same reports and keeps the same files on
+/// disk, and a runner gets nothing wrong talking to an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
