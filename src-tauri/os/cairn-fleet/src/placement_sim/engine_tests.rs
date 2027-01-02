@@ -1834,17 +1834,27 @@ fn counterfactual_unclassified_override_reaches_policy_and_executor_fits() {
 fn counterfactual_seam_covers_all_admission_need_construction_sites() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/placement_sim");
     let mut constructors = BTreeMap::new();
-    for file in std::fs::read_dir(root).unwrap() {
-        let path = file.unwrap().path();
-        let name = path.file_name().unwrap().to_str().unwrap();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") || name.ends_with("_tests.rs") {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).unwrap();
-        let count = source.matches("Need::of(").count()
-            + source.matches("assemble_candidate(CandidateInputs").count();
-        if count > 0 {
-            constructors.insert(name.to_owned(), count);
+    let mut directories = vec![root.clone()];
+    while let Some(directory) = directories.pop() {
+        for file in std::fs::read_dir(directory).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs")
+                || name.ends_with("_tests.rs")
+                || path.ends_with("tests.rs")
+            {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let count = source.matches("Need::of(").count()
+                + source.matches("assemble_candidate(CandidateInputs").count();
+            if count > 0 {
+                constructors.insert(name.to_owned(), count);
+            }
         }
     }
     assert_eq!(
