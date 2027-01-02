@@ -1260,7 +1260,15 @@ pub(super) async fn drive_manual_configured_check(
     );
     #[cfg(any(test, feature = "test-utils"))]
     super::requests::pause_branch_race(orch, "captured").await;
+    let seating = match (check_request, &seat) {
+        (Some(request), ManualSeat::Requested(_)) => {
+            Some(super::requests::reseat::seating(request.id, check_name).await)
+        }
+        _ => None,
+    };
     let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
+    #[cfg(any(test, feature = "test-utils"))]
+    super::requests::pause_branch_race(orch, "judged").await;
     let batch = check_request.is_some_and(|request| request.batch);
     let check_request = check_request.map(|request| request.id);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
@@ -1268,9 +1276,15 @@ pub(super) async fn drive_manual_configured_check(
         .map_err(|error| error.to_string())?;
     let job_id = contract.context.job_id.clone();
     let request_pin_refusal = request_pin_refusal(orch, placement.as_ref(), &contract);
+    let mut _live_seat = None;
     if let Some(handle) = check_request {
         off_frame(|| record_request_resolution(&db, handle, &contract, judged_seat.as_ref()))
             .await?;
+        if judged_seat.is_some() {
+            use cairn_fleet::handle::AssignmentsFleetInternal as _;
+            _live_seat = Some(orch.fleet.seat_check_request(handle, seat.clone()));
+        }
+        drop(seating);
         if off_frame(|| super::requests::withdrawn_since_capture(orch, &db, &job_id, handle))
             .await?
         {

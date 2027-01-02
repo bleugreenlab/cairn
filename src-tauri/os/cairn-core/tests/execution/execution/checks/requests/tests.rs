@@ -21,6 +21,8 @@ use cairn_fleet::execution_lifetime::{CancelCause, PlacementStop};
 use cairn_fleet::handle::{ColocatedFleetExt as _, CoreFleetExt as _, DispatchFleetExt as _};
 use std::sync::Arc;
 
+mod reseat;
+
 pub(super) async fn row_fixture() -> (tempfile::TempDir, Orchestrator) {
     let (root, orch) = cairn_core::execution::checks::requests::testing::row_fixture().await;
     (root, crate::execution::armed(orch))

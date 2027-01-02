@@ -249,10 +249,17 @@ pub struct CoalescedSubscriber<D> {
     pub seat: seat::Seat,
 }
 
+impl<D> CoalescedSubscriber<D> {
+    fn answers(&self, manual_request_id: &str) -> bool {
+        self.manual_request_id.as_deref() == Some(manual_request_id)
+    }
+}
+
 pub struct InFlightExecution<D, P> {
     pub demand: PlacementDemand,
     pub subscribers: HashMap<RequestIdentity, CoalescedSubscriber<D>>,
     pub publication: P,
+    claimed: bool,
     withdrawn: bool,
     held_behind: Vec<RequestIdentity>,
     open: watch::Sender<()>,
@@ -261,6 +268,12 @@ pub struct InFlightExecution<D, P> {
 pub struct InFlightRegistry<D, P> {
     pub by_key: HashMap<CoalescingKey, InFlightExecution<D, P>>,
     pub subscriber_keys: HashMap<RequestIdentity, CoalescingKey>,
+    pub(crate) requested_seats: HashMap<String, RequestedSeat>,
+}
+
+pub(crate) struct RequestedSeat {
+    pub(crate) seat: seat::CheckSeat,
+    pub(crate) claimed_in: Option<seat::CheckSeat>,
 }
 
 impl<D, P: PublicationForRequest> InFlightRegistry<D, P> {
@@ -337,6 +350,7 @@ impl<D, P: PublicationForRequest> InFlightRegistry<D, P> {
                 demand,
                 subscribers,
                 publication,
+                claimed: false,
                 withdrawn: false,
                 held_behind: Vec::new(),
                 open: watch::channel(()).0,
@@ -353,6 +367,69 @@ pub type SubscriberDetachment<D> = (
 );
 
 impl<D, P> InFlightRegistry<D, P> {
+    pub(crate) fn leaders_answering(&self, manual_request_id: &str) -> Vec<RequestIdentity> {
+        self.by_key
+            .iter()
+            .filter(|(_, execution)| {
+                execution
+                    .subscribers
+                    .values()
+                    .any(|subscriber| subscriber.answers(manual_request_id))
+            })
+            .map(|(key, _)| key.leader.clone())
+            .collect()
+    }
+
+    pub(crate) fn note_claimed(
+        &mut self,
+        leader: &RequestIdentity,
+        seat_of_request: impl Fn(&str) -> Option<seat::CheckSeat>,
+    ) {
+        for execution in self
+            .by_key
+            .iter_mut()
+            .filter(|(key, _)| &key.leader == leader)
+            .map(|(_, execution)| execution)
+        {
+            execution.claimed = true;
+            for request in execution
+                .subscribers
+                .values()
+                .filter_map(|subscriber| subscriber.manual_request_id.as_ref())
+            {
+                if let Some(requested) = self.requested_seats.get_mut(request) {
+                    let seat = seat_of_request(request).unwrap_or_else(|| requested.seat.clone());
+                    requested.claimed_in = Some(seat);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn note_joined(&mut self, key: &CoalescingKey, manual_request_id: &str) {
+        let claimed = self
+            .by_key
+            .get(key)
+            .is_some_and(|execution| execution.claimed);
+        if let Some(requested) = self.requested_seats.get_mut(manual_request_id) {
+            requested.claimed_in = claimed.then(|| requested.seat.clone());
+        }
+    }
+
+    pub(crate) fn set_requested_seat(&mut self, manual_request_id: &str, seat: &seat::CheckSeat) {
+        if let Some(current) = self.requested_seats.get_mut(manual_request_id) {
+            current.seat = seat.clone();
+        }
+        for subscriber in self
+            .by_key
+            .values_mut()
+            .flat_map(|execution| execution.subscribers.values_mut())
+            .filter(|subscriber| subscriber.answers(manual_request_id))
+        {
+            subscriber.seat = seat.seat();
+            subscriber.check_seat = Some(seat.clone());
+        }
+    }
+
     pub fn leader_of(&self, identity: &RequestIdentity) -> Option<RequestIdentity> {
         let key = self.subscriber_keys.get(identity)?;
         self.by_key.contains_key(key).then(|| key.leader.clone())
@@ -448,6 +525,7 @@ impl<D, P> Default for InFlightRegistry<D, P> {
         Self {
             by_key: HashMap::new(),
             subscriber_keys: HashMap::new(),
+            requested_seats: HashMap::new(),
         }
     }
 }
@@ -738,6 +816,14 @@ pub struct SeatSubscriber {
     manual_request_id: Option<String>,
 }
 
+impl SeatSubscriber {
+    pub(crate) fn seat_of_request(&self, manual_request_id: &str) -> Option<seat::CheckSeat> {
+        (self.manual_request_id.as_deref() == Some(manual_request_id))
+            .then(|| self.check_seat.clone())
+            .flatten()
+    }
+}
+
 pub struct SeatSnapshot {
     pub seat: Seat,
     pub subscribers: Vec<SeatSubscriber>,
@@ -791,6 +877,15 @@ impl<H> crate::runtime::FleetRuntime<H> {
         *self.reseat_waiting_probe.lock().unwrap() = Some(arrived);
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn on_reseat_decision_for_test(
+        &self,
+        arrived: std::sync::mpsc::Sender<()>,
+        released: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.reseat_decision_probe.lock().unwrap() = Some((arrived, released));
+    }
+
     pub fn reseat_leader(&self, leader: &RequestIdentity, room_refused: impl FnOnce(Vec<String>)) {
         let Some(entry_id) = self
             .queue
@@ -812,7 +907,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
         placing.seat_reads += 1;
         let read = placing.seat_reads;
         let refusals = self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
-            self.queue.set_seat(&entry_id, snapshot, read, now);
+            if !self.queue.set_seat(&entry_id, snapshot, read, now) {
+                return Default::default();
+            }
             core.set_seat(&entry_id, seat, now, &mut admit)
         });
         if !refusals.is_empty() {

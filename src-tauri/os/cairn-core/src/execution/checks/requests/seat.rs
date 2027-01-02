@@ -190,9 +190,7 @@ async fn target(
             return JudgeTarget::Job(subject.to_string());
         }
         if let ManualCheckRevision::Captured(captured) = revision {
-            if let Some(job_id) = open_pull_request_at(orch, row, &captured.commit_id).await {
-                return JudgeTarget::NamedByCommit(job_id);
-            }
+            return JudgeTarget::NamedByCommit(captured.commit_id.clone());
         }
     }
     JudgeTarget::Decided(SeatReason::NotANodeHead)
@@ -264,11 +262,15 @@ impl SeatJudge {
                 )
                 .await
             }
-            JudgeTarget::NamedByCommit(job_id) => {
-                bounded_reason(
-                    LANE_SNAPSHOT_BOUND,
-                    reason_at_head(orch, &self.row, job_id, judged_commit, true),
-                )
+            JudgeTarget::NamedByCommit(commit) => {
+                bounded_reason(LANE_SNAPSHOT_BOUND, async {
+                    match open_pull_request_at(orch, &self.row, commit).await {
+                        Some(job_id) => {
+                            reason_at_head(orch, &self.row, &job_id, judged_commit, true).await
+                        }
+                        None => SeatReason::NotANodeHead,
+                    }
+                })
                 .await
             }
         };

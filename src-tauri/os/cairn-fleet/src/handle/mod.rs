@@ -18,9 +18,9 @@ mod selection;
 #[cfg(any(test, feature = "test-utils"))]
 mod testing;
 
-pub use assignments::AssignmentsFleetInternal;
 #[cfg(any(test, feature = "test-utils"))]
 pub use assignments::{AssignmentsFleetExt, AssignmentsFleetInternal2};
+pub use assignments::{AssignmentsFleetInternal, RequestedSeatGuard};
 #[cfg(any(test, feature = "test-utils"))]
 pub use check_adoptions::CheckAdoptionsFleetInternal;
 pub use colocated::ColocatedFleetExt;

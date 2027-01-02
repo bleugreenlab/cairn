@@ -297,7 +297,14 @@ impl<H> FleetRuntime<H> {
         refused: impl FnOnce(Vec<String>),
     ) {
         match verdict {
-            queue::ClaimVerdict::Granted => self.dispatcher_claimed(entry_id, executor_id, refused),
+            queue::ClaimVerdict::Granted => {
+                let mut registry = self.in_flight.lock().unwrap();
+                self.queue.with_entry(entry_id, |entry| {
+                    registry.note_claimed(&entry.identity(), |id| entry.seat_of_request(id));
+                });
+                drop(registry);
+                self.dispatcher_claimed(entry_id, executor_id, refused)
+            }
             queue::ClaimVerdict::Lost => {
                 let _ = self.send_to(
                     executor_id,

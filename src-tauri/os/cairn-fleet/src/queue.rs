@@ -166,6 +166,19 @@ impl QueueEntry {
         self.seat
     }
 
+    pub(crate) fn is_claimed(&self) -> bool {
+        matches!(self.state, EntryState::Claimed { .. })
+    }
+
+    pub(crate) fn seat_of_request(
+        &self,
+        manual_request_id: &str,
+    ) -> Option<crate::seat::CheckSeat> {
+        self.seat_subscribers
+            .iter()
+            .find_map(|subscriber| subscriber.seat_of_request(manual_request_id))
+    }
+
     pub fn chain_elided(&self) -> u64 {
         self.chain_elided
     }
@@ -846,18 +859,22 @@ impl ExecutionQueue {
         snapshot: crate::coalescing::SeatSnapshot,
         read: u64,
         now_unix_ms: u64,
-    ) {
+    ) -> bool {
         let mut state = self.entries.lock().unwrap();
+        // WHY: A claim is granted under this lock, so the seat an entry was claimed in is final here.
         let Some(entry) = state
             .entries
             .get_mut(id)
-            .filter(|entry| read > entry.seat_read)
+            .filter(|entry| !matches!(entry.state, EntryState::Claimed { .. }))
         else {
-            return;
+            return false;
         };
+        if read <= entry.seat_read {
+            return true;
+        }
         entry.seat_read = read;
         if entry.seat == snapshot.seat && entry.seat_subscribers == snapshot.subscribers {
-            return;
+            return true;
         }
         let mut rows = Vec::new();
         entry.flush_reoffer(&mut rows);
@@ -871,6 +888,7 @@ impl ExecutionQueue {
         row.scoring_json = scoring.to_string();
         rows.push(row);
         self.journal(rows);
+        true
     }
 
     pub fn headroom_plan(&self, id: &str, now_unix_ms: u64) -> Option<HeadroomPlan> {

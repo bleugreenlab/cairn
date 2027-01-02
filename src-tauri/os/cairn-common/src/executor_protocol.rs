@@ -12565,6 +12565,10 @@ pub struct LearnedResourceEstimate {
 /// compiles from several files instead of one. Its code moved unchanged, so it
 /// makes the same requests, sends the same reports and keeps the same files on
 /// disk, and a runner gets nothing wrong talking to an older executor.
+///
+/// The runner can change the seat of a requested check while it waits, when the
+/// node it checks hands off. A seat ranks work inside the runner's own queue and
+/// is never sent, so an older executor sees the same offers in another order.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]

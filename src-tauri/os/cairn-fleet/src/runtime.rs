@@ -31,6 +31,10 @@ pub struct FleetRuntime<H = ()> {
     pub in_flight: Mutex<crate::coalescing::FleetInFlight<H>>,
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) reseat_waiting_probe: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) reseat_decision_probe:
+        Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     pub host_runtime: Option<tokio::runtime::Handle>,
 
     deferred_acks: Mutex<HashMap<String, Vec<(String, String)>>>,
@@ -217,6 +221,8 @@ impl<H> Default for FleetRuntime<H> {
             in_flight: Default::default(),
             #[cfg(any(test, feature = "test-utils"))]
             reseat_waiting_probe: Default::default(),
+            #[cfg(any(test, feature = "test-utils"))]
+            reseat_decision_probe: Default::default(),
             host_runtime: Default::default(),
             request_publication: Default::default(),
             publication_observer: Default::default(),

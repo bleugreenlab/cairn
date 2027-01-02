@@ -18,6 +18,8 @@ pub(crate) mod compile_hold;
 pub mod delivery;
 #[doc(hidden)]
 pub mod planned;
+#[doc(hidden)]
+pub mod reseat;
 pub mod seat;
 mod supersession;
 mod withdrawal;
@@ -2542,6 +2544,7 @@ pub async fn settle_row(
         }
     }
     super::handoff::on_settled(orch, row, &answer).await;
+    reseat::after_settled(orch, row);
     signal_armed_merges(orch, db, row).await;
     delivery::announce(orch, db, row, &answer, requester_parked).await;
     true

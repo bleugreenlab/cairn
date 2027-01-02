@@ -414,6 +414,14 @@ impl DispatchFleetInternal for Fleet {
         let (tx, rx) = oneshot::channel();
         let (physical, newly_claimed) = {
             let mut registry = self.in_flight.lock().unwrap();
+            // WHY: A caller resubmits with the seat it was first given, which a handoff can have
+            // changed since.
+            let seat = item
+                .manual_request_id
+                .as_ref()
+                .and_then(|id| registry.requested_seats.get(id))
+                .map(|requested| requested.seat.clone())
+                .unwrap_or(seat);
             let (key, opened) = registry.admit(
                 item.result_identity.clone(),
                 &demand,
@@ -429,6 +437,7 @@ impl DispatchFleetInternal for Fleet {
                 },
             );
             if let Some(handle) = &item.manual_request_id {
+                registry.note_joined(&key, handle);
                 let publication = &registry.by_key[&key].publication;
                 manual_publications.push((handle.clone(), publication.id().to_string()));
             }

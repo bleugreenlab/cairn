@@ -211,7 +211,7 @@ pub fn arm_on_pr_artifact<'a>(
     orch: &'a Orchestrator,
     job_id: &'a str,
 ) -> SendFuture<'a, Result<Armed, String>> {
-    Box::pin(arm(orch, job_id, CheckWhen::Handoff, None))
+    Box::pin(arm_handoff(orch, job_id, None))
 }
 
 pub(crate) fn arm_at_submission<'a>(
@@ -219,7 +219,15 @@ pub(crate) fn arm_at_submission<'a>(
     job_id: &'a str,
     head: &'a str,
 ) -> SendFuture<'a, Result<Armed, String>> {
-    Box::pin(arm(orch, job_id, CheckWhen::Handoff, Some(head)))
+    Box::pin(arm_handoff(orch, job_id, Some(head)))
+}
+
+// WHY: The node counts as handed off even where nothing is armed, and its waiting requests are judged
+// only once the handoff's own lanes are stored, or one would be promoted beside the lane it repeats.
+async fn arm_handoff(orch: &Orchestrator, job_id: &str, at: Option<&str>) -> Result<Armed, String> {
+    let armed = arm(orch, job_id, CheckWhen::Handoff, at).await;
+    requests::reseat::after_handoff(orch, job_id);
+    armed
 }
 
 #[doc(hidden)]

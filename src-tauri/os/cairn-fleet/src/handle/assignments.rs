@@ -7,9 +7,33 @@ use super::*;
 
 use crate::placement_state::Delivery;
 
+#[must_use]
+pub struct RequestedSeatGuard {
+    pool: Fleet,
+    request_id: String,
+}
+
+impl Drop for RequestedSeatGuard {
+    fn drop(&mut self) {
+        self.pool
+            .in_flight
+            .lock()
+            .unwrap()
+            .requested_seats
+            .remove(&self.request_id);
+    }
+}
+
 #[doc(hidden)]
 pub trait AssignmentsFleetInternal {
     fn reseat_leader(&self, leader: &RequestIdentity);
+    fn seat_check_request(
+        &self,
+        request_id: &str,
+        seat: crate::seat::CheckSeat,
+    ) -> RequestedSeatGuard;
+    fn check_request_awaits_room(&self, request_id: &str) -> bool;
+    fn reseat_check_request(&self, request_id: &str, seat: &crate::seat::CheckSeat) -> bool;
     #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::result_large_err)]
     fn join_dispatcher(
@@ -40,6 +64,95 @@ impl AssignmentsFleetInternal for Fleet {
     fn reseat_leader(&self, leader: &RequestIdentity) {
         self.as_ref()
             .reseat_leader(leader, |rooms| self.note_room_refusal(rooms));
+    }
+
+    fn seat_check_request(
+        &self,
+        request_id: &str,
+        seat: crate::seat::CheckSeat,
+    ) -> RequestedSeatGuard {
+        self.in_flight.lock().unwrap().requested_seats.insert(
+            request_id.to_string(),
+            crate::coalescing::RequestedSeat {
+                seat,
+                claimed_in: None,
+            },
+        );
+        RequestedSeatGuard {
+            pool: self.clone(),
+            request_id: request_id.to_string(),
+        }
+    }
+
+    fn check_request_awaits_room(&self, request_id: &str) -> bool {
+        let leaders = {
+            let registry = self.in_flight.lock().unwrap();
+            if !registry.requested_seats.contains_key(request_id) {
+                return false;
+            }
+            registry.leaders_answering(request_id)
+        };
+        !leaders.iter().any(|leader| {
+            self.queue
+                .with_entry_by_identity(leader, |entry| entry.is_claimed())
+                .unwrap_or(false)
+        })
+    }
+
+    fn reseat_check_request(&self, request_id: &str, seat: &crate::seat::CheckSeat) -> bool {
+        let (previous, leaders) = {
+            let mut registry = self.in_flight.lock().unwrap();
+            let Some(requested) = registry.requested_seats.get(request_id) else {
+                return false;
+            };
+            let previous = requested.seat.clone();
+            registry.set_requested_seat(request_id, seat);
+            (previous, registry.leaders_answering(request_id))
+        };
+        for leader in &leaders {
+            self.reseat_leader(leader);
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some((arrived, released)) = self.reseat_decision_probe.lock().unwrap().take() {
+            let _ = arrived.send(());
+            let _ = released.recv();
+        }
+        let leaders = {
+            let mut registry = self.in_flight.lock().unwrap();
+            let leaders = registry.leaders_answering(request_id);
+            let entry = leaders.iter().find_map(|leader| {
+                self.queue.with_entry_by_identity(leader, |entry| {
+                    entry
+                        .is_claimed()
+                        .then(|| entry.seat_of_request(request_id))
+                })
+            });
+            let Some(requested) = registry.requested_seats.get(request_id) else {
+                return false;
+            };
+            // WHY: The request can be queued and claimed while this runs, so that it was claimed does
+            // not say in which seat. A claimed entry keeps the seat it was claimed in; without an entry
+            // the last claim's is remembered, and an unclaimed request can only start in the new one.
+            let changed = match entry {
+                Some(None) => true,
+                Some(Some(claimed_in)) => {
+                    claimed_in.as_ref().or(requested.claimed_in.as_ref()) == Some(seat)
+                }
+                None => requested
+                    .claimed_in
+                    .as_ref()
+                    .is_none_or(|claimed_in| claimed_in == seat),
+            };
+            if changed {
+                return true;
+            }
+            registry.set_requested_seat(request_id, &previous);
+            leaders
+        };
+        for leader in &leaders {
+            self.reseat_leader(leader);
+        }
+        false
     }
 
     #[cfg(any(test, feature = "test-utils"))]
