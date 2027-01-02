@@ -38,7 +38,7 @@ pub struct OneUseKey<'a> {
     pub destroy: &'a (dyn Fn(&str) -> Result<(), String> + Sync),
 }
 
-fn write(home: &Path, record: &MoveRecord) -> Result<(), String> {
+pub(super) fn write(home: &Path, record: &MoveRecord) -> Result<(), String> {
     write_record(home, record).map_err(|error| format!("The move could not be recorded: {error}"))
 }
 
@@ -281,7 +281,7 @@ pub async fn lift(
     write(home, &record)
 }
 
-async fn has(db: &LocalDb, move_id: &str, act: MoveAct) -> Result<bool, String> {
+pub(super) async fn has(db: &LocalDb, move_id: &str, act: MoveAct) -> Result<bool, String> {
     Ok(installation_moves::list(db, move_id)
         .await
         .map_err(|error| error.to_string())?

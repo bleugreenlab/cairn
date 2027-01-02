@@ -1,4 +1,4 @@
-use super::{DbError, DbResult, LocalDb, RowExt};
+use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::Value;
 
 pub const RUN_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
@@ -170,13 +170,27 @@ pub async fn instance_id(db: &LocalDb, now_ms: i64) -> DbResult<String> {
 
 pub async fn fork_instance(db: &LocalDb, now_ms: i64) -> DbResult<String> {
     let fresh = uuid::Uuid::new_v4().to_string();
-    db.execute("DELETE FROM backup_instance", ()).await?;
-    db.execute(
-        "INSERT INTO backup_instance (singleton, instance_id, created_at) VALUES (1, ?1, ?2)",
-        (fresh.as_str(), now_ms),
-    )
+    let id = fresh.clone();
+    db.write(move |conn| {
+        let id = id.clone();
+        Box::pin(async move { set_instance_id_conn(conn, &id, now_ms).await })
+    })
     .await?;
     Ok(fresh)
+}
+
+pub async fn set_instance_id_conn(
+    conn: &TrackedConnection,
+    instance_id: &str,
+    now_ms: i64,
+) -> DbResult<()> {
+    conn.execute("DELETE FROM backup_instance", ()).await?;
+    conn.execute(
+        "INSERT INTO backup_instance (singleton, instance_id, created_at) VALUES (1, ?1, ?2)",
+        (instance_id.to_string(), now_ms),
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn start_run(

@@ -179,6 +179,26 @@ pub async fn load(
         .map(|(approval, _)| approval))
 }
 
+// WHY: what was approved, also once that approval no longer counts.
+pub(super) async fn approved_terms(
+    db: &LocalDb,
+    move_id: &str,
+) -> Result<Option<MoveTerms>, String> {
+    installation_moves::list(db, move_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .rev()
+        .find(|event| event.act == MoveAct::Approved)
+        .map(|event| approved_detail(event.detail).map(|detail| detail.terms))
+        .transpose()
+}
+
+fn approved_detail(detail: serde_json::Value) -> Result<ApprovedDetail, String> {
+    serde_json::from_value(detail)
+        .map_err(|error| format!("The move's approval cannot be read: {error}"))
+}
+
 pub(super) async fn journaled(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -191,17 +211,14 @@ pub(super) async fn journaled(
         .into_iter()
         .rev()
         .find(|event| {
-            matches!(
-                event.act,
-                MoveAct::Approved | MoveAct::Abandoned | MoveAct::Lifted
-            )
+            matches!(event.act, MoveAct::Approved | MoveAct::Abandoned)
+                || event.act.closes_release()
         })
         .filter(|event| event.act == MoveAct::Approved)
     else {
         return Ok(None);
     };
-    let detail: ApprovedDetail = serde_json::from_value(event.detail)
-        .map_err(|error| format!("The move's approval cannot be read: {error}"))?;
+    let detail = approved_detail(event.detail)?;
     let (ceremony, proof) = ceremonies::settled_operator_act(db, scope, &detail.ceremony_id)
         .await
         .map_err(|error| error.to_string())?

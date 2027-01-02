@@ -125,6 +125,9 @@ pub const MAC_APP_COMMANDS: &[&str] = &[
     // sends the runner on the way is in `DESKTOP_NATIVE_STEPS`.
     "installation_move_send",
     "installation_move_finish",
+    "installation_move_override_describe",
+    "installation_move_override",
+    "installation_move_old_copy",
     "installation_return_state",
     "installation_return_fetch",
     "installation_return_finish",

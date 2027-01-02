@@ -15,11 +15,10 @@ pub enum MoveAct {
     Started,
     Retired,
     Overridden,
-    SourceDestroyed,
 }
 
 impl MoveAct {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::Approved,
         Self::Quieted,
         Self::Abandoned,
@@ -29,8 +28,11 @@ impl MoveAct {
         Self::Started,
         Self::Retired,
         Self::Overridden,
-        Self::SourceDestroyed,
     ];
+
+    pub fn closes_release(self) -> bool {
+        matches!(self, Self::Lifted | Self::Overridden)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -43,7 +45,6 @@ impl MoveAct {
             Self::Started => "started",
             Self::Retired => "retired",
             Self::Overridden => "overridden",
-            Self::SourceDestroyed => "source_destroyed",
         }
     }
 
@@ -146,7 +147,7 @@ pub async fn unresolved_release(db: &LocalDb) -> DbResult<Option<String>> {
     let steps = db
         .query_all(
             "SELECT move_id, act FROM installation_move_events \
-             WHERE act IN ('released','retired','lifted') ORDER BY rowid",
+             WHERE act IN ('released','retired','lifted','overridden') ORDER BY rowid",
             (),
             |row| Ok((row.text(0)?, row.text(1)?)),
         )
@@ -154,7 +155,7 @@ pub async fn unresolved_release(db: &LocalDb) -> DbResult<Option<String>> {
     let mut standing = Vec::new();
     for (move_id, act) in steps {
         standing.retain(|released| *released != move_id);
-        if act != MoveAct::Lifted.as_str() {
+        if !MoveAct::parse(&act).is_some_and(MoveAct::closes_release) {
             standing.push(move_id);
         }
     }
@@ -239,7 +240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lift_clears_only_the_release_of_its_own_move() {
+    async fn a_lift_or_an_override_clears_only_the_release_of_its_own_move() {
         let db = crate::storage::migrated_test_db("installation-move-lifts").await;
         for (move_id, act, standing) in [
             ("move-1", MoveAct::Released, Some("move-1")),
@@ -251,6 +252,8 @@ mod tests {
             ("move-3", MoveAct::Lifted, None),
             ("move-3", MoveAct::Released, Some("move-3")),
             ("move-4", MoveAct::Retired, Some("move-4")),
+            ("move-3", MoveAct::Overridden, Some("move-4")),
+            ("move-4", MoveAct::Overridden, None),
         ] {
             record(&db, &fixture_event(move_id, act)).await.unwrap();
             assert_eq!(

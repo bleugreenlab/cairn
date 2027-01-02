@@ -66,6 +66,7 @@ string fields are displayed.
 | `storage.backup.destination.remove` | `destination`, `from`, `to` |
 | `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers`, optional `reserved_by_machine`, `ran_executor` |
 | `installation.move` | `move_id`, `direction` (`outbound` or `return`), `target_name`, `target_home`, `source_machine`, `source_home`, `offer_fingerprint`, `recipient_key_fingerprint`, `gui_certificate_pin`, `ssh_host_key_fingerprints` (comma-separated), `release_by_ms` (integer), `snapshot_id`, `manifest_sha256` |
+| `installation.move_override` | `move_id`, `machine`, `home`, `released_at_ms` (integer), `backup_instance_id` |
 
 The runner encodes a `remote_client.enroll` act only when `host_identifiers`
 includes the device's machine id; see
@@ -90,6 +91,12 @@ A security key shows only a touch, so an outbound move it signs also needs
 Touch ID or the password on the Mac. That second check cannot be verified later,
 and a stored security key signature is reported as a touch. A return approved
 from an enrolled Mac needs the Mac key.
+
+An `installation.move_override` act starts a released home again. Only the Mac key signs
+it, and only through `cairn-orch move override` on that Mac. `home` is the resolved path,
+and `backup_instance_id` is the new id the home's backups are kept under afterwards. Its
+summary states what is lost; see
+[starting the old copy again](../cairn-orch.md#starting-the-old-copy-again).
 
 ### Storage settings acts
 
@@ -476,3 +483,15 @@ Hex bytes:
 ```
 
 SHA-256: `4d38e68e724cc95a56dc146561f7cd3b5af1b0a2d0d7a6725846ae5e0bd50ec1`
+
+### installation.move_override
+
+Summary: Start Cairn on this Mac again
+
+Hex bytes:
+
+```text
+636169726e2e6f70657261746f725f6163742e76310000010000001a696e7374616c6c6174696f6e2e6d6f76655f6f76657272696465000100000009696e7374616c6c2d3100000018617070726f76616c732e636169726e2e636f6d7075746572303030303030303030303030303030303030303030303030303030303030303000000000000003e8000000000001d8a80000001d537461727420436169726e206f6e2074686973204d616320616761696e0005000000076d6f76655f696401000000066d6f76652d31000000076d616368696e6501000000056d61632d3100000004686f6d6501000000102f55736572732f6f702f2e636169726e0000000e72656c65617365645f61745f6d730200000000000003e8000000126261636b75705f696e7374616e63655f696401000000086261636b75702d32
+```
+
+SHA-256: `62113f23eb7329786250086e2b1540881e68eee1aa38679c38e240e9ccc89161`

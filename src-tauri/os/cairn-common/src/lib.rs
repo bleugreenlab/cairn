@@ -73,6 +73,7 @@ pub mod maintenance;
 pub mod mcp_address;
 pub mod mcp_readiness;
 pub mod memory;
+pub mod move_override;
 pub mod net;
 pub mod node_profile;
 pub mod object_grant;

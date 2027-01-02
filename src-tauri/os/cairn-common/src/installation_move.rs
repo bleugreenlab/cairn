@@ -137,6 +137,13 @@ fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(crate) fn ceremony_nonce(ceremony_id: &str) -> Result<&[u8; 32], String> {
+    ceremony_id
+        .strip_prefix("skc_")
+        .and_then(|suffix| suffix.as_bytes().try_into().ok())
+        .ok_or_else(|| "Invalid ceremony nonce".into())
+}
+
 pub const RELEASE_WINDOW_MS: i64 = 12 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,10 +228,7 @@ impl MoveTerms {
             .snapshot
             .made_at()
             .ok_or("The move's snapshot does not say when it was made")?;
-        let nonce = ceremony_id
-            .strip_prefix("skc_")
-            .and_then(|suffix| suffix.as_bytes().try_into().ok())
-            .ok_or("Invalid ceremony nonce")?;
+        let nonce = ceremony_nonce(ceremony_id)?;
         let time = |ms: i64| u64::try_from(ms).map_err(|error| error.to_string());
         let release_by_ms = time(self.release_by_ms)?;
         let window =

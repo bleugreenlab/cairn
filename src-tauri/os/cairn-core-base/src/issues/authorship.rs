@@ -76,6 +76,44 @@ pub fn installation_machine_appearance(
         .map_err(|e| db_internal(format!("invalid installation appearance snapshot: {e}")))
 }
 
+pub fn desktop_credential(credential: &str, at: i64) -> DbResult<VerificationRecord> {
+    let invalid = |e| db_internal(format!("invalid desktop verification: {e}"));
+    VerificationRecord::new(
+        VerificationMethod::DesktopCredential,
+        VerificationStatus::Verified,
+        None,
+        None,
+        None,
+        Some(cairn_common::identity::CredentialRef::new(credential).map_err(invalid)?),
+        VerificationStrength::new("local_shared_secret").map_err(invalid)?,
+        at,
+        Vec::new(),
+    )
+    .map_err(invalid)
+}
+
+pub fn desktop_appearance(
+    device_id: &str,
+    verification: VerificationRecord,
+    at: i64,
+) -> DbResult<AppearanceSnapshot> {
+    let invalid = |e| db_internal(format!("invalid desktop appearance: {e}"));
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::AuthenticatedDesktop,
+        Address::Desktop {
+            device_id: device_id.to_string(),
+        },
+        verification,
+        at,
+        None,
+    )
+    .map_err(invalid)?;
+    let machine = PrincipalRef::Machine {
+        device_id: device_id.to_string(),
+    };
+    AppearanceSnapshot::new(machine, evidence, vec![], None).map_err(invalid)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueAuthorship {
     pub author: PrincipalRef,

@@ -60,6 +60,8 @@ pub enum OperatorActType {
     CairnosJoin,
     #[serde(rename = "installation.move")]
     InstallationMove,
+    #[serde(rename = "installation.move_override")]
+    InstallationMoveOverride,
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +112,7 @@ impl OperatorActType {
             Self::CairnosInstall => "cairnos.install",
             Self::CairnosJoin => "cairnos.join",
             Self::InstallationMove => "installation.move",
+            Self::InstallationMoveOverride => "installation.move_override",
         }
     }
 }
@@ -129,6 +132,13 @@ pub enum OperatorAct<'a> {
         release_by_ms: u64,
         snapshot_id: &'a str,
         manifest_sha256: &'a str,
+    },
+    InstallationMoveOverride {
+        move_id: &'a str,
+        machine: &'a str,
+        home: &'a str,
+        released_at_ms: u64,
+        backup_instance_id: &'a str,
     },
     RemoteClientEnroll {
         display_name: &'a str,
@@ -269,6 +279,22 @@ impl<'a> OperatorAct<'a> {
                     ("release_by_ms", Integer(release_by_ms)),
                     ("snapshot_id", Text(snapshot_id)),
                     ("manifest_sha256", Text(manifest_sha256)),
+                ],
+            ),
+            Self::InstallationMoveOverride {
+                move_id,
+                machine,
+                home,
+                released_at_ms,
+                backup_instance_id,
+            } => (
+                InstallationMoveOverride,
+                vec![
+                    ("move_id", Text(move_id)),
+                    ("machine", Text(machine)),
+                    ("home", Text(home)),
+                    ("released_at_ms", Integer(released_at_ms)),
+                    ("backup_instance_id", Text(backup_instance_id)),
                 ],
             ),
             Self::RemoteClientEnroll {
@@ -1495,6 +1521,19 @@ mod tests {
                     authority: "agents",
                 },
                 "Let agents merge into demo's base branch",
+            )
+            .unwrap(),
+        );
+        assert_vector(
+            fixture(
+                &OperatorAct::InstallationMoveOverride {
+                    move_id: "move-1",
+                    machine: "mac-1",
+                    home: "/Users/op/.cairn",
+                    released_at_ms: 1000,
+                    backup_instance_id: "backup-2",
+                },
+                "Start Cairn on this Mac again",
             )
             .unwrap(),
         );

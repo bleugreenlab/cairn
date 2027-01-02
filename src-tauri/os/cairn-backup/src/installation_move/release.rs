@@ -215,6 +215,12 @@ async fn journal_release(
     let events = installation_moves::list(db, move_id)
         .await
         .map_err(|error| error.to_string())?;
+    if events.iter().any(|event| event.act == MoveAct::Overridden) {
+        return Err(
+            "this machine's old copy was started again. Run `cairn-orch move override` again to finish that"
+                .into(),
+        );
+    }
     if events.iter().any(|event| event.act == MoveAct::Lifted) {
         return Err(
             "this move was taken back. Run `cairn-orch move lift` again to finish that".into(),
