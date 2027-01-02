@@ -118,6 +118,63 @@ pub enum BrowserCommand {
     },
 }
 
+impl BrowserCommand {
+    pub fn browser_id(&self) -> Option<&str> {
+        match self {
+            Self::Open { id, .. }
+            | Self::OpenForRead { id, .. }
+            | Self::Navigate { id, .. }
+            | Self::Back { id }
+            | Self::Forward { id }
+            | Self::Reload { id, .. }
+            | Self::Bridge { id, .. }
+            | Self::Capture { id, .. }
+            | Self::ClearData { id, .. }
+            | Self::BeginRenderPriming { id }
+            | Self::EndRenderPriming { id }
+            | Self::Close { id, .. } => Some(id),
+            Self::RenderPage { .. } => None,
+        }
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::OpenForRead { request_id, .. }
+            | Self::Bridge { request_id, .. }
+            | Self::Capture { request_id, .. }
+            | Self::ClearData { request_id, .. }
+            | Self::RenderPage { request_id, .. } => Some(request_id),
+            Self::Open { .. }
+            | Self::Navigate { .. }
+            | Self::Back { .. }
+            | Self::Forward { .. }
+            | Self::Reload { .. }
+            | Self::BeginRenderPriming { .. }
+            | Self::EndRenderPriming { .. }
+            | Self::Close { .. } => None,
+        }
+    }
+}
+
+pub const BROWSER_COMMAND_EVENT: &str = "browser-command";
+
+pub const BROWSER_REPLY: &str = "submit_browser_bridge_reply";
+pub const BROWSER_NETWORK_REPORT: &str = "submit_browser_network_capture";
+
+// WHY: an enrolled Mac sends these inside `remote_browser_report`, its only way to answer, so the
+// commands themselves stay refused to every remote device.
+pub const REMOTE_BROWSER_REPORT: &str = "remote_browser_report";
+pub const BROWSER_REPORTS: &[&str] = &[
+    BROWSER_REPLY,
+    BROWSER_NETWORK_REPORT,
+    "_desktop_browser_nav_event",
+    "_desktop_update_browser_url_title",
+];
+
+pub const NO_BROWSER_HOST: &str = "no Mac with the Cairn app open is connected, and the browser runs in that app. Open Cairn on the Mac, then try again";
+
+pub const BROWSER_HOST_LOST: &str = "the Mac that runs the browser disconnected before it answered, so this may or may not have taken effect. Try again once it reconnects";
+
 // WHY: Before the first commit, WebKit can queue eval without ever invoking completion; reply immediately instead of timing out.
 pub const BRIDGE_PAGE_NOT_COMMITTED: &str =
     "page has not loaded yet; retry once navigation commits";

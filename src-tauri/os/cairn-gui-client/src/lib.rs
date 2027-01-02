@@ -3,6 +3,8 @@ pub mod approval;
 mod bootstrap;
 #[cfg(feature = "bridge")]
 pub mod bridge;
+#[cfg(feature = "bridge")]
+pub mod browser;
 mod bundle;
 mod client;
 mod dial;

@@ -6,6 +6,7 @@ use tokio::task::JoinHandle;
 
 use crate::approval::{Approvals, Approver};
 use crate::bridge::{Bridge, Config, Dead, Device, LinkReport, LinkState, Upstream, CODE_TTL};
+use crate::browser::{BrowserHost, BrowserLink};
 use crate::{
     ActiveBundle, BundleCache, DeviceStore, Error, GuiClient, KeyLoader, LocalCommands,
     RunnerIdentity, TailnetTcp,
@@ -17,6 +18,7 @@ pub struct Endpoint {
     pub staged_bundle: Option<String>,
     pub approver: Option<Arc<dyn Approver>>,
     pub local: Option<Arc<dyn LocalCommands>>,
+    pub browser: Option<Arc<dyn BrowserHost>>,
 }
 
 pub struct BridgeSession {
@@ -26,6 +28,7 @@ pub struct BridgeSession {
     approvals: Option<Arc<Approvals>>,
     maintenance: Mutex<()>,
     server: JoinHandle<std::io::Result<()>>,
+    _browser: Option<BrowserLink>,
 }
 
 async fn maintain(
@@ -108,7 +111,12 @@ impl BridgeSession {
         })
         .await?;
         let server = cairn_common::task::spawn(bridge.clone().serve(listener));
+        let browser = client
+            .clone()
+            .zip(endpoint.browser)
+            .map(|(client, host)| BrowserLink::start(client, host));
         Ok(Self {
+            _browser: browser,
             client,
             cache,
             bridge,

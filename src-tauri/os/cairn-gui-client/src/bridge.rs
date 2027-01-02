@@ -1737,6 +1737,8 @@ mod tests {
         for command in [
             "voice_status",
             "create_browser",
+            "submit_browser_bridge_reply",
+            "remote_browser_report",
             "secret_store_reset",
             "operator_act_key_prepare",
             "remote_client_enroll",

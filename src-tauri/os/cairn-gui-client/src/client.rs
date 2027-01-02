@@ -8,7 +8,7 @@ use bytes::Bytes;
 use cairn_common::pinned_tls::{self, Pins};
 use cairn_common::remote_gui::{
     signed_message, DeviceStatus, HostReport, Manifest, Refusal, RefusalBody, AUTHORIZATION_SCHEME,
-    DEVICE, DEVICE_RELEASE, EXPORTER_LABEL, NONCE_HEADER, RESUME_HEADER, SIGNATURE_HEADER,
+    BROWSER, DEVICE, DEVICE_RELEASE, EXPORTER_LABEL, NONCE_HEADER, RESUME_HEADER, SIGNATURE_HEADER,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -673,13 +673,12 @@ impl GuiClient {
         })
     }
 
+    pub async fn browser_commands(&self) -> Result<GuiSocket, Error> {
+        self.open_socket(Spec::get(BROWSER)).await
+    }
+
     pub async fn events(&self, resume: Option<&str>) -> Result<GuiSocket, Error> {
-        let key = generate_key();
-        let mut spec = Spec::get(EVENTS)
-            .header("connection", "Upgrade")
-            .header("upgrade", "websocket")
-            .header("sec-websocket-version", "13")
-            .header("sec-websocket-key", key.clone());
+        let mut spec = Spec::get(EVENTS);
         if let Some(token) = resume {
             if HeaderValue::from_str(token).is_err() {
                 return Err(Error::Protocol(
@@ -688,6 +687,16 @@ impl GuiClient {
             }
             spec = spec.header(RESUME_HEADER, token);
         }
+        self.open_socket(spec).await
+    }
+
+    async fn open_socket(&self, spec: Spec) -> Result<GuiSocket, Error> {
+        let key = generate_key();
+        let spec = spec
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", key.clone());
         let mut tried = Vec::new();
         let mut refused = Error::Revoked;
         let mut response = loop {

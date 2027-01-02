@@ -168,6 +168,8 @@ pub const MAC_APP_COMMANDS: &[&str] = &[
 
 const MAC_APP: &str = "it needs the Mac app's own window, not a remote one";
 
+const BROWSER_ANSWER: &str = "only the Mac app's own code answers for the browser it runs";
+
 const CONNECTION_SCREEN: &str =
     "keys and enrolled devices are managed in the Cairn app: choose Connection… in the menu bar";
 
@@ -195,7 +197,11 @@ pub fn remote_page_exceptions() -> impl Iterator<Item = (&'static str, &'static 
             .iter()
             .filter(|(command, _, _)| native_client_may_ask(command))
             .map(|(command, _, _)| (*command, CONNECTION_SCREEN))
-            .chain(MAC_APP_COMMANDS.iter().map(|command| (*command, MAC_APP))),
+            .chain(MAC_APP_COMMANDS.iter().map(|command| (*command, MAC_APP)))
+            .chain(std::iter::once((
+                crate::desktop_protocol::REMOTE_BROWSER_REPORT,
+                BROWSER_ANSWER,
+            ))),
     )
 }
 

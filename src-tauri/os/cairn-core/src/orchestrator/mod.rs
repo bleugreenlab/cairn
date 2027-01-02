@@ -248,6 +248,7 @@ pub struct OrchestratorBuilder {
     api_config: ApiConfig,
     effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
     browser_command_tx: Option<cairn_core_base::browsers::BrowserCommandTx>,
+    browser_host: Option<cairn_core_base::browsers::BrowserHostProbe>,
     model_catalog: Arc<RwLock<HashMap<String, ProviderModelCatalog>>>,
     catalog_rediscovery: bool,
     host_memory: Arc<dyn crate::agent_process::memory::MemoryProbe>,
@@ -507,6 +508,7 @@ impl OrchestratorBuilder {
             api_config: ApiConfig::default(),
             effect_tx: None,
             browser_command_tx: None,
+            browser_host: None,
             model_catalog: Arc::new(RwLock::new(HashMap::new())),
             catalog_rediscovery: !cfg!(any(test, feature = "test-utils")),
             host_memory: default_host_memory(),
@@ -763,6 +765,11 @@ impl OrchestratorBuilder {
         self
     }
 
+    pub fn browser_host(mut self, probe: cairn_core_base::browsers::BrowserHostProbe) -> Self {
+        self.browser_host = Some(probe);
+        self
+    }
+
     // WHY: no task spawned here may hold a strong `Orchestrator` clone, or every
     // channel it owns stays open after the caller drops it; long-lived workers
     // start through the host-called `start_*` methods.
@@ -998,6 +1005,7 @@ impl OrchestratorBuilder {
             effect_permits: cairn_workflow::runtime::EffectPermits::default(),
             execution_sweeps: Arc::new(cairn_workflow::advancement::ExecutionSweeps::new()),
             browser_command_tx: self.browser_command_tx,
+            browser_host: self.browser_host,
             browser_loading: Arc::new(Mutex::new(HashMap::new())),
             browser_refusals: Arc::default(),
             browser_turns: Arc::default(),
@@ -1773,6 +1781,8 @@ pub struct Orchestrator {
     pub(crate) execution_sweeps: Arc<cairn_workflow::advancement::ExecutionSweeps>,
 
     pub browser_command_tx: Option<cairn_core_base::browsers::BrowserCommandTx>,
+
+    browser_host: Option<cairn_core_base::browsers::BrowserHostProbe>,
 
     pub browser_loading: Arc<Mutex<HashMap<String, bool>>>,
 
@@ -2580,6 +2590,39 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .current
             .map(|(_, pid)| pid)
+    }
+
+    pub fn browser_host(&self) -> cairn_core_base::browsers::BrowserHost {
+        self.browser_host
+            .as_ref()
+            .map_or(cairn_core_base::browsers::BrowserHost::Here, |probe| {
+                probe()
+            })
+    }
+
+    pub fn require_browser_host(&self) -> Result<(), String> {
+        match self.browser_host() {
+            cairn_core_base::browsers::BrowserHost::Absent => {
+                Err(cairn_common::desktop_protocol::NO_BROWSER_HOST.to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // WHY: nothing more will be reported about these panes, and anyone waiting on one, loading or not,
+    // would wait out a whole budget. The event names no address, which tells it apart from a page the
+    // browser refused.
+    pub fn lose_browser_panes(&self, panes: impl IntoIterator<Item = String>) {
+        use cairn_core_base::browsers::{BrowserNavEvent, NavPhase};
+        for browser_id in panes {
+            self.set_browser_loading(&browser_id, false);
+            let _ = self.browser_nav_events.send(BrowserNavEvent {
+                browser_id,
+                url: String::new(),
+                phase: NavPhase::Refused,
+                reason: Some(cairn_common::desktop_protocol::BROWSER_HOST_LOST.to_string()),
+            });
+        }
     }
 
     pub fn set_browser_loading(&self, browser_id: &str, loading: bool) {

@@ -7,6 +7,15 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::storage::{DbResult, LocalDb, RowExt};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserHost {
+    Here,
+    OtherMachine,
+    Absent,
+}
+
+pub type BrowserHostProbe = std::sync::Arc<dyn Fn() -> BrowserHost + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobBrowser {
     pub id: String,
@@ -988,7 +997,7 @@ impl std::fmt::Display for RenderUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoDesktop => f.write_str("this host has no desktop app (headless or server)"),
-            Self::NotConnected => f.write_str("the desktop app is not connected"),
+            Self::NotConnected => f.write_str(cairn_common::desktop_protocol::NO_BROWSER_HOST),
             Self::Unsupported => {
                 f.write_str("rendering needs the macOS desktop app, and this one is not")
             }
@@ -1093,7 +1102,9 @@ pub async fn render_page(
         Some("isolation_unavailable") => RenderUnavailable::IsolationUnavailable,
         Some("load_failed") => RenderUnavailable::LoadFailed(error),
         Some("timeout") => RenderUnavailable::Timeout,
-        None if error == "no browser host connected" => RenderUnavailable::NotConnected,
+        None if error == cairn_common::desktop_protocol::NO_BROWSER_HOST => {
+            RenderUnavailable::NotConnected
+        }
         _ => RenderUnavailable::Failed(error),
     })
 }

@@ -5,6 +5,7 @@ use cairn_uri::CairnResource;
 use crate::browsers::{
     browser_bridge_roundtrip, browser_clear_data_roundtrip, resolve_browser_target, BRIDGE_TIMEOUT,
 };
+use cairn_common::desktop_protocol::BROWSER_HOST_LOST;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::browsers::{
     ensure_open_browser, find_browser_by_scope_and_slug, mark_browser_closed, BridgeRequest,
@@ -89,7 +90,15 @@ enum NavOutcome {
     Nothing,
 }
 
+fn require_host(orch: &Orchestrator, slug: &str) -> Result<(), String> {
+    orch.require_browser_host()
+        .map_err(|missing| format!("Browser '{slug}': {missing}."))
+}
+
 fn refusal_text(event: BrowserNavEvent) -> String {
+    if event.url.is_empty() {
+        return event.reason.unwrap_or_default();
+    }
     BrowserRefusal {
         url: event.url,
         reason: event
@@ -132,7 +141,7 @@ async fn await_local_file(
 ) -> NavOutcome {
     let deadline = Instant::now() + budget;
     while let Some(event) = next_event(events, browser_id, deadline).await {
-        if local_file(&event.url).as_ref() != Some(asked) {
+        if !event.url.is_empty() && local_file(&event.url).as_ref() != Some(asked) {
             continue;
         }
         match event.phase {
@@ -184,7 +193,7 @@ async fn await_action_navigation(
     let mut seen = None;
     while let Some(event) = next_event(events, browser_id, deadline).await {
         match event.phase {
-            NavPhase::Refused if opening.as_ref() == Some(&event.url) => {
+            NavPhase::Refused if event.url.is_empty() || opening.as_ref() == Some(&event.url) => {
                 return (NavOutcome::Refused(refusal_text(event)), None)
             }
             NavPhase::Refused | NavPhase::ActionRefused => seen = Some(refusal_text(event)),
@@ -209,6 +218,7 @@ pub(super) async fn apply_browser_ensure(
     url: Option<String>,
 ) -> Result<String, String> {
     let (scope, slug) = resolve_browser_target(&orch.db.local, resource).await?;
+    require_host(orch, &slug)?;
     let now = chrono::Utc::now().timestamp();
     let (browser, inserted) =
         ensure_open_browser(&orch.db.local, scope, &slug, url.clone(), now).await?;
@@ -275,6 +285,7 @@ pub(crate) async fn apply_browser_action(
     args: BrowserInteractionArgs,
 ) -> Result<String, String> {
     let (scope, slug) = resolve_browser_target(&orch.db.local, resource).await?;
+    require_host(orch, &slug)?;
     let now = chrono::Utc::now().timestamp();
     let (browser, _) = ensure_open_browser(&orch.db.local, scope, &slug, None, now).await?;
     orch.browser_network
@@ -532,6 +543,9 @@ async fn run_browser_interaction(
                 ),
             };
             return Ok(match refusal {
+                Some(lost) if lost == BROWSER_HOST_LOST => {
+                    format!("Browser '{slug}': {detail}, but {lost}.")
+                }
                 Some(refusal) => pane_refusal(slug, &detail, &refusal),
                 None => format!("Browser '{slug}': {detail}"),
             });
@@ -560,6 +574,8 @@ async fn wait_for_navigation(
 ) -> Result<String, String> {
     let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_WAIT_NAV_MS);
     let mut rx = orch.browser_nav_events.subscribe();
+    // WHY: a Mac that left before the subscription has already sent its last event.
+    require_host(orch, slug)?;
     let timeout = Duration::from_millis(timeout_ms);
     let outcome = await_navigation(&mut rx, &browser.id, timeout, require_finished).await;
     Ok(match outcome {
@@ -567,11 +583,15 @@ async fn wait_for_navigation(
             format!("Browser '{slug}': loaded {url}")
         }
         NavOutcome::Navigated(url) => format!("Browser '{slug}': navigated to {url}"),
+        NavOutcome::Refused(lost) if lost == BROWSER_HOST_LOST => {
+            return Err(format!("Browser '{slug}': {lost}."))
+        }
         NavOutcome::Refused(refusal) => format!("Browser '{slug}': {refusal}"),
         NavOutcome::Unconfirmed(url) => {
             format!("Browser '{slug}': {url} started to open, but it is not confirmed open")
         }
         NavOutcome::Nothing => {
+            require_host(orch, slug)?;
             let what = if require_finished {
                 "load"
             } else {
@@ -784,7 +804,7 @@ mod tests {
     use cairn_common::desktop_protocol::RefusedLoad;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
     use cairn_core_base::browsers::{
-        ensure_open_browser, list_browsers_by_scope, BrowserNavReport, BrowserScope,
+        ensure_open_browser, list_browsers_by_scope, BrowserHost, BrowserNavReport, BrowserScope,
     };
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
@@ -793,6 +813,16 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     async fn orch_with_tx() -> (
+        Orchestrator,
+        UnboundedReceiver<BrowserCommand>,
+        tempfile::TempDir,
+    ) {
+        orch_with_host(BrowserHost::Here).await
+    }
+
+    async fn orch_with_host(
+        host: BrowserHost,
+    ) -> (
         Orchestrator,
         UnboundedReceiver<BrowserCommand>,
         tempfile::TempDir,
@@ -826,8 +856,40 @@ mod tests {
             crate::test_support::test_surface_ports(),
         )
         .browser_command_tx(Some(tx))
+        .browser_host(Arc::new(move || host))
         .build();
         (orch, rx, dir)
+    }
+
+    #[tokio::test]
+    async fn with_no_mac_every_read_and_write_says_so_and_sends_nothing() {
+        use cairn_common::desktop_protocol::NO_BROWSER_HOST;
+        let (orch, mut rx, _dir) = orch_with_host(BrowserHost::Absent).await;
+        let browser = default_browser();
+        let click = BrowserInteractionArgs {
+            selector: Some("a".into()),
+            ..Default::default()
+        };
+        let url = Some("https://example.com".to_string());
+        for said in [
+            apply_browser_ensure(&orch, &browser, url).await,
+            apply_browser_action(&orch, &browser, "click".into(), click).await,
+            crate::browsers::render_browser(
+                &orch,
+                &browser,
+                cairn_core_base::browsers::BridgeFormat::Text,
+                cairn_web::Mode::Full,
+            )
+            .await,
+            crate::browsers::render_browser_screenshot(&orch, &browser)
+                .await
+                .map(|(text, _)| text),
+            crate::browsers::render_browser_console(&orch, &browser, None).await,
+        ] {
+            let said = said.unwrap_err();
+            assert!(said.contains(NO_BROWSER_HOST), "{said}");
+        }
+        assert!(drain(&mut rx).is_empty());
     }
 
     fn drain(rx: &mut UnboundedReceiver<BrowserCommand>) -> Vec<BrowserCommand> {
@@ -874,6 +936,35 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1, "idempotent: exactly one row");
         assert_eq!(rows[0].url.as_deref(), Some("https://example.com"));
+    }
+
+    #[tokio::test]
+    async fn losing_the_mac_ends_a_wait_whose_page_never_started() {
+        for action in ["waitForNavigation", "waitForLoad"] {
+            let (orch, mut rx, _dir) = orch_with_tx().await;
+            let args = BrowserInteractionArgs {
+                timeout_ms: Some(60_000),
+                ..Default::default()
+            };
+            let browser = default_browser();
+            let waited = apply_browser_action(&orch, &browser, action.into(), args);
+            let lost = async {
+                let Some(BrowserCommand::Open { id, .. }) = rx.recv().await else {
+                    panic!("the action opens its pane first");
+                };
+                while orch.browser_nav_events.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!orch.is_browser_loading(&id));
+                orch.lose_browser_panes([id]);
+            };
+            let (waited, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(waited, lost)
+            })
+            .await
+            .expect("the wait ends with the Mac");
+            assert!(waited.unwrap_err().contains(BROWSER_HOST_LOST), "{action}");
+        }
     }
 
     const PAGE: &str = "file:///tmp/a%20page/index.html";

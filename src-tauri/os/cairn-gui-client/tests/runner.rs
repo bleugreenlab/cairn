@@ -522,6 +522,7 @@ mod session {
                 staged_bundle: None,
                 approver: None,
                 local: None,
+                browser: None,
             },
             DeviceStore::new(home.join("device")),
             BundleCache::new(home.join("bundles")),

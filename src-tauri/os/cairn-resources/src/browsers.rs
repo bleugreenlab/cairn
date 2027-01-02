@@ -14,8 +14,8 @@ use cairn_core_base::browser_network::{BrowserNetworkEntry, BrowserNetworkRecord
 use cairn_core_base::browsers::{
     capture_browser_png, ensure_open_browser, find_browser_by_scope_and_slug,
     find_most_recently_active_open_browser, get_browser, open_webview_for_read, BridgeFormat,
-    BridgeRequest, BridgeResponse, BrowserCommand, BrowserScope, ConsoleEntry, InteractiveElement,
-    JobBrowser, STATUS_OPEN,
+    BridgeRequest, BridgeResponse, BrowserCommand, BrowserHost, BrowserScope, ConsoleEntry,
+    InteractiveElement, JobBrowser, STATUS_OPEN,
 };
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
@@ -400,6 +400,7 @@ pub(crate) async fn render_browser_screenshot(
             None,
         ));
     }
+    require_host(orch, &header)?;
 
     // WHY: sampled and subscribed before the open so a cold create is told apart
     // from a page already loading, and a fast Finished cannot race the awaiter.
@@ -595,14 +596,36 @@ fn not_ready_message(header: &str, url: &str, reachability: &Reachability) -> St
     }
 }
 
-async fn page_not_ready_message(
+fn require_host(orch: &Orchestrator, header: &str) -> Result<(), String> {
+    orch.require_browser_host()
+        .map_err(|missing| format!("{header}\n\n({missing}.)"))
+}
+
+async fn page_not_ready(
+    orch: &Orchestrator,
     header: &str,
     browser: &JobBrowser,
     probe_budget: Duration,
-) -> String {
+) -> Result<Bridged, String> {
+    require_host(orch, header)?;
+    if !orch.is_browser_loading(&browser.id) {
+        return Err(format!(
+            "{header}\n\n({}.)",
+            cairn_common::desktop_protocol::BROWSER_HOST_LOST
+        ));
+    }
     let url = browser.url.as_deref().unwrap_or("(blank)");
-    let reachability = probe_reachability(browser.url.as_deref(), probe_budget).await;
-    not_ready_message(header, url, &reachability)
+    let reachability = match orch.browser_host() {
+        BrowserHost::OtherMachine => Reachability::Unknown {
+            reason: "the browser runs on the connected Mac, so this machine cannot test it, and a localhost address names that Mac".to_string(),
+        },
+        _ => probe_reachability(browser.url.as_deref(), probe_budget).await,
+    };
+    Ok(Bridged::NotReady(not_ready_message(
+        header,
+        url,
+        &reachability,
+    )))
 }
 
 async fn open_for_read(orch: &Orchestrator, browser: &JobBrowser, ack_timeout: Duration) {
@@ -656,9 +679,7 @@ async fn read_bridge_with_readiness(
         if orch.browser_refusal(&browser.id).is_some() {
             return Err(with_refusal(orch, browser, header));
         }
-        return Ok(Bridged::NotReady(
-            page_not_ready_message(header, browser, budgets.probe).await,
-        ));
+        return page_not_ready(orch, header, browser, budgets.probe).await;
     }
 
     match browser_bridge_roundtrip(orch, &browser.id, request, budgets.bridge).await {
@@ -679,9 +700,7 @@ async fn read_bridge_with_readiness(
                     .await
                     .is_none()
                 {
-                    return Ok(Bridged::NotReady(
-                        page_not_ready_message(header, browser, budgets.probe).await,
-                    ));
+                    return page_not_ready(orch, header, browser, budgets.probe).await;
                 }
                 return browser_bridge_roundtrip(orch, &browser.id, request, budgets.bridge)
                     .await
@@ -734,6 +753,7 @@ pub(crate) async fn render_browser(
             "{header}\n\n(Browser is closed; no live page content.)"
         ));
     }
+    require_host(orch, &header)?;
 
     let response = match read_bridge_with_readiness(
         orch,
@@ -809,6 +829,7 @@ async fn prepare_live_browser(
             "{header}\n\n(Browser is closed; no live page data.)"
         )));
     }
+    require_host(orch, &header)?;
     Ok(LiveBrowser::Ready {
         browser: Box::new(browser),
         header,

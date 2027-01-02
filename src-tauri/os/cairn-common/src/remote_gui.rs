@@ -10,6 +10,8 @@ pub const SIGNATURE_HEADER: &str = "x-cairn-gui-signature";
 pub const RESUME_HEADER: &str = "x-cairn-gui-resume";
 
 // WHY: a 25 MiB attachment travels as base64 inside a JSON command.
+pub const BROWSER: &str = "/gui/browser";
+
 pub const MAX_DESKTOP_INVOKE_BYTES: usize = 36 * 1024 * 1024;
 
 // WHY: the path of the desktop's own callback, because a client registered by hand with an MCP

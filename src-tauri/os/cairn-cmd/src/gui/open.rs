@@ -193,6 +193,7 @@ async fn serve(root: PathBuf, _lock: File) -> Result<(), String> {
             staged_bundle: Some(bootstrap.bundle.clone()),
             approver: None,
             local: None,
+            browser: None,
         },
         store,
         BundleCache::new(root.join("bundles")),
