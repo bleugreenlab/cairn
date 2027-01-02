@@ -12522,6 +12522,12 @@ pub struct LearnedResourceEstimate {
 /// dial. The advertisement, its acknowledgement and the requests are unchanged. An
 /// older executor accepts and acknowledges the same advertisement, and its
 /// transfers adopt a rotated certificate when it next restarts.
+///
+/// An executor starts its own storage pressure pass once a minute while its build
+/// volume is under pressure, instead of waiting for a batch to end. The pass and
+/// its report are the ones it already had, and no message or field changes. What a
+/// runner gets wrong talking to an older executor: nothing; that executor reports
+/// the same pass later.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
