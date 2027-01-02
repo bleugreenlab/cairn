@@ -31,7 +31,7 @@ const EXEMPTIONS: &[Exemption] = &[
         follow_up: "cairn://p/cairn/7026",
     },
     Exemption {
-        file: "os/cairn-config/src/settings.rs",
+        file: "os/cairn-config/src/settings/build_services.rs",
         needle: "home.join(\".cairn\").join(\"worktrees\")",
         reason: "the {worktrees} template is documented as ~/.cairn/worktrees in both modes",
         follow_up: "cairn://p/cairn/7026",
