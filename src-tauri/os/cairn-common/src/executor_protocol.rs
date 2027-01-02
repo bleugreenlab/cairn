@@ -12550,6 +12550,11 @@ pub struct LearnedResourceEstimate {
 /// Executor tests that bind a Unix socket create it in a directory short enough
 /// for the socket's path. Only test code changes, and no message, field or
 /// production path does, so a runner gets nothing wrong from an older executor.
+///
+/// cairn/11756 does not move the number. An executor's storage guard compiles
+/// from several files instead of one. Its code moved unchanged, so it admits and
+/// stops the same work and sends the same reports, and a runner gets nothing
+/// wrong talking to an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
