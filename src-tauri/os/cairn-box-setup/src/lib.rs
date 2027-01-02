@@ -1,11 +1,14 @@
 pub mod act;
+pub mod announce;
 pub mod approval;
 mod approval_keys;
 mod clock;
+pub mod contract;
 pub mod erase;
 pub mod image;
 mod label;
 mod pairing;
+pub mod seed;
 mod tls;
 pub mod wire;
 

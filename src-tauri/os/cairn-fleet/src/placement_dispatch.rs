@@ -5203,8 +5203,10 @@ mod tests {
                 .insert(request.request_id.clone(), entry_id.clone());
         }
         assert_eq!(
-            pool.hold_queued_turn_end_check("review", "suite", "held".into(), async { Ok(true) })
-                .await,
+            pool.hold_queued_check("turn_end", "review", "suite", "held".into(), async {
+                Ok(true)
+            })
+            .await,
             Ok(true)
         );
         assert!(matches!(

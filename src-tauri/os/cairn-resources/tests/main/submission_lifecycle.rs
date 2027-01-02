@@ -215,6 +215,14 @@ async fn fixture_checking(
     checks: &str,
     recipe: impl FnOnce(&str) -> (String, String),
 ) -> Option<Fixture> {
+    fixture_on(checks, &[], recipe).await
+}
+
+async fn fixture_on(
+    checks: &str,
+    tree: &[(&str, &str)],
+    recipe: impl FnOnce(&str) -> (String, String),
+) -> Option<Fixture> {
     common::jj_bin()?;
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
@@ -224,6 +232,11 @@ async fn fixture_checking(
     git(&repo, &["config", "user.name", "T"]);
     std::fs::write(repo.join("base.txt"), "base\n").unwrap();
     std::fs::write(repo.join(".cairn/config.yaml"), checks).unwrap();
+    for (path, content) in tree {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "base"]);
     let (origin_host, origin) = add_fetchable_github_origin(&repo);
@@ -1595,6 +1608,10 @@ async fn a_handoff_lane_reads_as_running_once_a_machine_runs_it() {
 }
 
 fn advance_origin_main(f: &Fixture) {
+    advance_origin_main_with(f, "incoming.txt", "theirs\n");
+}
+
+fn advance_origin_main_with(f: &Fixture, file: &str, content: &str) {
     let clone = f.root.path().join("other-clone");
     git(
         f.root.path(),
@@ -1607,10 +1624,141 @@ fn advance_origin_main(f: &Fixture) {
     );
     git(&clone, &["config", "user.email", "o@e.com"]);
     git(&clone, &["config", "user.name", "O"]);
-    std::fs::write(clone.join("incoming.txt"), "theirs\n").unwrap();
+    std::fs::write(clone.join(file), content).unwrap();
     git(&clone, &["add", "-A"]);
     git(&clone, &["commit", "-q", "-m", "incoming"]);
     git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+const BROKEN_SOURCE: &str = "src-tauri/os/cairn-core/src/read.rs";
+
+async fn record_main_break(f: &Fixture) {
+    use cairn_checks::failure::{compile_failure, StoredCompileEvidence};
+    let output = format!(
+        "error[E0308]: mismatched types\n --> {BROKEN_SOURCE}:28:8\nerror: could not compile `cairn-core` (lib) due to 1 previous error\n"
+    );
+    let failure = compile_failure(&output, |path| Some(path.into())).unwrap();
+    let evidence = serde_json::to_string(&StoredCompileEvidence::Failed {
+        fingerprint: Some(failure.fingerprint),
+        command: "cargo check --manifest-path src-tauri/Cargo.toml -p cairn-core".into(),
+        cargo_packages: Default::default(),
+        targets: failure.targets,
+        diagnostics: Vec::new(),
+        diagnostics_omitted: 0,
+    })
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO check_result_observations
+           (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+            exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+            duration_ms,cadence,output_tail,verdict_platform,compile_diagnostic_json)
+         VALUES('main-break',?1,?2,'main-tree','rust-tests','main-input','env',101,'failed',1,1,1,1,
+            ?3,5,'main','',?4,?5)",
+        params![
+            f.project_id.as_str(),
+            common::head_sha(&f.repo),
+            chrono::Utc::now().timestamp_millis(),
+            std::env::consts::OS,
+            evidence
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_lane_held_by_mains_break_is_replaced_by_its_carried_submission_and_told_once() {
+    let contract = format!(
+        "checks:\n  rust-tests:\n    command: cargo test --manifest-path src-tauri/Cargo.toml -p cairn-core\n    when: handoff\n    impact: [\"**\"]\n    verdictPlatforms: [{}]\n",
+        std::env::consts::OS
+    );
+    let Some(f) = fixture_on(
+        &contract,
+        &[
+            (
+                "src-tauri/Cargo.toml",
+                "[workspace]\nmembers=['os/cairn-core']",
+            ),
+            (
+                "src-tauri/os/cairn-core/Cargo.toml",
+                "[package]\nname='cairn-core'\nversion='0.1.0'",
+            ),
+            ("src-tauri/os/cairn-core/src/lib.rs", "// crate"),
+            (BROKEN_SOURCE, "// broken"),
+            ("src-tauri/Cargo.lock", "// lock"),
+        ],
+        |project| (snapshot(project), "builder".to_string()),
+    )
+    .await
+    else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    record_main_break(&f).await;
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    let machine = Machine::attach(&orch);
+    machine.answer(true);
+    let h1 = opened_at_h1(&f, &orch).await;
+    end_turn(&orch).await;
+
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while count(
+        &f.db,
+        "SELECT COUNT(*) FROM check_requests WHERE compile_hold_json IS NOT NULL",
+    )
+    .await
+        == 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lane is never held: {:?}",
+            lanes(&f.db).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE).await;
+    assert!(
+        settled_notices(&f.db).await.is_empty(),
+        "a held lane has not settled"
+    );
+
+    advance_origin_main_with(&f, BROKEN_SOURCE, "// repaired");
+    git(&f.repo, &["pull", "-q", "--ff-only", "origin", "main"]);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &f.config_dir);
+    let store = cairn_core_base::jj::project_store_dir(&f.config_dir, &f.repo);
+    cairn_core_base::jj::ensure_project_store(&jj, &store, &f.repo).unwrap();
+    cairn_core::execution::checks_base_compile::review::recheck_compile_holds(
+        &orch,
+        Some(&f.project_id),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let deadline = std::time::Instant::now() + DEADLINE;
+    let h2 = loop {
+        let now = current(&f.db).await.unwrap().head.head_oid;
+        if now != h1 && !lanes_at(&f.db, &now).await.is_empty() {
+            break now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the repaired base was never submitted: {:?}",
+            lanes(&f.db).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    await_recorded(&f.db, &h2).await;
+    let told = await_settled_notice(&f.db, &h2).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let first = lanes_at(&f.db, &h1).await;
+    assert!(
+        first.iter().all(|lane| lane.state == "cancelled"),
+        "the held lane never ran: {first:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

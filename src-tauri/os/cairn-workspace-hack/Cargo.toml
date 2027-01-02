@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: 48791b04eb05741aa21b949bd17cd0f74d5ead57fecd0149de83c345ba2f47d0
+# inputs-fingerprint: 47bdf39758f0c945f57a409702c1f3d0dc1b6fd17ba6b209775542389543d4cb
 
 [package]
 name = "cairn-workspace-hack"
@@ -152,12 +152,13 @@ icu_properties = { version = "=2.2.0", default-features = true, features = ["com
 icu_provider = { version = "=2.2.0", default-features = false, features = ["alloc", "baked"] }
 idna = { version = "=1.1.0", default-features = true, features = ["alloc", "compiled_data", "std"] }
 indexmap = { version = "=2.14.0", default-features = true, features = ["serde", "std"] }
-libc = { version = "=0.2.186", default-features = true, features = ["extra_traits", "std"] }
+libc = { version = "=0.2.192", default-features = true, features = ["extra_traits", "std"] }
 litemap = { version = "=0.8.1", default-features = false, features = ["alloc"] }
 lock_api = { version = "=0.4.14", default-features = true, features = ["arc_lock", "atomic_usize"] }
 log = { version = "=0.4.29", default-features = false, features = ["std"] }
 memchr = { version = "=2.8.3", default-features = true, features = ["alloc", "std"] }
 miniz_oxide = { version = "=0.8.9", default-features = true, features = ["simd", "simd-adler32", "with-alloc"] }
+mio = { version = "=1.2.6", default-features = true, features = ["log", "net", "os-ext", "os-poll"] }
 num-bigint = { version = "=0.4.6", default-features = true, features = ["std"] }
 num-complex = { version = "=0.4.6", default-features = true, features = ["std"] }
 num-integer = { version = "=0.1.46", default-features = true, features = ["i128", "std"] }
@@ -220,7 +221,6 @@ zstd-sys = { version = "=2.0.16", default-features = false, features = ["experim
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 bitflags = { version = "=2.13.2", default-features = false, features = ["serde", "serde_core", "std"] }
-mio = { version = "=1.1.1", default-features = true, features = ["log", "net", "os-ext", "os-poll"] }
 tokio = { version = "=1.49.0", default-features = true, features = ["bytes", "fs", "full", "io-std", "io-util", "libc", "macros", "mio", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "signal-hook-registry", "socket2", "sync", "test-util", "time", "tokio-macros"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
@@ -274,7 +274,7 @@ windows-core = { version = "=0.62.2", default-features = true, features = ["std"
 windows-result = { version = "=0.3.4", default-features = true, features = ["std"] }
 windows-sys_v0_59_0 = { package = "windows-sys", version = "=0.59.0", default-features = true, features = ["Win32", "Win32_Foundation", "Win32_Graphics", "Win32_Graphics_Gdi", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_NetManagement", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Security_Isolation", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_RestartManager", "Win32_System_Rpc", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-sys_v0_60_2 = { package = "windows-sys", version = "=0.60.2", default-features = true, features = ["Win32", "Win32_Foundation", "Win32_Graphics", "Win32_Graphics_Gdi", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Credentials", "Win32_System", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
-windows-sys_v0_61_2 = { package = "windows-sys", version = "=0.61.2", default-features = true, features = ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Wdk_System", "Wdk_System_IO", "Win32", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys_v0_61_2 = { package = "windows-sys", version = "=0.61.2", default-features = true, features = ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Wdk_System", "Wdk_System_IO", "Win32", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.build-dependencies]
 bitflags = { version = "=2.13.2", default-features = false, features = ["std"] }
@@ -299,10 +299,10 @@ time-macros = { version = "=0.2.27", default-features = false, features = ["form
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.build-dependencies]
 bytes = { version = "=1.11.1", default-features = true, features = ["std"] }
-fastrand = { version = "=2.3.0", default-features = true, features = ["alloc", "std"] }
+fastrand = { version = "=2.5.0", default-features = true, features = ["alloc", "std"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.build-dependencies]
-libc = { version = "=0.2.186", default-features = true, features = ["std"] }
+libc = { version = "=0.2.192", default-features = true, features = ["std"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.build-dependencies]
 syn_v3_0_10 = { package = "syn", version = "=3.0.10", default-features = true, features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit-mut"] }
@@ -313,7 +313,7 @@ toml_datetime_v0_7_5 = { package = "toml_datetime", version = "=0.7.5", default-
 winnow = { version = "=1.0.3", default-features = true, features = ["alloc", "ascii", "binary", "parser", "std"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
-libc = { version = "=0.2.186", default-features = true, features = ["extra_traits", "std"] }
+libc = { version = "=0.2.192", default-features = true, features = ["extra_traits", "std"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 windows-sys_v0_59_0 = { package = "windows-sys", version = "=0.59.0", default-features = true, features = ["Win32", "Win32_Foundation", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Time"] }

@@ -1,3 +1,5 @@
+use super::syntax::Syntax;
+use super::wildcard::WildcardError;
 use super::{text_match, wildcard};
 
 pub fn apply(
@@ -9,9 +11,31 @@ pub fn apply(
     readable_source_matches_snapshot: impl FnOnce() -> bool,
 ) -> Result<String, String> {
     if let Some(anchors) = wildcard::parse_wildcard(old) {
-        return wildcard::apply_wildcard_edit(content, &anchors, new)
-            .map(|(result, _)| result)
-            .map_err(|e| format!("Wildcard edit failed: {e}"));
+        return match wildcard::wildcard_span(content, &anchors, Syntax::for_path(target)) {
+            Ok(span) => Ok(format!(
+                "{}{new}{}",
+                &content[..span.start],
+                &content[span.end..]
+            )),
+            Err(WildcardError::AmbiguousHead { head, sites }) => {
+                let count = sites.len();
+                let path = target.strip_prefix("file:").unwrap_or(target);
+                Err(non_unique_match_diagnostic(
+                    &format!(
+                        "Wildcard edit failed: the head anchor (the text before the first `~~*~~`) \
+                         matched {count} sites in {path}; refusing to edit just the first one. \
+                         Lengthen the head until it names the one site you mean; replace_all does \
+                         not apply to a repeated head."
+                    ),
+                    target,
+                    content,
+                    &head,
+                    &sites,
+                    readable_source_matches_snapshot(),
+                ))
+            }
+            Err(error) => Err(format!("Wildcard edit failed: {error}")),
+        };
     }
     let literal_old = wildcard::unescape_literal(old);
     let matches = content.matches(literal_old.as_str()).count();
@@ -22,11 +46,20 @@ pub fn apply(
             &[text_match::Searched::whole(content)],
         ))
     } else if matches > 1 && !replace_all {
+        let path = target.strip_prefix("file:").unwrap_or(target);
         Err(non_unique_match_diagnostic(
+            &format!(
+                "old_string matched {matches} sites in {path}; refusing to edit just the first one. \
+                 Add surrounding context so old_string uniquely identifies the one site you mean, \
+                 or pass replace_all:true to rewrite all {matches} matches."
+            ),
             target,
             content,
             &literal_old,
-            matches,
+            &content
+                .match_indices(literal_old.as_str())
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>(),
             readable_source_matches_snapshot(),
         ))
     } else if replace_all {
@@ -58,32 +91,24 @@ const MAX_AMBIGUOUS_EXCERPT_LINES: usize = 8;
 const MAX_DIAGNOSTIC_LINE_CHARS: usize = 180;
 
 fn non_unique_match_diagnostic(
+    refusal: &str,
     target: &str,
     content: &str,
-    old_string: &str,
-    count: usize,
+    matched: &str,
+    locations: &[usize],
     readable_source_matches_snapshot: bool,
 ) -> String {
     let path = target.strip_prefix("file:").unwrap_or(target);
     let line_starts = line_starts(content);
     let lines: Vec<&str> = content.split('\n').collect();
-    let locations: Vec<usize> = content
-        .match_indices(old_string)
-        .take(MAX_AMBIGUOUS_MATCH_EXCERPTS + 1)
-        .map(|(offset, _)| offset)
-        .collect();
-    let shown = locations.len().min(MAX_AMBIGUOUS_MATCH_EXCERPTS);
+    let count = locations.len();
+    let shown = count.min(MAX_AMBIGUOUS_MATCH_EXCERPTS);
 
-    let mut message = format!(
-        "old_string matched {count} sites in {path}; refusing to edit just the first one. \
-         Add surrounding context so old_string uniquely identifies the one site you mean, \
-         or pass replace_all:true to rewrite all {count} matches.\n\nMatching locations \
-         (showing {shown} of {count}):"
-    );
+    let mut message = format!("{refusal}\n\nMatching locations (showing {shown} of {count}):");
 
     for (index, &match_start) in locations.iter().take(shown).enumerate() {
         let start_line = line_index_for_byte(&line_starts, match_start, content.len());
-        let end_probe = old_string
+        let end_probe = matched
             .char_indices()
             .last()
             .map(|(offset, _)| match_start + offset)
@@ -265,4 +290,73 @@ fn diagnostic_line_excerpt(
     };
 
     DiagnosticLineExcerpt { text, focus_marker }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(target: &str, content: &str, old: &str, replace_all: bool) -> Result<String, String> {
+        apply(target, content, old, "NEW", replace_all, || true)
+    }
+
+    #[test]
+    fn a_repeated_wildcard_head_is_refused_showing_every_site() {
+        let content = "start {\n  a\n}\nstart {\n  b\n}\n";
+        for replace_all in [false, true] {
+            for old in ["start {~~*~~}", "start {\n~~*~~\n}", "start {~~*~~"] {
+                let error = edit("file:a.txt", content, old, replace_all).unwrap_err();
+                assert!(
+                    error.starts_with("Wildcard edit failed: the head anchor"),
+                    "{error}"
+                );
+                assert!(error.contains("matched 2 sites in a.txt"), "{error}");
+                assert!(error.contains("Match 1 — a.txt:1:1-7"), "{error}");
+                assert!(error.contains("Match 2 — a.txt:4:1-7"), "{error}");
+                assert!(!error.contains("replace_all:true"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn ruby_division_before_a_comment_keeps_the_real_closer() {
+        assert_eq!(
+            edit(
+                "file:a.rb",
+                "values = [8 /2 # / ]\n]\np values\n",
+                "values = [~~*~~]",
+                false
+            )
+            .unwrap(),
+            "NEW\np values\n"
+        );
+    }
+
+    #[test]
+    fn overlapping_wildcard_heads_are_each_shown() {
+        let error = edit("file:a.txt", "aaaa tail", "aaa~~*~~tail", false).unwrap_err();
+        assert!(error.contains("Match 1 — a.txt:1:1-3"), "{error}");
+        assert!(error.contains("Match 2 — a.txt:1:2-4"), "{error}");
+    }
+
+    #[test]
+    fn replace_all_leaves_a_unique_wildcard_head_editable() {
+        assert_eq!(
+            edit("file:a.txt", "x start { a } y", "start {~~*~~}", true).unwrap(),
+            "x NEW y"
+        );
+    }
+
+    #[test]
+    fn the_target_extension_chooses_the_balancing_rules() {
+        let content = "d = {\n  # }\n}\n";
+        assert_eq!(
+            edit("file:a.py", content, "d = {~~*~~}", false).unwrap(),
+            "NEW\n"
+        );
+        assert_eq!(
+            edit("file:a.c", content, "d = {~~*~~}", false).unwrap(),
+            "NEW\n}\n"
+        );
+    }
 }

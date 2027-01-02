@@ -6,6 +6,7 @@ members = [
   "os/cairn-analytics",
   "os/cairn-attention",
   "os/cairn-box-setup",
+  "os/cairn-box-setup-app",
   "os/cairn-box-setup-host",
   "os/cairn-buckets",
   "os/cairn-build-id",
@@ -75,3 +76,7 @@ resolver = "2"
 
 [workspace.package]
 version = "0.14.17"
+
+[workspace.dependencies]
+proptest = "~1.9.0"
+stateright = "~0.31.0"

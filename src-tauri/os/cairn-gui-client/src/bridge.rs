@@ -1123,6 +1123,7 @@ async fn assets(State(inner): State<Arc<Inner>>, uri: Uri, headers: HeaderMap) -
 
 #[cfg(test)]
 mod tests {
+    mod box_setup;
     mod sign_in_return;
 
     use super::*;

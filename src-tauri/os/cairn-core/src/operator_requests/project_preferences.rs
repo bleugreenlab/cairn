@@ -5,6 +5,7 @@ use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::*;
 use cairn_core_base::projects::preferences::{self, ProjectPreferences};
 use cairn_core_base::storage::DbError;
+use cairn_core_base::text_edits::syntax::Syntax;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use cairn_db::storage::requests as store;
 use serde_json::json;
@@ -39,7 +40,9 @@ impl Edit<'_> {
         let body = match self {
             Edit::Append(text) if base.is_empty() => text.to_string(),
             Edit::Append(text) => format!("{base}\n{}", text.trim_start_matches('\n')),
-            Edit::Patch(edit) => edit.apply_checked(base, check_project_preferences_size)?,
+            Edit::Patch(edit) => {
+                edit.apply_checked(base, Syntax::Neutral, check_project_preferences_size)?
+            }
             Edit::Replace(text) => text.to_string(),
         };
         let body = normalize(&body).to_string();

@@ -584,6 +584,15 @@ checks:
     - src-tauri/os/cairn-fleet/src/handle/dispatch.rs
     - src-tauri/os/cairn-fleet/src/handle/dispatch/process.rs
     - src-tauri/os/cairn-fleet/src/dispatcher.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/entries.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/fit.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/headroom.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/machines.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/offers.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/placement.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/precedence.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/queries.rs
+    - src-tauri/os/cairn-fleet/src/dispatcher/stranding.rs
     - src-tauri/os/cairn-fleet/src/eligibility.rs
     - src-tauri/os/cairn-fleet/src/resource_profiles.rs
     - src-tauri/os/cairn-fleet/src/resource_profiles/charge.rs
@@ -2244,7 +2253,7 @@ extraInputs:
   - web/package.json
   - web/tsconfig.json
   rust:cairn-config:
-  # project_settings.rs parses the live config.
+  # project_settings/tests.rs parses the live config.
   - .cairn/config.yaml
   # build.rs generates its action table from the UI action manifest.
   - packages/ui/src/actions/definitions.ts
@@ -2334,6 +2343,7 @@ extraInputs:
   - src-tauri/os/cairn-core/src/execution/**/*.rs
   - src-tauri/os/cairn-core/src/config/check*.rs
   - src-tauri/os/cairn-config/src/project_settings.rs
+  - src-tauri/os/cairn-config/src/project_settings/**/*.rs
   - src-tauri/os/cairn-db/src/storage/check_transports.rs
   - src-tauri/os/cairn-domain/src/project.rs
   rust:cairn-common:

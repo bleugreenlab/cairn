@@ -10,7 +10,8 @@ layer without taking a dependency on the application runtime or database.
   `save_settings`, and `load_settings_file_with_revision` for workspace
   settings and their versioned reads.
 - [Project settings](src/project_settings.rs): `ProjectSettingsFile` and
-  `parse_project_settings` define the project file boundary. [Project source](src/project_source.rs)
+  `parse_project_settings` define the project file boundary; the modules under
+  `src/project_settings/` hold each section. [Project source](src/project_source.rs)
   exposes `ProjectConfigSource` and `Revision`; callers implement
   `TreeReader` or `WorkspaceSnapshotAccess` to supply versioned content.
 - [Library](src/library.rs) defines `LibraryRoots`, `LibraryRef`, and

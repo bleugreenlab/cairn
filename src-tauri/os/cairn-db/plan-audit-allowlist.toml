@@ -163,7 +163,7 @@ reason = "The offline reclaim copy reads every row in rowid pages. An added arti
 
 # SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type, CO
 [[allow]]
-file = "os/cairn-db/src/storage/search_index.rs"
+file = "os/cairn-db/src/storage/search_index/record_sources.rs"
 rule = "wide-scan"
 table = "artifacts"
 statement = "f89577fa6f114a62"

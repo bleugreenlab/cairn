@@ -24,7 +24,7 @@ pub fn detect_language(path: &str) -> Option<String> {
     let ext = path.rsplit('.').next()?.to_lowercase();
     let lang = match ext.as_str() {
         "rs" => "rust",
-        "ts" => "typescript",
+        "ts" | "mts" | "cts" => "typescript",
         "tsx" => "tsx",
         "js" => "javascript",
         "jsx" => "jsx",

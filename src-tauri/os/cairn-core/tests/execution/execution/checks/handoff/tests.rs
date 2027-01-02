@@ -83,6 +83,7 @@ fn open_row(id: &str, suite: &str, commit: Option<&str>, state: &str) -> CheckRe
         seat: None,
         seat_reason: None,
         kept_for_heads: Vec::new(),
+        compile_hold: None,
         request_id: None,
         executor: None,
         diagnostic: None,

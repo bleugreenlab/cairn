@@ -1,7 +1,8 @@
 use cairn_common::adjustment::Adjustment;
 
+use super::syntax::Syntax;
 use super::text_match::{self, Searched};
-use super::wildcard;
+use super::wildcard::{self, WildcardError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldNoun {
@@ -121,22 +122,28 @@ impl<'a> TextReplacement<'a> {
 
     pub fn occurs_in(&self, current: &str) -> bool {
         match wildcard::parse_wildcard(self.old) {
-            Some(anchors) => wildcard::wildcard_span(current, &anchors).is_ok(),
+            // WHY: callers pick which text to edit by this answer, so a repeated head counts as
+            // present; calling it absent would move the edit to another text instead of refusing.
+            Some(anchors) => matches!(
+                wildcard::wildcard_span(current, &anchors, Syntax::Neutral),
+                Ok(_) | Err(WildcardError::AmbiguousHead { .. })
+            ),
             None => current.contains(wildcard::unescape_literal(self.old).as_str()),
         }
     }
 
     pub fn apply(&self, current: &str) -> Result<String, String> {
-        self.apply_checked(current, |_| Ok(()))
+        self.apply_checked(current, Syntax::Neutral, |_| Ok(()))
     }
 
     pub fn apply_checked(
         &self,
         current: &str,
+        syntax: Syntax,
         check_size: impl FnOnce(usize) -> Result<(), String>,
     ) -> Result<String, String> {
         if let Some(anchors) = wildcard::parse_wildcard(self.old) {
-            let span = wildcard::wildcard_span(current, &anchors)
+            let span = wildcard::wildcard_span(current, &anchors, syntax)
                 .map_err(|e| format!("Wildcard edit failed: {e}"))?;
             let size = (current.len() - span.len()).saturating_add(self.new.len());
             check_size(size)?;
@@ -286,7 +293,7 @@ impl<'a> TextReplacement<'a> {
                     .filter_map(|(name, text)| Some((*name, (*text)?)))
                     .filter(|(_, text)| text.contains(head))
                     .filter_map(|(name, text)| {
-                        let error = wildcard::wildcard_span(text, &anchors).err()?;
+                        let error = wildcard::wildcard_span(text, &anchors, Syntax::Neutral).err()?;
                         Some(format!(
                             "\nIn `{name}` the head anchor was found, but the edit did not resolve: {error}"
                         ))
@@ -428,6 +435,48 @@ mod tests {
             ),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn a_repeated_wildcard_head_is_refused_instead_of_editing_another_field() {
+        let texts = [
+            ("description", Some("head a tail, head b tail")),
+            ("title", Some("head c tail")),
+        ];
+        for replace_all in [false, true] {
+            let refusal = TextReplacement {
+                old: "head~~*~~tail",
+                new: "x",
+                replace_all,
+            }
+            .apply_where_found(&search(Some("description"), &texts))
+            .unwrap_err();
+            assert!(
+                refusal.starts_with("Wildcard edit failed: Head anchor matched 2 times"),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_all_edits_every_field_a_unique_wildcard_head_matches() {
+        let texts = [
+            ("summary", Some("head a tail")),
+            ("title", Some("head b tail!")),
+        ];
+        let edited = TextReplacement {
+            old: "head~~*~~tail",
+            new: "x",
+            replace_all: true,
+        }
+        .apply_where_found(&search(None, &texts))
+        .unwrap();
+        let replaced: Vec<&str> = edited
+            .fields
+            .iter()
+            .map(|field| field.replaced.as_str())
+            .collect();
+        assert_eq!(replaced, ["x", "x!"]);
     }
 
     #[test]

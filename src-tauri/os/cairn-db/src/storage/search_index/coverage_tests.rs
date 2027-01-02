@@ -1,4 +1,11 @@
+use std::sync::Arc;
+
+use super::event_documents::INDEXED_EVENT_TYPES;
+use super::record_sources::{message_parties, MessageParties};
+use super::search_document::{admit_time, SearchDocument, MAX_FUTURE_SECS};
 use super::*;
+use crate::models::{SearchContentType, SearchFilters};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 struct Fixture {
     _dirs: (tempfile::TempDir, tempfile::TempDir),

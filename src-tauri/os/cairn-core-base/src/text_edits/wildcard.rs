@@ -1,12 +1,16 @@
+use super::syntax::Syntax;
+
 pub const WILDCARD_TOKEN: &str = "~~*~~";
 
-#[derive(Clone, Copy, PartialEq)]
-enum ScanMode {
-    Code,
-    DoubleQuote,
-    SingleQuote,
-    LineComment,
-    BlockComment,
+#[derive(Debug, thiserror::Error)]
+pub enum WildcardError {
+    #[error(
+        "Head anchor matched {} times; a `~~*~~` edit needs a head that matches exactly once, and replace_all does not change that. Lengthen the text before the first `~~*~~` until it names one site.\nSearching for:\n{head}",
+        sites.len()
+    )]
+    AmbiguousHead { head: String, sites: Vec<usize> },
+    #[error("{0}")]
+    Unresolved(String),
 }
 
 pub fn parse_wildcard(old_string: &str) -> Option<Vec<String>> {
@@ -51,74 +55,6 @@ pub fn unescape_literal(old: &str) -> String {
     old.replace("\\~~*~~", WILDCARD_TOKEN)
 }
 
-fn find_balanced_closer(content: &str, start: usize, opener: u8, closer: u8) -> Option<usize> {
-    let bytes = content.as_bytes();
-    let mut depth: i32 = 1;
-    let mut mode = ScanMode::Code;
-    let mut i = start;
-
-    while i < bytes.len() {
-        match mode {
-            ScanMode::Code => {
-                if i + 1 < bytes.len() {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                        mode = ScanMode::LineComment;
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        mode = ScanMode::BlockComment;
-                        i += 2;
-                        continue;
-                    }
-                }
-                if bytes[i] == b'"' {
-                    mode = ScanMode::DoubleQuote;
-                } else if bytes[i] == b'\'' {
-                    mode = ScanMode::SingleQuote;
-                } else if bytes[i] == opener {
-                    depth += 1;
-                } else if bytes[i] == closer {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-            }
-            ScanMode::DoubleQuote => {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                } else if bytes[i] == b'"' || bytes[i] == b'\n' {
-                    mode = ScanMode::Code;
-                }
-            }
-            ScanMode::SingleQuote => {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                } else if bytes[i] == b'\'' || bytes[i] == b'\n' {
-                    mode = ScanMode::Code;
-                }
-            }
-            ScanMode::LineComment => {
-                if bytes[i] == b'\n' {
-                    mode = ScanMode::Code;
-                }
-            }
-            ScanMode::BlockComment => {
-                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    mode = ScanMode::Code;
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -126,6 +62,19 @@ fn collapse_ws(s: &str) -> String {
 fn is_whitespace_near_miss(haystack: &str, anchor: &str) -> bool {
     let needle = collapse_ws(anchor);
     !needle.is_empty() && !haystack.contains(anchor) && collapse_ws(haystack).contains(&needle)
+}
+
+// WHY: `str::matches` skips occurrences that overlap an earlier one, which would pass an
+// ambiguous head such as `aaa` in `aaaa` as unique.
+fn match_starts(content: &str, needle: &str) -> Vec<usize> {
+    let step = needle.chars().next().map_or(1, char::len_utf8);
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = content[from..].find(needle) {
+        starts.push(from + offset);
+        from += offset + step;
+    }
+    starts
 }
 
 fn matching_closer(opener: u8) -> Option<u8> {
@@ -137,25 +86,11 @@ fn matching_closer(opener: u8) -> Option<u8> {
     }
 }
 
-pub fn apply_wildcard_edit<S: AsRef<str>>(
-    content: &str,
-    anchors: &[S],
-    new_string: &str,
-) -> Result<(String, String), String> {
-    let span = wildcard_span(content, anchors)?;
-    let new_content = format!(
-        "{}{}{}",
-        &content[..span.start],
-        new_string,
-        &content[span.end..]
-    );
-    Ok((new_content, content[span].to_owned()))
-}
-
 pub(super) fn wildcard_span<S: AsRef<str>>(
     content: &str,
     anchors: &[S],
-) -> Result<std::ops::Range<usize>, String> {
+    syntax: Syntax,
+) -> Result<std::ops::Range<usize>, WildcardError> {
     let n = anchors.len();
     assert!(n >= 2, "need at least 2 anchors");
     let is_single_gap = n == 2;
@@ -176,8 +111,13 @@ pub(super) fn wildcard_span<S: AsRef<str>>(
         .collect();
 
     let head = eff[0];
+    if head.is_empty() {
+        return Err(WildcardError::Unresolved(
+            "The text before the first `~~*~~` is only whitespace, so it names no site. Start old_string with text that matches exactly once.".to_string(),
+        ));
+    }
     let head_start = content.find(head).ok_or_else(|| {
-        if is_whitespace_near_miss(content, head) {
+        WildcardError::Unresolved(if is_whitespace_near_miss(content, head) {
             format!(
                 "Head anchor not found exactly, but a match exists after whitespace normalization — check indentation and spacing.\nSearching for:\n{head}"
             )
@@ -185,8 +125,15 @@ pub(super) fn wildcard_span<S: AsRef<str>>(
             format!(
                 "Head anchor not found in file. Make sure the text before the first `~~*~~` matches exactly.\nSearching for:\n{head}"
             )
-        }
+        })
     })?;
+    let sites = match_starts(content, head);
+    if sites.len() > 1 {
+        return Err(WildcardError::AmbiguousHead {
+            head: head.to_string(),
+            sites,
+        });
+    }
     let mut cursor = head_start + head.len();
 
     for i in 1..n {
@@ -204,10 +151,10 @@ pub(super) fn wildcard_span<S: AsRef<str>>(
         let anchor_start = if is_balanced {
             let opener_b = opener.expect("opener present when balanced");
             let closer_b = closer.expect("closer present when balanced");
-            match find_balanced_closer(content, cursor, opener_b, closer_b) {
+            match syntax.balanced_closer(content, cursor, opener_b, closer_b) {
                 Some(p) if content[p..].starts_with(next) => p,
                 _ => {
-                    return Err(format!(
+                    return Err(WildcardError::Unresolved(format!(
                         "Could not balance the `{}` ending the preceding anchor to a matching `{}`{}.\nSearching for:\n{}",
                         opener_b as char,
                         closer_b as char,
@@ -217,7 +164,7 @@ pub(super) fn wildcard_span<S: AsRef<str>>(
                             " followed by the next anchor text".to_string()
                         },
                         next
-                    ));
+                    )));
                 }
             }
         } else {
@@ -236,13 +183,15 @@ pub(super) fn wildcard_span<S: AsRef<str>>(
                             next
                         )
                     };
-                    return Err(if is_whitespace_near_miss(&content[cursor..], next) {
-                        format!(
-                            "{base}\n(Note: a match exists after whitespace normalization — check indentation and spacing.)"
-                        )
-                    } else {
-                        base
-                    });
+                    return Err(WildcardError::Unresolved(
+                        if is_whitespace_near_miss(&content[cursor..], next) {
+                            format!(
+                                "{base}\n(Note: a match exists after whitespace normalization — check indentation and spacing.)"
+                            )
+                        } else {
+                            base
+                        },
+                    ));
                 }
             }
         };
@@ -261,6 +210,20 @@ pub(super) fn wildcard_span<S: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_wildcard_edit<S: AsRef<str>>(
+        content: &str,
+        anchors: &[S],
+        new_string: &str,
+    ) -> Result<(String, String), WildcardError> {
+        let span = wildcard_span(content, anchors, Syntax::Neutral)?;
+        let edited = format!(
+            "{}{new_string}{}",
+            &content[..span.start],
+            &content[span.end..]
+        );
+        Ok((edited, content[span].to_owned()))
+    }
 
     fn assert_wildcard_result<S: AsRef<str>>(
         content: &str,
@@ -349,12 +312,26 @@ pub async fn handle_read_resource() {
     }
 
     #[test]
-    fn wildcard_uses_first_head_match() {
-        let content = "fn a() {X}\nfn a() {Y}";
-        let (result, replaced) =
-            apply_wildcard_edit(content, &["fn a() {", "}"], "fn a() {Z}").unwrap();
-        assert_eq!(result, "fn a() {Z}\nfn a() {Y}");
-        assert_eq!(replaced, "fn a() {X}");
+    fn wildcard_refuses_a_repeated_head() {
+        for (content, anchors) in [
+            ("fn a() {X}\nfn a() {Y}", ["fn a() {", "}"]),
+            ("START\none\nSTART\ntwo\nEND", ["START\n", "\nEND"]),
+            ("aaaa tail", ["aaa", "tail"]),
+            ("ééé tail", ["éé", "tail"]),
+        ] {
+            let error = apply_wildcard_edit(content, &anchors, "new").unwrap_err();
+            assert!(
+                matches!(&error, WildcardError::AmbiguousHead { head, sites } if sites.len() == 2 && head == anchors[0].trim_end()),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wildcard_refuses_a_head_of_only_whitespace() {
+        let anchors = parse_wildcard("\n~~*~~tail").unwrap();
+        let error = apply_wildcard_edit("keep\ntail", &anchors, "new").unwrap_err();
+        assert!(error.to_string().contains("only whitespace"), "{error}");
     }
 
     #[test]

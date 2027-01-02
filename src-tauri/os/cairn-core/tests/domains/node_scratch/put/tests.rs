@@ -196,6 +196,45 @@ fn staged_patches_share_gap_and_escaped_marker_semantics_and_bound_expansion() {
 }
 
 #[test]
+fn a_staged_wildcard_balances_by_the_scratch_path_and_refuses_a_repeated_head() {
+    use serde_json::json;
+
+    let decode =
+        |mode, payload: Value| decode_mutation("notes.py".into(), mode, Some(&payload)).unwrap();
+    let (staged, results) = stage(
+        &merge::Tree::new(),
+        0,
+        1024,
+        "node",
+        vec![
+            decode(
+                ChangeMode::Create,
+                json!({"content": "d = {\n  # }\n}\nx = 1\nx = 2\n"}),
+            ),
+            decode(
+                ChangeMode::Patch,
+                json!({"old_string": "d = {~~*~~}", "new_string": "d = {}"}),
+            ),
+            decode(
+                ChangeMode::Patch,
+                json!({"old_string": "x =~~*~~2", "new_string": "lost"}),
+            ),
+        ],
+        false,
+        |_| unreachable!(),
+    );
+    assert!(results[..2].iter().all(Result::is_ok), "{results:?}");
+    assert!(results[2]
+        .as_ref()
+        .unwrap_err()
+        .contains("Head anchor matched 2 times"));
+    assert_eq!(
+        staged[b"notes.py".as_slice()].as_ref().unwrap().bytes,
+        b"d = {}\nx = 1\nx = 2\n",
+    );
+}
+
+#[test]
 fn staged_edits_preserve_metadata_and_delete_releases_only_the_exact_path() {
     use serde_json::json;
     let head = merge::Tree::from([(

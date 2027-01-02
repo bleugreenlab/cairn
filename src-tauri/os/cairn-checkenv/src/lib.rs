@@ -681,6 +681,7 @@ mod tests {
             "os/cairn-checkenv/src/source_identity.rs",
             "os/cairn-domain/src/project.rs",
             "os/cairn-config/src/project_settings.rs",
+            "os/cairn-config/src/project_settings/parse.rs",
             "os/cairn-core/src/execution/checks.rs",
             "os/cairn-checks/src/run/submit.rs",
             "os/cairn-checks/src/board.rs",
@@ -704,6 +705,8 @@ mod tests {
         }
         for path in [
             "os/cairn-core/tests/execution/execution/checks/requests/planned/tests.rs",
+            "os/cairn-config/src/project_settings/tests/checks.rs",
+            "os/cairn-config/src/project_settings/preview_policy_tests.rs",
             "os/cairn-checks/src/cache/head_verdict_tests.rs",
             "os/cairn-checks/src/cache/tests/observation_write.rs",
             "os/cairn-checks/src/check_identity/base_relative_key_tests.rs",

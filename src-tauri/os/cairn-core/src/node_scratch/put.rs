@@ -13,6 +13,7 @@ use serde_json::Value;
 use super::{cas, owner, report};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::node_scratch::merge;
+use cairn_core_base::text_edits::syntax::Syntax;
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
 const FILE_MODE: u32 = 0o100644;
@@ -414,7 +415,7 @@ pub fn stage(
                         replace_all,
                     };
                     Some(
-                        edit.apply_checked(current, |size| {
+                        edit.apply_checked(current, Syntax::for_path(&file.path), |size| {
                             check_file_size(&file.path, size as u64)
                         })?
                         .into_bytes(),

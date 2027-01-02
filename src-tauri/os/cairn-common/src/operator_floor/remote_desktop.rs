@@ -105,6 +105,9 @@ pub const MAC_APP_COMMANDS: &[&str] = &[
     // so status and enrollment never leave the desktop.
     "mac_key_local_status",
     "mac_key_enroll",
+    // WHY: A setup stick is written and its box approved on the Mac itself. The command never returns
+    // the stick's token, and a remote window must not reach any part of it.
+    "new_box",
     // WHY: Which orchestrator this Mac uses is decided on the Mac, and most of these run while no
     // local runner does.
     "remote_gui_state",

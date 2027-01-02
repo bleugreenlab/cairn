@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::failure::{compile_failure, CompileFailure, CompileFingerprint, CompileTargets};
 use crate::incident_evidence::open_repair_for_observation;
-use crate::inputs::{ResolvedInputs, RustCompileProof, TreeBlobs, TreeSnapshot};
+use crate::inputs::{ResolvedInputs, RustCompileProof, TreeBlobs, TreeSnapshot, WitnessedBlobs};
 use crate::main_ancestry::first_parent_ancestry;
 use cairn_core_base::jj::{self, JjEnv};
 use cairn_core_base::storage::LocalDb;
@@ -56,7 +56,7 @@ impl CompileHoldReason {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct LaneProof {
     pub platforms: BTreeSet<String>,
@@ -102,14 +102,32 @@ pub enum CompileMatch<'a> {
     ObservedResult(&'a CompileFingerprint),
 }
 
+#[derive(Default)]
+#[doc(hidden)]
+pub struct Assessment {
+    pub held: HashMap<String, CompileHoldReason>,
+    pub unreadable: BTreeMap<String, String>,
+}
+
 #[doc(hidden)]
 pub async fn evaluate(
     context: Evaluation<'_>,
     lanes: &HashMap<String, LaneProof>,
     mode: CompileMatch<'_>,
 ) -> Result<HashMap<String, CompileHoldReason>, String> {
+    assess(context, lanes, mode)
+        .await
+        .map(|assessment| assessment.held)
+}
+
+#[doc(hidden)]
+pub async fn assess(
+    context: Evaluation<'_>,
+    lanes: &HashMap<String, LaneProof>,
+    mode: CompileMatch<'_>,
+) -> Result<Assessment, String> {
     if lanes.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Assessment::default());
     }
     let repository = context.repository.to_owned();
     let jj = context.jj.clone();
@@ -157,8 +175,9 @@ pub async fn evaluate(
         CompileMatch::ObservedResult(signature) => (base.as_str(), Some(signature)),
     };
     let comparison_tree = comparison_tree.to_owned();
-    let (observations, failures, pass_crates) = tokio::task::spawn_blocking(move || {
+    let (observations, failures, unread, pass_crates) = tokio::task::spawn_blocking(move || {
         let mut failures = Vec::new();
+        let mut unread: Vec<(usize, CompileTargets, String)> = Vec::new();
         let mut by_commit: HashMap<&str, Vec<(usize, CompileFailure)>> = HashMap::new();
         for (idx, row) in observations
             .iter()
@@ -173,20 +192,35 @@ pub async fn evaluate(
             }
         }
         for (commit, rows) in by_commit {
-            let Ok(entries) = jj::tree_entries(&jj, &repository, commit) else {
-                continue;
-            };
-            let Ok(changes) =
-                jj::immutable_changed_paths(&jj, &repository, commit, &comparison_tree)
-            else {
-                continue;
+            let read = jj::tree_entries(&jj, &repository, commit).and_then(|entries| {
+                let changes =
+                    jj::immutable_changed_paths(&jj, &repository, commit, &comparison_tree)?;
+                Ok((entries, changes))
+            });
+            let (entries, changes) = match read {
+                Ok(read) => read,
+                Err(error) => {
+                    unread.extend(
+                        rows.into_iter()
+                            .map(|(idx, failure)| (idx, failure.targets, error.clone())),
+                    );
+                    continue;
+                }
             };
             let blobs = TreeBlobs {
                 jj: &jj,
                 repository: &repository,
             };
+            let blobs = WitnessedBlobs::new(&blobs);
             let tree = TreeSnapshot::new(Some(&entries), &blobs);
             let inputs = ResolvedInputs::rust_for_tree(&tree);
+            if blobs.any_failed() {
+                let error = format!("the Rust inputs of {commit} could not all be read");
+                unread.extend(
+                    rows.iter()
+                        .map(|(idx, failure)| (*idx, failure.targets.clone(), error.clone())),
+                );
+            }
             for (idx, failure) in rows {
                 let packages = match &observations[idx].evidence {
                     Some(crate::failure::StoredCompileEvidence::Failed {
@@ -223,7 +257,7 @@ pub async fn evaluate(
             })
             .collect::<BTreeSet<_>>();
         let pass_crates = compile_pass_crates(&jj, &repository, &observations, &relevant_commands);
-        (observations, failures, pass_crates)
+        (observations, failures, unread, pass_crates)
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -243,6 +277,12 @@ pub async fn evaluate(
             .or_default()
             .push(witnessed);
     }
+    let command_of = |row: usize| match &observations[row].evidence {
+        Some(crate::failure::StoredCompileEvidence::Failed { command, .. }) => {
+            Some(command.as_str())
+        }
+        _ => None,
+    };
     let mut held = HashMap::new();
     for (name, lane) in lanes {
         if lane.platforms.is_empty() {
@@ -260,13 +300,7 @@ pub async fn evaluate(
             let group = witnesses
                 .iter()
                 .filter(|witness| {
-                    let command = match &observations[witness.row].evidence {
-                        Some(crate::failure::StoredCompileEvidence::Failed { command, .. }) => {
-                            Some(command.as_str())
-                        }
-                        _ => None,
-                    };
-                    policy::reaches(&witness.targets, command, &lane.compile)
+                    policy::reaches(&witness.targets, command_of(witness.row), &lane.compile)
                 })
                 .map(|witness| &observations[witness.row])
                 .collect::<Vec<_>>();
@@ -315,7 +349,17 @@ pub async fn evaluate(
             break;
         }
     }
-    Ok(held)
+    let unreadable = lanes
+        .iter()
+        .filter(|(name, lane)| !lane.platforms.is_empty() && !held.contains_key(*name))
+        .filter_map(|(name, lane)| {
+            let (_, _, error) = unread.iter().find(|(row, targets, _)| {
+                policy::reaches(targets, command_of(*row), &lane.compile)
+            })?;
+            Some((name.clone(), error.clone()))
+        })
+        .collect();
+    Ok(Assessment { held, unreadable })
 }
 
 pub fn fingerprint_sites(fingerprint: &CompileFingerprint) -> BTreeSet<String> {

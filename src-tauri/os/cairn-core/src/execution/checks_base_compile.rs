@@ -10,7 +10,8 @@ pub mod review;
 pub use cairn_checks::compile_hold_store as store;
 
 pub(crate) use review::{
-    attribute_review_compile, recheck_compile_holds, review_compile_proofs, ReviewCompileGate,
+    attribute_review_compile, lane_compile_proof, recheck_compile_holds, review_compile_proofs,
+    ReviewCompileGate,
 };
 
 use crate::execution::checks::load_checks_contract_at_commit_detailed;

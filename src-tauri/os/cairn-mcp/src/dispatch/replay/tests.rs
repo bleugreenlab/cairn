@@ -108,6 +108,20 @@ fn a_run_edit_matches_one_item_or_is_refused_naming_every_place() {
 }
 
 #[test]
+fn a_repeated_wildcard_head_is_refused_naming_its_place() {
+    let refused = replay(
+        batch(),
+        json!({"patch": [{"old_string": "rows~~*~~)", "new_string": "x"}]}),
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("in `commands[0].code`")
+            && refused.contains("Head anchor matched 2 times"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn span_edits_chain_in_order_and_reach_a_javascript_body() {
     let (run, _) = replay(
         batch(),

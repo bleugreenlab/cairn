@@ -53,7 +53,7 @@ fn source(name: &str) -> Option<Source> {
             filter: Some(
                 "(SELECT COUNT(DISTINCT r.session_id) FROM runs r WHERE r.job_id = jobs.id) > 1",
             ),
-            outbox_table: super::JOB_TURNS_OUTBOX_TABLE,
+            outbox_table: super::outbox::JOB_TURNS_OUTBOX_TABLE,
             content_type: "event",
             op: "resync",
         },

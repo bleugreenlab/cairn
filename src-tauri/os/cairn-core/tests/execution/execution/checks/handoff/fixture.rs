@@ -109,16 +109,18 @@ pub(crate) async fn fixture(bin: &str) -> Fixture {
 }
 
 pub(crate) async fn fixture_with(bin: &str, contract: &str) -> Fixture {
+    fixture_on(bin, contract, &[]).await
+}
+
+pub(crate) async fn fixture_on(bin: &str, contract: &str, tree: &[(&str, &str)]) -> Fixture {
     use cairn_core_base::jj::testing::{git, init_project};
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
-    let main = commit(
-        &repo,
-        &[(".cairn/config.yaml", contract), ("a/x", "1"), ("b/y", "1")],
-        "contract",
-    );
+    let mut files = vec![(".cairn/config.yaml", contract), ("a/x", "1"), ("b/y", "1")];
+    files.extend_from_slice(tree);
+    let main = commit(&repo, &files, "contract");
     git(&repo, &["checkout", "-q", "-b", AGENT_BRANCH]);
     let agent = commit(&repo, &[("a/x", "2"), ("b/y", "2")], "agent work");
     git(&repo, &["checkout", "-q", "main"]);

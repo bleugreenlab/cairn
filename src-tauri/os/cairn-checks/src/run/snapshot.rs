@@ -144,6 +144,13 @@ pub fn manual_check_batch_item(
 
 #[derive(Debug, Clone)]
 #[doc(hidden)]
+pub struct ContractCompileProof {
+    pub lane: crate::compile_hold::evaluator::LaneProof,
+    pub evidence_lanes: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+#[doc(hidden)]
 pub struct CheckContractSnapshot {
     pub context: ManualCheckCacheContext,
     pub sealed_coordinate: crate::cache::SealedCheckCoordinate,
@@ -159,6 +166,7 @@ pub struct CheckContractSnapshot {
     pub timeout_ms: u64,
     pub capture: Option<CheckCapture>,
     pub project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
+    pub compile_proof: Option<ContractCompileProof>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -240,6 +248,7 @@ impl CheckContractSnapshot {
             timeout_ms: 1000,
             capture: None,
             project_caches: None,
+            compile_proof: None,
         }
     }
 }

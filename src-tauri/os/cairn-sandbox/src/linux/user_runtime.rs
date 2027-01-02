@@ -28,48 +28,71 @@ impl RuntimeMask {
         match self {
             Self::NotNeeded => "not-needed".to_string(),
             Self::NothingToHide => "nothing-to-hide".to_string(),
-            Self::Masked(mask) => format!(
-                "masked=[{}]",
-                mask.roots
-                    .iter()
-                    .map(|root| root.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            Self::Masked(mask) => masked_summary(&mask.roots),
             Self::Unavailable(reason) => format!("unavailable ({reason})"),
-        }
-    }
-
-    pub(super) fn into_required_roots(self) -> io::Result<Vec<PathBuf>> {
-        match self {
-            Self::NotNeeded | Self::NothingToHide => Ok(Vec::new()),
-            Self::Masked(mask) => Ok(mask.roots),
-            Self::Unavailable(reason) => Err(io::Error::other(format!(
-                "the user runtime directory cannot be hidden from this command: {reason}"
-            ))),
         }
     }
 }
 
 pub(crate) fn host() -> &'static RuntimeMask {
     static HOST: OnceLock<RuntimeMask> = OnceLock::new();
-    HOST.get_or_init(measure_host)
+    HOST.get_or_init(|| detect(on_this_host()))
 }
 
-fn measure_host() -> RuntimeMask {
-    detect(
+enum RuntimeRoots {
+    NotNeeded,
+    NothingToHide,
+    Hide(Vec<PathBuf>),
+    Unresolved(String),
+}
+
+fn on_this_host() -> RuntimeRoots {
+    roots_to_hide(
         super::kernel_abi(),
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
     )
 }
 
-// WHY: the first login creates /run/user, and a probe can fail for a passing reason, so neither
-// answer outlives the launch that asked.
-pub(super) fn at_launch() -> RuntimeMask {
-    match host() {
-        RuntimeMask::NothingToHide | RuntimeMask::Unavailable(_) => measure_host(),
-        settled => settled.clone(),
+// WHY: only the launcher may be allowed to create a user namespace, so the executor names the
+// directories without trying to hide them. The launcher refuses the command if it cannot. The first
+// login creates /run/user, so every launch looks again.
+pub(super) fn launcher_roots() -> io::Result<Vec<PathBuf>> {
+    required_roots(on_this_host())
+}
+
+fn required_roots(roots: RuntimeRoots) -> io::Result<Vec<PathBuf>> {
+    match roots {
+        RuntimeRoots::NotNeeded | RuntimeRoots::NothingToHide => Ok(Vec::new()),
+        RuntimeRoots::Hide(roots) => Ok(roots),
+        RuntimeRoots::Unresolved(reason) => Err(io::Error::other(format!(
+            "the user runtime directory cannot be hidden from this command: {reason}"
+        ))),
     }
+}
+
+pub(super) fn launcher_summary(support: &MaskSupport) -> String {
+    summary_through_launcher(on_this_host(), support)
+}
+
+fn summary_through_launcher(roots: RuntimeRoots, support: &MaskSupport) -> String {
+    match (roots, support) {
+        (RuntimeRoots::Hide(roots), MaskSupport::Able) => masked_summary(&roots),
+        (RuntimeRoots::Hide(_), unable) => unable.summary(),
+        (RuntimeRoots::NotNeeded, _) => RuntimeMask::NotNeeded.summary(),
+        (RuntimeRoots::NothingToHide, _) => RuntimeMask::NothingToHide.summary(),
+        (RuntimeRoots::Unresolved(reason), _) => RuntimeMask::Unavailable(reason).summary(),
+    }
+}
+
+fn masked_summary(roots: &[PathBuf]) -> String {
+    format!(
+        "masked=[{}]",
+        roots
+            .iter()
+            .map(|root| root.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 // WHY: a settled answer stands until the executor restarts. Re-measuring would let a command that
@@ -252,15 +275,25 @@ fn root_private_directory(owner: u32, mode: u32) -> bool {
     owner == 0 && mode & 0o077 == 0
 }
 
-fn detect(abi: Option<i32>, runtime: Option<&OsStr>) -> RuntimeMask {
+fn roots_to_hide(abi: Option<i32>, runtime: Option<&OsStr>) -> RuntimeRoots {
     if abi.is_some_and(|abi| abi >= super::RESOLVE_UNIX_ABI) {
-        return RuntimeMask::NotNeeded;
+        return RuntimeRoots::NotNeeded;
     }
     let runtime = runtime.map(Path::new);
     let roots = runtime_roots(runtime);
     if roots.is_empty() {
         return without_roots(std::iter::once(Path::new(RUN_USER)).chain(runtime));
     }
+    RuntimeRoots::Hide(roots)
+}
+
+fn detect(roots: RuntimeRoots) -> RuntimeMask {
+    let roots = match roots {
+        RuntimeRoots::NotNeeded => return RuntimeMask::NotNeeded,
+        RuntimeRoots::NothingToHide => return RuntimeMask::NothingToHide,
+        RuntimeRoots::Unresolved(reason) => return RuntimeMask::Unavailable(reason),
+        RuntimeRoots::Hide(roots) => roots,
+    };
     let mask = match Mask::new(roots) {
         Ok(mask) => mask,
         Err(reason) => return RuntimeMask::Unavailable(reason),
@@ -271,13 +304,13 @@ fn detect(abi: Option<i32>, runtime: Option<&OsStr>) -> RuntimeMask {
     }
 }
 
-fn without_roots<'a>(candidates: impl IntoIterator<Item = &'a Path>) -> RuntimeMask {
+fn without_roots<'a>(candidates: impl IntoIterator<Item = &'a Path>) -> RuntimeRoots {
     let absent = |path: &Path| {
         std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     };
     match candidates.into_iter().find(|path| !absent(path)) {
-        None => RuntimeMask::NothingToHide,
-        Some(path) => RuntimeMask::Unavailable(format!(
+        None => RuntimeRoots::NothingToHide,
+        Some(path) => RuntimeRoots::Unresolved(format!(
             "{} could not be resolved to a directory",
             path.display()
         )),
@@ -1126,7 +1159,9 @@ unsafe fn hide_file(target: &OwnedFd) -> Result<(), Failure> {
 }
 
 unsafe fn hide_directory(target: &OwnedFd, reopened: &[Reopened]) -> Result<(), Failure> {
-    let mask = new_tmpfs(if reopened.is_empty() { c"000" } else { c"0555" })?;
+    // WHY: the launcher's AppArmor profile withholds CAP_DAC_OVERRIDE, so the modes must let their
+    // owner create the mount points. The mount is read-only before any command can see it.
+    let mask = new_tmpfs(if reopened.is_empty() { c"000" } else { c"0755" })?;
     for grant in reopened {
         for ancestor in &grant.ancestors {
             create_mount_point(mask.as_raw_fd(), ancestor, true)?;
@@ -1151,7 +1186,7 @@ unsafe fn create_mount_point(
     directory: bool,
 ) -> Result<(), Failure> {
     let kind = if directory {
-        libc::mkdirat(parent, relative.as_ptr(), 0o555)
+        libc::mkdirat(parent, relative.as_ptr(), 0o755)
     } else {
         libc::mknodat(parent, relative.as_ptr(), libc::S_IFREG, 0)
     };
@@ -1589,8 +1624,8 @@ show "$@"; read -r _; show "$@""#,
     #[test]
     fn a_kernel_that_refuses_outside_sockets_needs_no_mask() {
         assert!(matches!(
-            detect(Some(super::super::RESOLVE_UNIX_ABI), None),
-            RuntimeMask::NotNeeded
+            roots_to_hide(Some(super::super::RESOLVE_UNIX_ABI), None),
+            RuntimeRoots::NotNeeded
         ));
     }
 
@@ -1602,31 +1637,44 @@ show "$@"; read -r _; show "$@""#,
         std::os::unix::fs::symlink(&missing, &dangling).unwrap();
         assert!(matches!(
             without_roots([missing.as_path()]),
-            RuntimeMask::NothingToHide
+            RuntimeRoots::NothingToHide
         ));
         assert!(matches!(
             without_roots([missing.as_path(), dangling.as_path()]),
-            RuntimeMask::Unavailable(_)
+            RuntimeRoots::Unresolved(_)
         ));
     }
 
     #[test]
-    fn a_launch_refuses_a_failed_mask_and_accepts_having_nothing_to_hide() {
-        for unmasked in [RuntimeMask::NotNeeded, RuntimeMask::NothingToHide] {
-            assert!(unmasked.into_required_roots().unwrap().is_empty());
+    fn a_launch_refuses_an_unresolved_directory_and_accepts_having_nothing_to_hide() {
+        for unmasked in [RuntimeRoots::NotNeeded, RuntimeRoots::NothingToHide] {
+            assert!(required_roots(unmasked).unwrap().is_empty());
         }
         let root = PathBuf::from("/run/user");
-        let mask = Mask::with_identity(vec![root.clone()], 1000, 1000).unwrap();
         assert_eq!(
-            RuntimeMask::Masked(mask).into_required_roots().unwrap(),
+            required_roots(RuntimeRoots::Hide(vec![root.clone()])).unwrap(),
             [root]
         );
-        let refused = RuntimeMask::Unavailable("could not unshare".to_string())
-            .into_required_roots()
-            .unwrap_err();
-        assert!(
-            refused.to_string().contains("could not unshare"),
-            "{refused}"
+        let refused =
+            required_roots(RuntimeRoots::Unresolved("no directory".to_string())).unwrap_err();
+        assert!(refused.to_string().contains("no directory"), "{refused}");
+    }
+
+    #[test]
+    fn a_launcher_host_reports_what_its_launcher_can_hide() {
+        let roots = || RuntimeRoots::Hide(vec![PathBuf::from("/run/user")]);
+        let unable = MaskSupport::Unable("no namespace".to_string());
+        assert_eq!(
+            summary_through_launcher(roots(), &MaskSupport::Able),
+            "masked=[/run/user]"
+        );
+        assert_eq!(
+            summary_through_launcher(roots(), &unable),
+            "unavailable (no namespace)"
+        );
+        assert_eq!(
+            summary_through_launcher(RuntimeRoots::NotNeeded, &unable),
+            "not-needed"
         );
     }
 

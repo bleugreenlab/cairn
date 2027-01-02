@@ -1,5 +1,8 @@
+use super::query_text::split_quoted;
+use super::search_document::SearchDocument;
 use super::tests::{dated_fixture, ordered_ids, ranked_ids, ranking_fixture};
 use super::*;
+use crate::models::{SearchContentType, SearchFilters, SearchOrder};
 
 #[tokio::test]
 async fn a_quoted_phrase_matches_only_its_words_together() {

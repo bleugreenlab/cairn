@@ -119,7 +119,7 @@ impl<'a> AttachedExecutor<'a> {
             },
             link: Link {
                 status: health.status,
-                summary: super::link_summary(executor),
+                summary: super::supervision::link_summary(executor),
                 through_tunnel: executor
                     .link_path
                     .as_ref()
@@ -422,7 +422,7 @@ impl<'a> DetachedExecutor<'a> {
             arch: &remote.arch,
             role: remote.role,
             link: &remote.link,
-            summary: super::enrolled_link_summary(remote, captured_at_unix_ms),
+            summary: super::remote::enrolled_link_summary(remote, captured_at_unix_ms),
             last_seen_unix_ms: remote.last_seen_unix_ms,
             absence_since_unix_ms: remote.absence_since_unix_ms,
             drain: Drain::of(&remote.drain_state),
@@ -691,7 +691,7 @@ mod tests {
         assert_eq!(storage["verdict"]["volume"], "tight");
         assert_eq!(storage["verdict"]["custody"], "unreported");
         assert_eq!(storage["disk"]["pressureFreeBytes"], 64 * GIB);
-        let page = super::super::render_executor(&executor);
+        let page = super::super::machine::render_executor(&executor);
         assert!(page.contains("54.0 GiB free of 1.8 TiB"), "{page}");
         assert!(
             page.contains("Verdict: volume Tight, custody Unreported"),
@@ -702,10 +702,10 @@ mod tests {
     #[test]
     fn the_storage_view_is_the_pages_storage_block_and_nothing_else() {
         let executor = measured("bglab-ub");
-        let block = super::super::render_storage_block(&executor);
+        let block = super::super::storage::render_storage_block(&executor);
         assert!(block.starts_with("## Storage\n"), "{block}");
-        assert!(super::super::render_executor(&executor).contains(&block));
-        let view = super::super::render_executor_storage(&executor);
+        assert!(super::super::machine::render_executor(&executor).contains(&block));
+        let view = super::super::storage::render_executor_storage(&executor);
         assert!(view.contains(&block), "{view}");
         for elsewhere in ["## Identity", "## Link", "## Admission", "## Occupancy"] {
             assert!(!view.contains(elsewhere), "{elsewhere} in {view}");

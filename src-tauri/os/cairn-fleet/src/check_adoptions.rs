@@ -642,8 +642,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
             .collect()
     }
 
-    pub fn queued_turn_end_checks(
+    pub fn queued_checks(
         &self,
+        consumer: &str,
         physical: Option<&RequestIdentity>,
     ) -> Vec<(String, String)> {
         let candidates: Vec<_> = self
@@ -653,7 +654,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             .subscriber_consumers
             .iter()
             .filter(|(_, binding)| {
-                binding.consumer == "turn_end"
+                binding.consumer == consumer
                     && physical.is_none_or(|physical| physical == &binding.physical)
             })
             .map(|(subscriber, binding)| (subscriber.clone(), binding.clone()))

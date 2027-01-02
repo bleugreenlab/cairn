@@ -449,7 +449,7 @@ fn parse_request(request: [u8; 2]) -> Result<Request, PairingError> {
     }
 }
 
-fn is_setup_id(bytes: &[u8]) -> bool {
+pub(crate) fn is_setup_id(bytes: &[u8]) -> bool {
     bytes.len() == SETUP_ID_BYTES
         && bytes
             .iter()

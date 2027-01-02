@@ -14,8 +14,8 @@ The subsystem has these homes:
 
 | Layer | Home | Responsibility |
 |---|---|---|
-| Text index + query | `src-tauri/os/cairn-db/src/storage/search_index.rs` | Tantivy schema, outbox drain, query construction, ranking |
-| Document metadata | `src-tauri/os/cairn-db/src/storage/search_index/documents.rs` | One `search_documents` row per indexed document, in `cairn.search.db` |
+| Text index + query | `src-tauri/os/cairn-db/src/storage/search_index.rs` and `search_index/` | Tantivy schema (`schema.rs`), outbox drain (`outbox.rs`), rebuilds (`rebuild.rs`), query construction (`terms.rs`, `query.rs`), ranking (`rank.rs`) |
+| Document metadata | `src-tauri/os/cairn-db/src/storage/search_index/documents.rs` | One `search_documents` row per indexed document, in `cairn.search.db`; `locator.rs` beside it works out each row's address |
 | Semantic corpus + retrieval | `src-tauri/os/cairn-embeddings/src/turns.rs` | Per-turn vectors, the sweep that builds them, cosine ranking |
 | Enrichment, spans, fusion | `src-tauri/os/cairn-search/src/search/mod.rs` | Resolve coordinates, merge hits into hotspots, fuse the lanes, build URIs |
 | The `search` verb | `src-tauri/os/cairn-common/src/search_call.rs`, `src-tauri/os/cairn-mcp/src/handlers/search_verb.rs` | An item's fields and defaults, the batch, and which engine answers |
@@ -171,7 +171,7 @@ they are never one ranked list, and never one table of statistics: seven
 thousand files would otherwise decide which words count as distinctive for
 an issue, and take the first page from the records an agent was looking
 for. So every index search is a records search or an outside search
-(`Group` in `search_index.rs`): a search that names only outside kinds is
+(`Group` in `search_index/group.rs`): a search that names only outside kinds is
 an outside search, any other is a records search and never returns an
 outside document. Each is scored by BM25 on its own group's document
 count, token counts and document frequencies, and judged distinctive on

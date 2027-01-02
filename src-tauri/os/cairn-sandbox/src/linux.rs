@@ -2,6 +2,7 @@ mod credential_mask;
 pub(crate) mod seccomp;
 mod thread_names;
 pub(crate) mod user_runtime;
+mod workload_profile;
 
 pub use user_runtime::{mask_support, measure_launcher_mask_support};
 
@@ -130,9 +131,12 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
     } else {
         format!("refused-on-linux[{}]", policy.writable_regex.len())
     };
-    let support = LAUNCHER_SUPPORT
-        .last()
-        .unwrap_or_else(user_runtime::last_mask_support);
+    let launcher = LAUNCHER_SUPPORT.last();
+    let user_runtime = launcher.as_ref().map_or_else(
+        || user_runtime::host().summary(),
+        user_runtime::launcher_summary,
+    );
+    let support = launcher.unwrap_or_else(user_runtime::last_mask_support);
     format!(
         "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] credential-reads={} user-runtime={} kernel-floor={} own-thread-names={} launcher-own-thread-names={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
@@ -150,7 +154,7 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
             .collect::<Vec<_>>()
             .join(","),
         support.summary(),
-        user_runtime::host().summary(),
+        user_runtime,
         seccomp::KERNEL_FLOOR_DESCRIPTION,
         thread_names::describe(policy, thread_names::Host::measure()),
         thread_names::describe_launcher(policy, thread_names::Host::measure()),
@@ -384,7 +388,7 @@ type LinuxFence = cairn_common::command_launcher::LinuxFence;
 
 pub fn resolve_linux_fence(policy: &SandboxPolicy) -> io::Result<LinuxFence> {
     let mut fence = resolve_launcher_fence(policy)?;
-    fence.runtime_mask_roots = user_runtime::at_launch().into_required_roots()?;
+    fence.runtime_mask_roots = user_runtime::launcher_roots()?;
     Ok(fence)
 }
 
@@ -484,6 +488,7 @@ pub fn apply_linux_launcher_fence(
         &fence.hidden,
         scratch,
     )?;
+    workload_profile::confine_workload()?;
     apply_linux_fence(fence, mounted_scratch)
 }
 

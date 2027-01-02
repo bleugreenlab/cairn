@@ -54,6 +54,7 @@ the dependency versions Cairn ships.
 | [`cairn-cmd`](src-tauri/os/cairn-cmd/README.md) | The `cairn` command-line helper agents and scripts use |
 | [`cairn-common`](src-tauri/os/cairn-common/README.md) | Shared contracts and host utilities for resources, authentication, callback and executor protocols, and processes |
 | [`cairn-box-setup`](src-tauri/os/cairn-box-setup/README.md) | Installer-linkable TLS pairing, signed image staging and box approval verification |
+| [`cairn-box-setup-app`](src-tauri/os/cairn-box-setup-app/README.md) | The desktop's side of setting up a cairnos box: discovery, setup sticks and images, and the relay to the box |
 | `cairn-box-setup-host` | The orchestrator's side of pairing a cairnos box: setup record, one-use stick tokens, approval and ticket order. No shipped binary links it |
 | [`cairn-uri`](src-tauri/os/cairn-uri/README.md) | Grammar, parser, and typed representation of `cairn://` resource addresses |
 | [`cairn-uri-wasm`](src-tauri/os/cairn-uri-wasm/README.md) | WebAssembly bindings for the shared URI grammar and resource address projections |

@@ -12536,6 +12536,20 @@ pub struct LearnedResourceEstimate {
 /// its report are the ones it already had, and no message or field changes. What a
 /// runner gets wrong talking to an older executor: nothing; that executor reports
 /// the same pass later.
+///
+/// The runner's dispatcher compiles from several files instead of one. The code
+/// that matches waiting work to announced room moved unchanged, so the runner
+/// makes the same offers and reads the same rooms, claims and declines, and an
+/// older executor gets nothing wrong.
+///
+/// The runner can pull a handoff check out of its own queue while main's compile
+/// break is in the branch's base, as it already does for review checks. Only a
+/// check no executor has claimed is pulled back, and no message or field
+/// changes, so an older executor sees at most an offer withdrawn before its claim.
+///
+/// Executor tests that bind a Unix socket create it in a directory short enough
+/// for the socket's path. Only test code changes, and no message, field or
+/// production path does, so a runner gets nothing wrong from an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]

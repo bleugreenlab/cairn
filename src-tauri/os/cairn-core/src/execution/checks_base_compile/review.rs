@@ -1,14 +1,17 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::config::project_settings::{CheckCommand, CheckWhen};
+use crate::config::project_settings::CheckCommand;
 use crate::execution::inputs::{ResolvedInputs, TreeSnapshot};
 use crate::execution::selection::{guaranteed_rust_compile, CheckPlan};
+use cairn_checks::run::batch::CheckConsumer;
 use cairn_core_base::jj::{GraphFileChange, JjEnv};
 use cairn_core_base::storage::LocalDb;
 
-use super::evaluator::{evaluate, CompileHoldReason, CompileMatch, Evaluation, LaneProof};
+use super::evaluator::{
+    assess, Assessment, CompileHoldReason, CompileMatch, Evaluation, LaneProof,
+};
 use super::store::HoldOrigin;
 
 #[doc(hidden)]
@@ -23,35 +26,50 @@ pub fn review_compile_proofs(
         .iter()
         .filter_map(|plan| {
             let check = checks.get(&plan.name)?;
-            if check.when != CheckWhen::Review {
-                return None;
-            }
-            let compile = guaranteed_rust_compile(plan, check, inputs, changed, tree)?;
-            // WHY: Offline machines still count: a queued lane can wait for one to reattach.
-            let required = check
-                .executor
-                .as_ref()
-                .map(|executor| executor.platforms())
-                .unwrap_or_default();
-            let counted: Vec<String> = plan
-                .verdict_platforms
-                .iter()
-                .map(|platform| platform.to_ascii_lowercase())
-                .collect();
-            let platforms: BTreeSet<String> = if required.is_empty() {
-                counted
-            } else {
-                let required: Vec<String> = required
-                    .iter()
-                    .map(|platform| platform.to_ascii_lowercase())
-                    .collect();
-                cairn_common::wire_vocabulary::intersect_platforms(&counted, &required)
-            }
-            .into_iter()
-            .collect();
-            (!platforms.is_empty()).then(|| (plan.name.clone(), LaneProof { platforms, compile }))
+            lane_compile_proof(plan, check, inputs, changed, tree)
+                .map(|proof| (plan.name.clone(), proof))
         })
         .collect()
+}
+
+pub(crate) fn lane_compile_proof(
+    plan: &CheckPlan,
+    check: &CheckCommand,
+    inputs: &ResolvedInputs,
+    changed: &[GraphFileChange],
+    tree: &TreeSnapshot<'_>,
+) -> Option<LaneProof> {
+    let compile = guaranteed_rust_compile(plan, check, inputs, changed, tree)?;
+    // WHY: Offline machines still count: a queued lane can wait for one to reattach.
+    let required = check
+        .executor
+        .as_ref()
+        .map(|executor| executor.platforms())
+        .unwrap_or_default();
+    let counted: Vec<String> = plan
+        .verdict_platforms
+        .iter()
+        .map(|platform| platform.to_ascii_lowercase())
+        .collect();
+    let platforms: BTreeSet<String> = if required.is_empty() {
+        counted
+    } else {
+        let required: Vec<String> = required
+            .iter()
+            .map(|platform| platform.to_ascii_lowercase())
+            .collect();
+        cairn_common::wire_vocabulary::intersect_platforms(&counted, &required)
+    }
+    .into_iter()
+    .collect();
+    (!platforms.is_empty()).then_some(LaneProof { platforms, compile })
+}
+
+static COMPILE_EVIDENCE: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+pub(crate) fn compile_evidence_changes() -> tokio::sync::watch::Receiver<u64> {
+    COMPILE_EVIDENCE.subscribe()
 }
 
 #[derive(Clone)]
@@ -67,7 +85,30 @@ pub struct ReviewCompileGate {
     pub evidence_lanes: BTreeSet<String>,
 }
 
-type ProjectReviewLanes = HashMap<(String, String), Arc<ParkedReviewLane>>;
+#[derive(Clone)]
+pub(crate) enum ParkedOwner {
+    Wave { job: String, attempt: String },
+    Request { id: String },
+}
+
+impl ParkedOwner {
+    fn consumer(&self) -> &'static str {
+        match self {
+            Self::Wave { .. } => CheckConsumer::TurnEnd.as_str(),
+            Self::Request { .. } => CheckConsumer::Requested.as_str(),
+        }
+    }
+
+    fn consumer_ref(&self) -> &str {
+        match self {
+            Self::Wave { attempt, .. } => attempt,
+            Self::Request { id } => id,
+        }
+    }
+}
+
+type ParkedLaneKey = (&'static str, String, String);
+type ProjectReviewLanes = HashMap<ParkedLaneKey, Arc<ParkedReviewLane>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct ParkedReviewLanes {
@@ -76,10 +117,19 @@ pub(crate) struct ParkedReviewLanes {
 
 struct ParkedReviewLane {
     gate: ReviewCompileGate,
-    job: String,
-    attempt: String,
+    owner: ParkedOwner,
     name: String,
     input_hash: String,
+}
+
+impl ParkedReviewLane {
+    fn key(&self) -> ParkedLaneKey {
+        (
+            self.owner.consumer(),
+            self.owner.consumer_ref().to_string(),
+            self.name.clone(),
+        )
+    }
 }
 
 pub(crate) struct ParkedReviewRegistration {
@@ -92,7 +142,7 @@ impl Drop for ParkedReviewRegistration {
         let mut projects = self.lanes.projects.lock().unwrap();
         let lane = &self.lane;
         if let Some(lanes) = projects.get_mut(&lane.gate.project) {
-            let key = (lane.attempt.clone(), lane.name.clone());
+            let key = lane.key();
             if lanes
                 .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, lane))
@@ -110,8 +160,7 @@ impl ParkedReviewLanes {
     pub(crate) fn register(
         &self,
         mut gate: ReviewCompileGate,
-        job: String,
-        attempt: String,
+        owner: ParkedOwner,
         name: String,
         input_hash: String,
     ) -> Option<ParkedReviewRegistration> {
@@ -119,15 +168,14 @@ impl ParkedReviewLanes {
         if gate.proofs.is_empty() {
             return None;
         }
-        let key = (attempt.clone(), name.clone());
         let project = gate.project.clone();
         let lane = Arc::new(ParkedReviewLane {
             gate,
-            job,
-            attempt,
+            owner,
             name,
             input_hash,
         });
+        let key = lane.key();
         self.projects
             .lock()
             .unwrap()
@@ -149,7 +197,16 @@ impl ParkedReviewLanes {
         if !self.projects.lock().unwrap().contains_key(project) {
             return;
         }
-        let queued = orch.fleet.queued_turn_end_checks(physical);
+        let queued: Vec<ParkedLaneKey> = [CheckConsumer::TurnEnd, CheckConsumer::Requested]
+            .iter()
+            .flat_map(|consumer| {
+                let consumer = consumer.as_str();
+                orch.fleet
+                    .queued_checks(consumer, physical)
+                    .into_iter()
+                    .map(move |(consumer_ref, name)| (consumer, consumer_ref, name))
+            })
+            .collect();
         let candidates: Vec<_> = {
             let projects = self.projects.lock().unwrap();
             let Some(lanes) = projects.get(project) else {
@@ -165,29 +222,43 @@ impl ParkedReviewLanes {
                 continue;
             };
             let persisted = lane.clone();
-            if let Err(error) = orch
-                .fleet
-                .hold_queued_turn_end_check(&lane.attempt, &lane.name, reason.line(), async move {
-                    // WHY: The fleet holds the queue claim fence across this transaction. A
-                    // crash before commit leaves the wave interrupted; after commit recovery
-                    // sees a confirmed hold even if the in-memory callback was not delivered.
-                    persisted
-                        .gate
-                        .settle(
-                            &persisted.job,
-                            &persisted.attempt,
-                            &persisted.name,
-                            &persisted.input_hash,
-                            reason,
-                            HoldOrigin::Admission,
+            let lane_line = reason.line();
+            let (consumer, consumer_ref) = (lane.owner.consumer(), lane.owner.consumer_ref());
+            let persist = async move {
+                // WHY: The fleet holds the queue claim fence across this transaction. A
+                // crash before commit leaves the lane interrupted; after commit recovery
+                // sees a confirmed hold even if the in-memory callback was not delivered.
+                match &persisted.owner {
+                    ParkedOwner::Wave { job, attempt } => {
+                        persisted
+                            .gate
+                            .settle(
+                                job,
+                                attempt,
+                                &persisted.name,
+                                &persisted.input_hash,
+                                reason,
+                                HoldOrigin::Admission,
+                            )
+                            .await
+                    }
+                    ParkedOwner::Request { id } => {
+                        crate::execution::checks::requests::compile_hold::record(
+                            &persisted.gate.db,
+                            id,
+                            &reason,
                         )
                         .await
-                })
+                    }
+                }
+            };
+            if let Err(error) = orch
+                .fleet
+                .hold_queued_check(consumer, consumer_ref, &lane.name, lane_line, persist)
                 .await
             {
                 log::warn!(
-                    "could not hold parked review check {} / {}: {error}",
-                    lane.attempt,
+                    "could not hold parked {consumer} check {consumer_ref} / {}: {error}",
                     lane.name
                 );
             }
@@ -260,31 +331,8 @@ impl ReviewCompileGate {
         proofs: &HashMap<String, LaneProof>,
         mode: CompileMatch<'_>,
     ) -> HashMap<String, CompileHoldReason> {
-        if proofs.is_empty() {
-            return HashMap::new();
-        }
-        let result = async {
-            let tip = default_tip(&self.db, &self.project, &self.repository).await?;
-            evaluate(
-                Evaluation {
-                    db: &self.db,
-                    project: &self.project,
-                    project_key: &self.project_key,
-                    evidence_lanes: &self.evidence_lanes,
-                    jj: &self.jj,
-                    repository: &self.repository,
-                    head: &self.head,
-                    default_tip: &tip,
-                    now_ms: chrono::Utc::now().timestamp_millis(),
-                },
-                proofs,
-                mode,
-            )
-            .await
-        }
-        .await;
-        match result {
-            Ok(held) => held,
+        match self.assess(proofs, mode).await {
+            Ok(assessment) => assessment.held,
             Err(error) => {
                 log::debug!(
                     "review compile hold evidence unavailable for {}: {error}",
@@ -294,6 +342,65 @@ impl ReviewCompileGate {
             }
         }
     }
+
+    async fn assess(
+        &self,
+        proofs: &HashMap<String, LaneProof>,
+        mode: CompileMatch<'_>,
+    ) -> Result<Assessment, String> {
+        if proofs.is_empty() {
+            return Ok(Assessment::default());
+        }
+        let tip = default_tip(&self.db, &self.project, &self.repository).await?;
+        assess(
+            Evaluation {
+                db: &self.db,
+                project: &self.project,
+                project_key: &self.project_key,
+                evidence_lanes: &self.evidence_lanes,
+                jj: &self.jj,
+                repository: &self.repository,
+                head: &self.head,
+                default_tip: &tip,
+                now_ms: chrono::Utc::now().timestamp_millis(),
+            },
+            proofs,
+            mode,
+        )
+        .await
+    }
+
+    pub(crate) async fn base_standing(&self, lane: &str) -> Result<BaseStanding, String> {
+        let mut assessment = self
+            .assess(&self.proofs, CompileMatch::Admission(None))
+            .await?;
+        let Some(reason) = assessment.held.remove(lane) else {
+            return match assessment.unreadable.remove(lane) {
+                Some(error) => Err(error),
+                None => Ok(BaseStanding::Clear),
+            };
+        };
+        let tip = default_tip(&self.db, &self.project, &self.repository).await?;
+        let lifted = default_tip_lifts_hold(
+            self,
+            &reason.merge_base,
+            &tip,
+            &self.proofs,
+            &reason.fingerprint,
+        )
+        .await;
+        Ok(if lifted {
+            BaseStanding::RepairedOnMain(reason)
+        } else {
+            BaseStanding::Broken(reason)
+        })
+    }
+}
+
+pub(crate) enum BaseStanding {
+    Clear,
+    Broken(CompileHoldReason),
+    RepairedOnMain(CompileHoldReason),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -398,6 +505,9 @@ pub async fn recheck_compile_holds(
     only_job: Option<&str>,
 ) -> Result<(), String> {
     use super::store;
+    if only_job.is_none() {
+        COMPILE_EVIDENCE.send_modify(|generation| *generation += 1);
+    }
     let db = &orch.db.local;
     let held = store::held(db, project).await.map_err(|error| {
         log::warn!("could not read compile holds to recheck: {error}");
@@ -664,7 +774,7 @@ pub(super) async fn default_tip_lifts_hold(
 ) -> bool {
     base != tip
         && matches!(
-            evaluate(
+            assess(
                 Evaluation {
                     db: &gate.db,
                     project: &gate.project,
@@ -680,7 +790,7 @@ pub(super) async fn default_tip_lifts_hold(
                 CompileMatch::Admission(Some(signature)),
             )
             .await,
-            Ok(held) if held.is_empty()
+            Ok(assessment) if assessment.held.is_empty() && assessment.unreadable.is_empty()
         )
 }
 

@@ -6,6 +6,7 @@ pub const CHECK_SEMANTICS_ROOTS: &[&str] = &[
     "os/cairn-checkenv/src/",
     "os/cairn-domain/src/project.rs",
     "os/cairn-config/src/project_settings.rs",
+    "os/cairn-config/src/project_settings/",
     "os/cairn-core/src/execution/checks.rs",
     "os/cairn-core/src/execution/checks/",
     "os/cairn-checks/src/board.rs",

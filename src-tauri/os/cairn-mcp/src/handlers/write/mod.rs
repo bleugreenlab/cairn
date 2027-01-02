@@ -4360,6 +4360,72 @@ mod change_preview_tests {
     }
 
     #[test]
+    fn prepare_file_changes_refuses_a_repeated_wildcard_head() {
+        for replace_all in [false, true] {
+            let mut snapshot = SnapshotFixture::default();
+            snapshot.insert(
+                "repeated.rs",
+                "fn a() {\n    one();\n}\n\nfn a() {\n    two();\n}\n",
+            );
+            let mut item = patch_item("file:repeated.rs", "fn a() {~~*~~}", "fn a() {}");
+            item.payload.as_mut().unwrap()["replace_all"] = serde_json::json!(replace_all);
+            let changes = vec![IndexedChange {
+                index: 0,
+                item: &item,
+            }];
+            let error = match snapshot.prepare(&changes) {
+                Ok(_) => panic!("a repeated head must be refused"),
+                Err(error) => error.failure.error,
+            };
+            assert!(error.contains("repeated.rs:1:1-8"), "{error}");
+            assert!(error.contains("repeated.rs:5:1-8"), "{error}");
+        }
+    }
+
+    #[test]
+    fn prepare_file_changes_balances_wildcards_by_file_language() {
+        let cases = [
+            (
+                "lifetimes.rs",
+                "impl S {~~*~~}",
+                "impl S {\n    fn g<'a>(x: &'a str, y: &'a str) {\n        x;\n    }\n    fn h() {}\n}\nfn after() {}\n",
+                "impl S {}",
+                "impl S {}\nfn after() {}\n",
+            ),
+            (
+                "template.ts",
+                "function f() {~~*~~}",
+                "function f() {\n  const s = `}${g({ a: `}` })}}`;\n  return s;\n}\nafter();\n",
+                "function f() {}",
+                "function f() {}\nafter();\n",
+            ),
+            (
+                "comment.py",
+                "d = {~~*~~}",
+                "d = {\n    # closes } here, don't stop\n    'a': 1,\n}\nafter = 1\n",
+                "d = {}",
+                "d = {}\nafter = 1\n",
+            ),
+        ];
+        for (file, old, original, new, expected) in cases {
+            let mut snapshot = SnapshotFixture::default();
+            snapshot.insert(file, original);
+            let item = patch_item(&format!("file:{file}"), old, new);
+            let changes = vec![IndexedChange {
+                index: 0,
+                item: &item,
+            }];
+            let (prepared, _) = snapshot.prepare(&changes).unwrap();
+            match &prepared[0] {
+                PreparedChange::Write { content, .. } => {
+                    assert_eq!(std::str::from_utf8(content).unwrap(), expected, "{file}");
+                }
+                _ => panic!("expected write"),
+            }
+        }
+    }
+
+    #[test]
     fn prepare_file_changes_treats_escaped_marker_as_literal() {
         let mut snapshot = SnapshotFixture::default();
         let file = "escaped.txt";

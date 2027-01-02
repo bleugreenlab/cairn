@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use super::super::address_lookup::job_turn_number_map;
 use super::super::events::history::{EventFilter, HistoryReader};
 use super::super::{DbError, DbResult, LocalDb, RowExt, RECONSTRUCT_BATCH_ROWS};
-use super::{documents, source_key, CARRIER_EVENT_TYPES};
+use super::event_documents::CARRIER_EVENT_TYPES;
+use super::{documents, source_key};
 use crate::models::SearchContentType;
 
 const RETRY_SECS: i64 = 60 * 60;

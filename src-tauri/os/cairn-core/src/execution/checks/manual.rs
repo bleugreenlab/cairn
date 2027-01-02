@@ -2,6 +2,7 @@ use super::requests::seat::RequestedSeat;
 
 use super::*;
 
+use cairn_config::project_settings::CheckWhen;
 use cairn_config::project_source::ConfigRevision;
 
 use cairn_db::storage::check_request_payloads::{context_base, put_context};
@@ -865,6 +866,25 @@ pub(super) async fn resolve_revision_contract(
         .executor_name
         .as_deref()
         .map(|name| orch.fleet.executor_ids_named(name));
+    let compile_proof = matches!(check.when, CheckWhen::Handoff | CheckWhen::Batch)
+        .then(|| {
+            let blobs = TreeBlobs {
+                jj: &jj,
+                repository: &repository,
+            };
+            crate::execution::checks_base_compile::lane_compile_proof(
+                &plan,
+                check,
+                &inputs,
+                &change.changed,
+                &TreeSnapshot::new(entries.as_deref(), &blobs),
+            )
+        })
+        .flatten()
+        .map(|lane| cairn_checks::run::snapshot::ContractCompileProof {
+            lane,
+            evidence_lanes: crate::execution::checks_base_compile::evidence_lanes(&checks),
+        });
     let configured_check = check.clone();
     let timeout_ms =
         resolve_check_timeout_ms(Some(&configured_check), DEFAULT_REVIEW_CHECK_TIMEOUT_MS);
@@ -900,6 +920,7 @@ pub(super) async fn resolve_revision_contract(
         timeout_ms: timeout_ms.into(),
         capture: None,
         project_caches: None,
+        compile_proof,
     })
 }
 
@@ -1269,34 +1290,66 @@ pub(super) async fn drive_manual_configured_check(
     } else if let Some(refusal) = request_pin_refusal {
         return Ok(request_pin_refused_result(check_name, *contract, refusal));
     }
-    off_frame(|| {
-        execute_prepared_check_contract(
-            orch,
-            db,
-            *contract,
-            CheckRunProducer {
-                identity: CheckProducer {
-                    consumer: CheckConsumer::Requested,
-                    consumer_ref: check_request.unwrap_or(&job_id).to_string(),
-                    request_id: check_request.map(str::to_string),
-                    batch,
+    let stop = preparation.as_ref().map(|(_, stop)| *stop);
+    let mut permit = preparation.map(|(permit, _)| permit);
+    let hold = match check_request {
+        Some(handle) => {
+            super::requests::compile_hold::HoldGate::for_contract(
+                orch, &db, handle, &contract, stop,
+            )
+            .await
+        }
+        None => None,
+    };
+    loop {
+        let mut parked = None;
+        if let Some(hold) = &hold {
+            let waiting = permit.take();
+            let (admission, returned) = off_frame(|| hold.admit(waiting)).await?;
+            permit = returned;
+            if admission == super::requests::compile_hold::Admission::Clear {
+                parked = hold.park();
+            }
+        }
+        let released = permit.take();
+        let result = off_frame(|| {
+            execute_prepared_check_contract(
+                orch,
+                db.clone(),
+                (*contract).clone(),
+                CheckRunProducer {
+                    identity: CheckProducer {
+                        consumer: CheckConsumer::Requested,
+                        consumer_ref: check_request.unwrap_or(&job_id).to_string(),
+                        request_id: check_request.map(str::to_string),
+                        batch,
+                    },
+                    adopt: None,
+                    tool_use_id: match check_request {
+                        Some(handle) => {
+                            format!("manual-check:{job_id}:handle={handle}:{check_name}")
+                        }
+                        None => format!("manual-check:{job_id}:{check_name}"),
+                    },
+                    node_kind: "manual-check".to_string(),
+                    owner_job_id: Some(job_id.clone()),
+                    seat: seat.clone(),
                 },
-                adopt: None,
-                tool_use_id: match check_request {
-                    Some(handle) => format!("manual-check:{job_id}:handle={handle}:{check_name}"),
-                    None => format!("manual-check:{job_id}:{check_name}"),
-                },
-                node_kind: "manual-check".to_string(),
-                owner_job_id: Some(job_id),
-                seat,
-            },
-            retry,
-            progress,
-            preparation.map(|(permit, stop)| (Box::new(permit) as _, stop)),
-        )
-    })
-    .await
-    .map_err(Into::into)
+                retry,
+                progress.clone(),
+                stop.map(|stop| (Box::new(released) as _, stop)),
+            )
+        })
+        .await?;
+        drop(parked);
+        let held = result
+            .no_verdict
+            .as_ref()
+            .is_some_and(|none| none.kind == CheckFailureKind::BaseCompileHeld.as_str());
+        if hold.is_none() || !held {
+            return Ok(result);
+        }
+    }
 }
 
 fn request_pin_refusal(

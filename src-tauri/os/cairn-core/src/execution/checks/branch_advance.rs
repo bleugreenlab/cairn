@@ -51,8 +51,10 @@ pub async fn submit_turn_end_check_with_compile_gate(
     }
     let _registration = orch.parked_review_lanes.register(
         gate,
-        request.requesting_job_id.clone(),
-        request.producer.consumer_ref.clone(),
+        crate::execution::checks_base_compile::review::ParkedOwner::Wave {
+            job: request.requesting_job_id.clone(),
+            attempt: request.producer.consumer_ref.clone(),
+        },
         name.clone(),
         request.item.input_hash.clone(),
     );

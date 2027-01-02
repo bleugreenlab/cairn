@@ -1434,6 +1434,43 @@ pub(crate) mod complete_input_projection_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_wake_counts_a_held_handoff_lane_as_checks_does() {
+        let node = SubmittedWake::new(HANDOFF_CHECKS).await;
+        node.request("heavy", "handoff", "queued", false).await;
+        let hold = serde_json::json!({
+            "merge_base": "commit-base",
+            "observed_commit": "commit-base",
+            "observation_id": "observation",
+            "observation": "cairn://p/P/check-observations/1",
+            "repair": null,
+            "fingerprint": {"crates": ["cairn-core"], "diagnostics": []},
+        });
+        node.f
+            .db
+            .execute(
+                "UPDATE check_requests SET compile_hold_json=?1 WHERE id='heavy'",
+                (hold.to_string(),),
+            )
+            .await
+            .unwrap();
+
+        let wake = node.wake().await;
+
+        assert!(
+            wake.starts_with(
+                "Project checks on this node: none failing; 1 of 2 without a verdict."
+            ),
+            "{wake}"
+        );
+        assert_eq!(
+            wake.matches("Held: main does not compile").count(),
+            1,
+            "{wake}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_wake_reports_a_sibling_jobs_red_at_the_head_over_this_jobs_newer_green_elsewhere() {
         let (mut f, older, head) = wake_head_fixture(&["typecheck", "lint"]).await;
         record_as(&mut f, "rust-fmt", &head, false, "job-sibling", 50).await;

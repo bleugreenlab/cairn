@@ -6556,7 +6556,8 @@ impl<H: Send + 'static> Drop for QueuedHoldDelivery<'_, H> {
 
 enum QueuedCheckWithdrawalTarget {
     Request(String, CancelCause, bool),
-    TurnEnd {
+    Hold {
+        consumer: &'static str,
         consumer_ref: String,
         check_name: String,
         line: String,
@@ -6591,15 +6592,17 @@ impl<H: Send + 'static> FleetRuntime<H> {
         .await
     }
 
-    pub async fn hold_queued_turn_end_check(
+    pub async fn hold_queued_check(
         self: &Arc<Self>,
+        consumer: &'static str,
         consumer_ref: &str,
         check_name: &str,
         line: String,
         persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
     ) -> Result<bool, String> {
         self.settle_queued_check_withdrawal(
-            QueuedCheckWithdrawalTarget::TurnEnd {
+            QueuedCheckWithdrawalTarget::Hold {
+                consumer,
                 consumer_ref: consumer_ref.into(),
                 check_name: check_name.into(),
                 line,
@@ -6656,12 +6659,13 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 }
                 (subscribers, CoalescedWaitError::Cancelled(cause))
             }
-            QueuedCheckWithdrawalTarget::TurnEnd {
+            QueuedCheckWithdrawalTarget::Hold {
+                consumer,
                 consumer_ref,
                 check_name,
                 line,
             } => (
-                self.check_subscribers("turn_end", &consumer_ref, Some(&check_name)),
+                self.check_subscribers(consumer, &consumer_ref, Some(&check_name)),
                 CoalescedWaitError::Held(line),
             ),
             QueuedCheckWithdrawalTarget::MainCadence(subscriber) => (

@@ -13,6 +13,7 @@ use cairn_fleet::check_declaration::RequestedSelection;
 
 #[doc(hidden)]
 pub mod answered;
+pub(crate) mod compile_hold;
 #[doc(hidden)]
 pub mod delivery;
 #[doc(hidden)]
@@ -66,11 +67,12 @@ const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,sele
     (SELECT p.payload_json FROM check_request_payloads p
       WHERE p.request_id=check_requests.id AND p.slot='outcome'),
     evidence,cancel_requested_by,
-    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason,kept_for_heads";
+    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason,kept_for_heads,compile_hold_json";
 
 const SEAT_REASON_COLUMN: usize = 35;
 const KEPT_FOR_HEADS_COLUMN: usize = SEAT_REASON_COLUMN + 1;
-const ROW_COLUMN_COUNT: usize = KEPT_FOR_HEADS_COLUMN + 1;
+const COMPILE_HOLD_COLUMN: usize = KEPT_FOR_HEADS_COLUMN + 1;
+const ROW_COLUMN_COUNT: usize = COMPILE_HOLD_COLUMN + 1;
 
 pub(crate) fn this_runner() -> String {
     std::env::var("CAIRN_RUNNER_ID").unwrap_or_else(|_| "local-runner".into())
@@ -115,6 +117,7 @@ pub struct CheckRequestRow {
     pub seat: Option<String>,
     pub seat_reason: Option<String>,
     pub kept_for_heads: Vec<String>,
+    pub compile_hold: Option<Box<cairn_checks::compile_hold::evaluator::CompileHoldReason>>,
 }
 
 impl CheckRequestRow {
@@ -157,6 +160,9 @@ impl CheckRequestRow {
             seat: row.opt_text(34)?,
             seat_reason: row.opt_text(SEAT_REASON_COLUMN)?,
             kept_for_heads: stored_heads(row.opt_text(KEPT_FOR_HEADS_COLUMN)?),
+            compile_hold: row
+                .opt_text(COMPILE_HOLD_COLUMN)?
+                .and_then(|json| serde_json::from_str(&json).ok()),
         })
     }
 
@@ -173,6 +179,9 @@ impl CheckRequestRow {
     }
 
     pub(crate) fn placement_reasons(&self) -> Vec<String> {
+        if let Some(hold) = &self.compile_hold {
+            return vec![hold.line()];
+        }
         let account = self
             .held_by
             .as_deref()
@@ -2367,7 +2376,7 @@ pub async fn record_progress(
                 held_by=CASE WHEN ?2='running' THEN NULL ELSE COALESCE(?7,held_by) END,
                 waiting_to_learn=CASE WHEN ?2='running' THEN NULL ELSE waiting_to_learn END,
                 updated_ms=?8
-              WHERE id=?1 AND state IN {OPEN_STATES}"
+              WHERE id=?1 AND state IN {OPEN_STATES} AND compile_hold_json IS NULL"
         ),
         cairn_db::turso::params![
             id,
@@ -3662,6 +3671,9 @@ fn render_standing(row: &CheckRequestRow, include_refusal: bool) -> String {
     match row.state.as_str() {
         "accepted" => format!("resolving its revision since {}", clock(row.accepted_at_ms)),
         "queued" => {
+            if let Some(hold) = &row.compile_hold {
+                return hold.line();
+            }
             let mut words = format!(
                 "queued since {}",
                 clock(row.queued_at_ms.unwrap_or(row.state_since_ms))

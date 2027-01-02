@@ -1247,13 +1247,17 @@ mod queued_withdrawal {
         let (persist_tx, persist_rx) = oneshot::channel();
         if hold {
             assert_eq!(
-                pool.queued_turn_end_checks(Some(&leader)),
+                pool.queued_checks("turn_end", Some(&leader)),
                 vec![("own-row".into(), "suite".into())]
             );
             assert_eq!(
-                pool.hold_queued_turn_end_check("own-row", "other-suite", "held".into(), async {
-                    panic!("a different suite cannot hold this waiter")
-                })
+                pool.hold_queued_check(
+                    "turn_end",
+                    "own-row",
+                    "other-suite",
+                    "held".into(),
+                    async { panic!("a different suite cannot hold this waiter") }
+                )
                 .await,
                 Ok(false)
             );
@@ -1264,7 +1268,7 @@ mod queued_withdrawal {
                 Ok(persist_rx.await.unwrap())
             };
             if hold {
-                pool.hold_queued_turn_end_check("own-row", "suite", "held".into(), persist)
+                pool.hold_queued_check("turn_end", "own-row", "suite", "held".into(), persist)
                     .await
             } else {
                 pool.withdraw_queued_check_request(
@@ -1388,7 +1392,7 @@ mod queued_withdrawal {
             );
             if hold {
                 assert_eq!(
-                    pool.hold_queued_turn_end_check("own-row", "suite", "held".into(), async {
+                    pool.hold_queued_check("turn_end", "own-row", "suite", "held".into(), async {
                         panic!("a held waiter cannot settle again")
                     })
                     .await,
@@ -1437,9 +1441,9 @@ mod queued_withdrawal {
                 );
             }
             if hold && !committed {
-                assert!(pool.queued_turn_end_checks(None).is_empty());
+                assert!(pool.queued_checks("turn_end", None).is_empty());
                 assert_eq!(
-                    pool.hold_queued_turn_end_check("own-row", "suite", "held".into(), async {
+                    pool.hold_queued_check("turn_end", "own-row", "suite", "held".into(), async {
                         panic!("a claimed waiter cannot be held")
                     })
                     .await,
