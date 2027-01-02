@@ -358,6 +358,9 @@ pub async fn maintain(orch: Orchestrator) {
             }
             reconciled = Some(std::time::Instant::now());
         }
+        if let Err(error) = super::previews::reconcile(&orch).await {
+            log::warn!("Linear sessions could not be shown their issues' current work: {error}");
+        }
         if tokio::time::timeout(POLL, orch.linear.inbound_notified())
             .await
             .is_ok()

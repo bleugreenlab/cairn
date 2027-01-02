@@ -336,7 +336,15 @@ fn activity(row: &OutboundRow, signed_out: bool) -> String {
         _ if row.attempts > 0 => format!("queued, {} attempts so far", row.attempts),
         _ => "queued".into(),
     };
-    let mut out = format!("- {kind} · {state} · written {}\n", age(row.created_at));
+    let passing = if row.ephemeral {
+        " · shown until the next activity"
+    } else {
+        ""
+    };
+    let mut out = format!(
+        "- {kind}{passing} · {state} · written {}\n",
+        age(row.created_at)
+    );
     if let Some(error) = &row.last_error {
         let _ = writeln!(out, "  - error: {}", outside(error));
     }

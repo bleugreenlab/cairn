@@ -10,12 +10,32 @@ const HANDLER_THREAD: KeySpec = KeySpec::new(
 const KIND: KeySpec = KeySpec::new(
     "kind",
     KeyType::Str,
-    "response (an answer), elicitation (a question for the person in Linear) or thought (a progress note)",
+    "response (an answer, which completes the session in Linear), elicitation (a question for the person in Linear), thought (a progress note) or action (a step being taken)",
 );
 const CONTENT: KeySpec = KeySpec::new(
     "content",
     KeyType::Str,
-    "Markdown shown in Linear, at most 250,000 characters",
+    "Markdown shown in Linear, at most 250,000 characters; required for every kind but action",
+);
+const ACTION: KeySpec = KeySpec::new(
+    "action",
+    KeyType::Str,
+    "with kind action, required: what is being done, such as Comparing",
+);
+const PARAMETER: KeySpec = KeySpec::new(
+    "parameter",
+    KeyType::Str,
+    "with kind action, required: what it is done to",
+);
+const RESULT: KeySpec = KeySpec::new(
+    "result",
+    KeyType::Str,
+    "with kind action: what came of it, in Markdown",
+);
+const EPHEMERAL: KeySpec = KeySpec::new(
+    "ephemeral",
+    KeyType::Bool,
+    "true shows a thought or action only until the next activity",
 );
 const ISSUE: KeySpec = KeySpec::new(
     "issue",
@@ -64,7 +84,7 @@ pub(crate) const PROJECT_LINEAR_SESSION_CONTRACT: ResourceContract = ResourceCon
     kind: ResourceKind::ProjectLinearSession,
     uri_template: "cairn://p/{project}/channels/linear/sessions/{session}",
     name: "Linear session",
-    description: "One conversation with Cairn on a Linear issue: the Linear issue, who started it, the thread it is bound to, the attached Cairn issue, and the recent activities sent to Linear with their delivery state. An attached issue's milestones are posted to Linear by themselves",
+    description: "One conversation with Cairn on a Linear issue: the Linear issue, who started it, the thread it is bound to, the attached Cairn issue, and the recent activities sent to Linear with their delivery state. An attached issue's milestones, its confirmed report and short previews of its current work are posted to Linear by themselves",
     read_projections: NO_PROJECTIONS,
     related: &[RelatedSpec {
         label: "Linear channel",
@@ -75,11 +95,11 @@ pub(crate) const PROJECT_LINEAR_SESSION_CONTRACT: ResourceContract = ResourceCon
     mutations: &[
         MutationSpec {
             mode: ChangeMode::Append,
-            required: &[KIND, CONTENT],
-            optional: &[],
+            required: &[KIND],
+            optional: &[CONTENT, ACTION, PARAMETER, RESULT, EPHEMERAL],
             authority: Authority::Anyone,
             label: "reply, ask a question or post progress in Linear",
-            example: "write({changes:[{target:\"cairn:@/channels/linear/sessions/3\",mode:\"append\",payload:{kind:\"response\",content:\"Fixed; it ships in the next release.\"}}]})",
+            example: "write({changes:[{target:\"cairn:@/channels/linear/sessions/3\",mode:\"append\",payload:{kind:\"response\",content:\"Fixed; it ships in the next release.\"}}]}) | a step, shown until the next one: payload:{kind:\"action\",action:\"Comparing\",parameter:\"the two checkout flows\",ephemeral:true}",
         },
         MutationSpec {
             mode: ChangeMode::Patch,

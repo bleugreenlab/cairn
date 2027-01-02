@@ -300,6 +300,7 @@ pub struct Outgoing {
     pub content: Value,
     pub major: bool,
     pub progress: bool,
+    pub ephemeral: bool,
 }
 
 impl Outgoing {
@@ -321,6 +322,7 @@ impl Outgoing {
             content: json!({ "type": kind, "body": body.into() }),
             major: false,
             progress: false,
+            ephemeral: false,
         }
     }
 
@@ -364,8 +366,8 @@ pub async fn enqueue_conn(
     let queued = conn
         .execute(
             "INSERT INTO linear_outbound
-                 (id, project_id, session_id, dedupe_key, kind, content_json, major, progress, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'activity', ?5, ?6, ?7, ?8)
+                 (id, project_id, session_id, dedupe_key, kind, content_json, major, progress, ephemeral, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'activity', ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(session_id, dedupe_key) DO NOTHING",
             params![
                 uuid::Uuid::new_v4().to_string(),
@@ -375,11 +377,152 @@ pub async fn enqueue_conn(
                 outgoing.content.to_string(),
                 i64::from(outgoing.major),
                 i64::from(outgoing.progress),
+                i64::from(outgoing.ephemeral),
                 now()
             ],
         )
         .await?;
+    if queued > 0 {
+        withdraw_previews_conn(conn, session_id).await?;
+    }
     Ok(queued > 0)
+}
+
+pub async fn withdraw_previews_conn(conn: &TrackedConnection, session_id: &str) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM linear_outbound
+          WHERE session_id = ?1 AND state = 'pending' AND progress = 1 AND ephemeral = 1",
+        params![session_id],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn withdraw(db: &LocalDb, outbound_id: &str) -> Result<(), String> {
+    db.execute(
+        "DELETE FROM linear_outbound WHERE id = ?1 AND state = 'pending'",
+        (outbound_id.to_string(),),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub async fn previewed_issue(db: &LocalDb, session_id: &str) -> Result<Option<String>, String> {
+    db.query_text(OPEN_FOR_PREVIEWS, (session_id.to_string(),))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub async fn preview_sent_at(db: &LocalDb, session_id: &str) -> Result<Option<i64>, String> {
+    db.query_opt(
+        "SELECT preview_sent_at FROM linear_sessions WHERE id = ?1",
+        (session_id.to_string(),),
+        |row| row.opt_i64(0),
+    )
+    .await
+    .map(Option::flatten)
+    .map_err(|error| error.to_string())
+}
+
+pub async fn note_preview_sent(db: &LocalDb, session_id: &str) -> Result<(), String> {
+    db.execute(
+        "UPDATE linear_sessions SET preview_sent_at = ?2 WHERE id = ?1",
+        params![session_id, now()],
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+const OPEN_FOR_PREVIEWS: &str = "SELECT s.issue_id FROM linear_sessions s
+       JOIN project_linear_connections c ON c.project_id = s.project_id
+        AND c.client_id = s.client_id AND c.organization_id = s.organization_id
+       JOIN issues i ON i.id = s.issue_id
+      WHERE s.id = ?1 AND s.stopped_at IS NULL AND c.status = 'connected'
+        AND i.status NOT IN ('merged', 'closed', 'done', 'failed')";
+
+// WHY: Linear takes a session's state from its latest activity, so a preview sent after a question
+// would show the session working while it is waiting for that answer.
+const AWAITS_ANSWER: &str = "SELECT 1 FROM linear_outbound o
+      WHERE o.seq = (SELECT MAX(seq) FROM linear_outbound WHERE session_id = ?1 AND ephemeral = 0)
+        AND json_extract(o.content_json, '$.type') = 'elicitation'
+        AND NOT EXISTS (SELECT 1 FROM linear_inbound r
+                         WHERE r.session_id = ?1 AND r.action = 'prompted' AND r.created_at >= o.created_at)";
+
+// WHY: a waiting preview is replaced by a new row, never edited, because its send may already be
+// under way and Linear must get a fresh id for different words. The new row keeps the old one's
+// backoff, so replacing it cannot outrun a rate limit.
+pub async fn replace_preview(
+    db: &LocalDb,
+    project_id: &str,
+    session_id: &str,
+    issue_id: &str,
+    content: &Value,
+) -> Result<bool, String> {
+    let content = content.to_string();
+    db.write(|conn| {
+        let (project_id, session_id) = (project_id.to_string(), session_id.to_string());
+        let (issue_id, content) = (issue_id.to_string(), content.clone());
+        Box::pin(async move {
+            let session = session_id.as_str();
+            let mut rows = conn.query(OPEN_FOR_PREVIEWS, params![session]).await?;
+            let open = match rows.next().await? {
+                Some(row) => row.text(0)? == issue_id,
+                None => false,
+            };
+            drop(rows);
+            let mut rows = conn.query(AWAITS_ANSWER, params![session]).await?;
+            if !open || rows.next().await?.is_some() {
+                return Ok(false);
+            }
+            drop(rows);
+            let mut rows = conn
+                .query(
+                    "SELECT progress = 1 AND ephemeral = 1, state, content_json, attempts, next_attempt_at
+                       FROM linear_outbound WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                    params![session],
+                )
+                .await?;
+            let (mut attempts, mut next_attempt_at) = (0, None);
+            if let Some(row) = rows.next().await? {
+                if row.i64(0)? != 0 {
+                    if row.text(2)? == content {
+                        return Ok(false);
+                    }
+                    if row.text(1)? == "pending" {
+                        (attempts, next_attempt_at) = (row.i64(3)?, row.opt_i64(4)?);
+                    }
+                }
+            }
+            drop(rows);
+            conn.execute(
+                "DELETE FROM linear_outbound WHERE session_id = ?1 AND progress = 1 AND ephemeral = 1",
+                params![session],
+            )
+            .await?;
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO linear_outbound
+                     (id, project_id, session_id, dedupe_key, kind, content_json, progress, ephemeral,
+                      attempts, next_attempt_at, created_at)
+                 VALUES (?1, ?2, ?3, 'preview:' || ?1, 'activity', ?4, 1, 1, ?5, ?6, ?7)",
+                params![
+                    id.as_str(),
+                    project_id.as_str(),
+                    session,
+                    content.as_str(),
+                    attempts,
+                    next_attempt_at,
+                    now()
+                ],
+            )
+            .await?;
+            Ok(true)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub async fn enqueue(
@@ -412,13 +555,20 @@ pub struct OutboundRow {
     pub created_at: i64,
     pub sent_at: Option<i64>,
     pub progress: bool,
+    pub ephemeral: bool,
+}
+
+impl OutboundRow {
+    pub fn is_preview(&self) -> bool {
+        self.progress && self.ephemeral
+    }
 }
 
 macro_rules! outbound_sql {
     ($tail:literal) => {
         concat!(
             "SELECT id, kind, content_json, major, state, attempts, next_attempt_at, last_error,
-                    created_at, sent_at, progress FROM linear_outbound ",
+                    created_at, sent_at, progress, ephemeral FROM linear_outbound ",
             $tail
         )
     };
@@ -437,12 +587,16 @@ fn outbound_row(row: &Row) -> DbResult<OutboundRow> {
         created_at: row.i64(8)?,
         sent_at: row.opt_i64(9)?,
         progress: row.i64(10)? != 0,
+        ephemeral: row.i64(11)? != 0,
     })
 }
 
 pub async fn next_outbound(db: &LocalDb, session_id: &str) -> Result<Option<OutboundRow>, String> {
     db.query_opt(
-        outbound_sql!("WHERE session_id = ?1 AND state = 'pending' ORDER BY seq LIMIT 1"),
+        outbound_sql!(
+            "WHERE session_id = ?1 AND state = 'pending'
+              ORDER BY progress = 1 AND ephemeral = 1, seq LIMIT 1"
+        ),
         (session_id.to_string(),),
         outbound_row,
     )

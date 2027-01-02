@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::api::LinearUrls;
 use super::setup::{self, AppCredentials, ProjectRef};
 use super::store::{self, Outgoing};
-use super::{custody, inbound, milestones, outbound, sessions};
+use super::{custody, inbound, milestones, outbound, previews, sessions};
 use crate::consume::{consume, Consumed, EndpointEvent};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::fixture::orchestrator;
@@ -704,7 +704,11 @@ async fn queued_work_survives_a_new_sign_in_but_not_a_new_installation() {
             project_id: "p".into(),
             session_id: SESSION.into(),
         };
-        let said = sessions::say(&db, &target, "response", "hello", false).await;
+        let hello = sessions::Activity {
+            content: json!({ "type": "response", "body": "hello" }),
+            ephemeral: false,
+        };
+        let said = sessions::say(&db, &target, &hello, false).await;
         assert_eq!(said.is_ok(), same, "{case}: {said:?}");
     }
 }
@@ -1271,6 +1275,7 @@ fn check_results_are_told_once_per_pushed_head() {
                 open: true,
                 checks,
             }),
+            report: None,
         })
     };
     let failing = at("abc", Checks::Failing);
@@ -1284,4 +1289,564 @@ fn check_results_are_told_once_per_pushed_head() {
         .as_str()
         .unwrap()
         .contains("Checks are green"));
+}
+
+async fn finish_with_report(db: &LocalDb, content: &str) {
+    use cairn_core::execution::report_resolution::{report_terminals, REPORT_RECIPE_YAML};
+    use cairn_core::models::{
+        ExecutionSnapshot, RecipeFile, RecipeSnapshot, TriggerContext, TriggerType,
+    };
+    let recipe = RecipeFile::from_yaml(REPORT_RECIPE_YAML)
+        .unwrap()
+        .into_recipe(None, Some("p".into()));
+    let snapshot = ExecutionSnapshot::new(
+        RecipeSnapshot {
+            id: recipe.id.clone(),
+            name: recipe.name.clone(),
+            description: recipe.description.clone(),
+            trigger: recipe.trigger.clone(),
+            nodes: recipe.nodes.clone(),
+            edges: recipe.edges.clone(),
+        },
+        Default::default(),
+        Default::default(),
+        TriggerContext {
+            issue_id: Some("i".into()),
+            project_id: "p".into(),
+            trigger_type: TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+    );
+    let (node, name) = report_terminals(&snapshot).pop().unwrap();
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = 'e'",
+        (snapshot.to_json().unwrap(),),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET recipe_node_id = ?1 WHERE id = 'writer'",
+        (node,),
+    )
+    .await
+    .unwrap();
+    for (id, version, confirmed, text) in [("r1", 1, 1, content), ("r2", 2, 0, "unconfirmed draft")]
+    {
+        db.execute(
+            "INSERT INTO artifacts(id, job_id, artifact_type, output_name, data, version, confirmed, created_at, updated_at)
+               VALUES(?1, 'writer', ?2, ?2, ?3, ?4, ?5, 1, 1)",
+            (
+                id.to_string(),
+                name.clone(),
+                json!({ "title": "Findings", "content": text }).to_string(),
+                version,
+                confirmed,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(db, "writer")
+        .await
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "UPDATE issues SET status = 'done', done_artifact_uri = ?1 WHERE id = 'i'",
+        (format!("{home}/{name}"),),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_finished_issue_sends_its_confirmed_report_cut_to_length() {
+    let long = "é".repeat(milestones::REPORT_CHARS + 1);
+    for (report, expected) in [
+        (None, "Finished: Target".to_string()),
+        (
+            Some("Use `Stripe`."),
+            "Finished: Target\n\nUse `Stripe`.".to_string(),
+        ),
+        (
+            Some(long.as_str()),
+            format!(
+                "Finished: Target\n\nThis report is cut to its first 50000 characters. The rest is in Cairn.\n\n{}",
+                "é".repeat(milestones::REPORT_CHARS)
+            ),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = orchestrator(temp.path(), &[]).await;
+        opened(&orch, &db).await;
+        attach(&db).await;
+        match report {
+            Some(report) => finish_with_report(&db, report).await,
+            None => {
+                db.execute("UPDATE issues SET status = 'done' WHERE id = 'i'", ())
+                    .await
+                    .unwrap();
+            }
+        }
+        milestones::reconcile(&orch).await.unwrap();
+        milestones::reconcile(&orch).await.unwrap();
+        let told = queued(&db).await;
+        assert_eq!(told.len(), 2, "the outcome is told once");
+        assert_eq!(told[1], json!({ "type": "response", "body": expected }));
+    }
+}
+
+async fn working(orch: &Orchestrator, db: &LocalDb, urls: &LinearUrls) {
+    opened(orch, db).await;
+    attach(db).await;
+    outbound::send_waiting(orch, urls).await.unwrap();
+    db.execute_batch(
+        "UPDATE jobs SET head_turn = 'running' WHERE id = 'writer';
+         UPDATE linear_outbound SET created_at = created_at - 60;",
+    )
+    .await
+    .unwrap();
+}
+
+async fn later(db: &LocalDb) {
+    db.execute_batch(
+        "UPDATE linear_outbound SET created_at = created_at - 60;
+         UPDATE linear_sessions SET preview_sent_at = preview_sent_at - 60;",
+    )
+    .await
+    .unwrap();
+}
+
+fn parameters(sent: &[Value]) -> Vec<String> {
+    sent.iter()
+        .filter_map(|sent| sent["content"]["parameter"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn called(db: &LocalDb, verb: cairn_db::storage::tool_calls::Verb, payload: Option<Value>) {
+    use cairn_db::storage::tool_calls::{open, Caller, NewCall};
+    let call = NewCall {
+        id: uuid::Uuid::new_v4().to_string(),
+        job_id: "writer".into(),
+        run_id: "writer-run".into(),
+        tool_use_id: None,
+        verb,
+        payload,
+        source_uri: None,
+        caller: Caller::Model,
+        parent_number: None,
+        received_ms: store::now() * 1000,
+    };
+    open(db, &call).await.unwrap();
+}
+
+async fn read_file(db: &LocalDb, name: &str) {
+    let payload = json!({ "paths": [format!("file:src/{name}")] });
+    called(db, cairn_db::storage::tool_calls::Verb::Read, Some(payload)).await;
+}
+
+async fn shown(db: &LocalDb) -> Vec<String> {
+    store::recent_outbound(db, SESSION, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.ephemeral && row.progress)
+        .map(|row| {
+            let content: Value = serde_json::from_str(&row.content_json).unwrap();
+            format!(
+                "{} {}",
+                content["action"].as_str().unwrap(),
+                content["parameter"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn previews_reach_linear_as_ephemeral_actions_without_any_private_text() {
+    use cairn_db::storage::tool_calls::Verb;
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    let before = linear.inputs().len();
+    for (verb, payload, expected) in [
+        (
+            Verb::Run,
+            Some(
+                json!({ "commands": [{ "command": "psql -c 'SELECT planted'", "description": "planted" }] }),
+            ),
+            "Running command",
+        ),
+        (
+            Verb::Search,
+            Some(json!({ "items": [{ "pattern": "planted.*" }] })),
+            "Searching codebase",
+        ),
+        (
+            Verb::Write,
+            Some(
+                json!({ "changes": [{ "target": "file:/Users/planted/key.pem", "mode": "create", "payload": { "content": "planted" } }] }),
+            ),
+            "Editing a file",
+        ),
+        (
+            Verb::Read,
+            Some(json!({ "paths": ["cairn://db?sql=SELECT planted"] })),
+            "Reading project records",
+        ),
+        (Verb::Write, None, "Reading project records"),
+        (
+            Verb::Write,
+            Some(
+                json!({ "changes": [{ "target": "cairn:@/channels/linear/sessions/1", "payload": { "content": "planted" } }] }),
+            ),
+            "Reading project records",
+        ),
+    ] {
+        called(&db, verb, payload).await;
+        previews::reconcile(&orch).await.unwrap();
+        outbound::send_waiting(&orch, &urls).await.unwrap();
+        assert_eq!(shown(&db).await, [expected]);
+        later(&db).await;
+    }
+    let sent = linear.inputs().split_off(before);
+    assert_eq!(
+        sent.len(),
+        4,
+        "a withheld call and a Linear write say nothing"
+    );
+    for input in &sent {
+        assert_eq!(input["ephemeral"], true);
+        assert_eq!(input["content"]["type"], "action");
+        assert!(!input.to_string().contains("planted"), "{input}");
+    }
+    let ids: HashSet<String> = sent.iter().map(|input| input["id"].to_string()).collect();
+    assert_eq!(ids.len(), sent.len());
+    assert!(linear.inputs()[0].get("ephemeral").is_none());
+}
+
+#[tokio::test]
+async fn a_running_batch_is_previewed_from_its_ledger() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, _linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    let payload = json!({ "commands": [{ "command": "cargo test planted" }] });
+    called(&db, cairn_db::storage::tool_calls::Verb::Run, None).await;
+    db.execute(
+        "INSERT INTO run_batch_payloads(request_id, job_id, payload_json, payload_bytes, received_ms) VALUES('req', 'writer', ?1, 1, 1)",
+        (payload.to_string(),),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE tool_calls SET withheld = 0, batch_request_id = 'req'",
+        (),
+    )
+    .await
+    .unwrap();
+    previews::reconcile(&orch).await.unwrap();
+    assert_eq!(shown(&db).await, ["Running tests"]);
+}
+
+#[tokio::test]
+async fn previews_are_spaced_out_and_only_the_newest_is_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    let before = linear.inputs().len();
+
+    read_file(&db, "a.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    db.execute(
+        "UPDATE linear_outbound SET attempts = 3, next_attempt_at = 99999999999 WHERE state = 'pending'",
+        (),
+    )
+    .await
+    .unwrap();
+    let waiting = store::next_outbound(&db, SESSION).await.unwrap().unwrap();
+    read_file(&db, "b.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    assert_eq!(shown(&db).await, ["Reading a.rs"], "too soon");
+
+    later(&db).await;
+    previews::reconcile(&orch).await.unwrap();
+    assert_eq!(shown(&db).await, ["Reading b.rs"]);
+    let replaced = store::next_outbound(&db, SESSION).await.unwrap().unwrap();
+    assert_ne!(replaced.id, waiting.id);
+    assert_eq!(
+        (replaced.attempts, replaced.next_attempt_at),
+        (3, Some(99_999_999_999)),
+        "a new preview does not skip the backoff"
+    );
+
+    store::enqueue(&db, "p", SESSION, Outgoing::thought("next", "A milestone"))
+        .await
+        .unwrap();
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    let sent = linear.inputs().split_off(before);
+    assert_eq!(
+        sent.len(),
+        1,
+        "a stuck preview does not hold up a milestone"
+    );
+    assert_eq!(sent[0]["content"]["body"], "A milestone");
+
+    later(&db).await;
+    previews::reconcile(&orch).await.unwrap();
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    later(&db).await;
+    previews::reconcile(&orch).await.unwrap();
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(linear.inputs().len(), before + 2, "the same words once");
+}
+
+#[tokio::test]
+async fn a_preview_replaced_while_it_is_being_sent_leaves_the_new_one_to_send() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    let before = linear.inputs().len();
+    read_file(&db, "a.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    send_across(&orch, &urls, &linear, async {
+        later(&db).await;
+        read_file(&db, "b.rs").await;
+        previews::reconcile(&orch).await.unwrap();
+    })
+    .await;
+    assert_eq!(parameters(&linear.inputs().split_off(before)), ["a.rs"]);
+    assert_eq!(shown(&db).await, ["Reading b.rs"]);
+
+    later(&db).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    let sent = linear.inputs().split_off(before);
+    assert_eq!(parameters(&sent), ["a.rs", "b.rs"]);
+    assert_ne!(sent[0]["id"], sent[1]["id"]);
+}
+
+#[tokio::test]
+async fn a_late_preview_still_spaces_the_next_one_but_nothing_else() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    let before = linear.inputs().len();
+    read_file(&db, "a.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    later(&db).await;
+    linear.graphql(502, Value::Null);
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    retry_now(&db).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(
+        linear.inputs().len(),
+        before + 1,
+        "a retry keeps the interval too"
+    );
+    later(&db).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(linear.inputs().len(), before + 2);
+
+    read_file(&db, "b.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    assert_eq!(shown(&db).await, ["Reading b.rs"]);
+    db.execute(
+        "INSERT INTO linear_outbound(id, project_id, session_id, dedupe_key, kind, content_json, created_at)
+           VALUES('fallback', 'p', ?1, 'comment:x', 'comment', '{\"body\":\"Merged\"}', 1)",
+        (SESSION.to_string(),),
+    )
+    .await
+    .unwrap();
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    let sent = linear.inputs().split_off(before);
+    assert_eq!(parameters(&sent), ["a.rs", "a.rs"], "b.rs waits its turn");
+    assert_eq!(
+        sent[2]["body"], "Merged",
+        "what is queued behind it does not wait"
+    );
+
+    later(&db).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(
+        parameters(&linear.inputs().split_off(before)),
+        ["a.rs", "a.rs", "b.rs"]
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_preview_is_not_sent_once_the_work_has_moved_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    let before = linear.inputs().len();
+    read_file(&db, "a.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    read_file(&db, "b.rs").await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(linear.inputs().len(), before);
+    assert!(shown(&db).await.is_empty());
+
+    previews::reconcile(&orch).await.unwrap();
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(
+        parameters(&linear.inputs().split_off(before)),
+        ["b.rs"],
+        "a withdrawn preview starts no interval"
+    );
+}
+
+#[tokio::test]
+async fn withdrawing_a_checked_preview_leaves_its_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, _linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    read_file(&db, "a.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    let checked = store::next_outbound(&db, SESSION).await.unwrap().unwrap();
+    later(&db).await;
+    read_file(&db, "b.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    store::withdraw(&db, &checked.id).await.unwrap();
+    assert_eq!(shown(&db).await, ["Reading b.rs"]);
+}
+
+#[tokio::test]
+async fn a_waiting_preview_is_not_sent_once_its_issue_or_work_is_gone() {
+    for change in ["detach", "reattach", "idle", "resolved"] {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = orchestrator(temp.path(), &[]).await;
+        let (urls, linear) = linear().await;
+        working(&orch, &db, &urls).await;
+        let before = linear.inputs().len();
+        db.execute_batch(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('i2','p',43,'Other','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('e2','build','i2','p','running',1,1);
+             INSERT INTO jobs(id,execution_id,issue_id,project_id,status,head_turn,uri_segment,node_name,created_at,updated_at)
+               VALUES('other','e2','i2','p','running','running','builder','builder',1,1);",
+        )
+        .await
+        .unwrap();
+        read_file(&db, "private-a.rs").await;
+        previews::reconcile(&orch).await.unwrap();
+        assert_eq!(shown(&db).await, ["Reading private-a.rs"]);
+
+        let target = sessions::Target {
+            caller: sessions::Caller::Operator,
+            project_id: "p".into(),
+            session_id: SESSION.into(),
+        };
+        match change {
+            "detach" => sessions::set_issue(&db, &target, None, false)
+                .await
+                .unwrap(),
+            "reattach" => sessions::set_issue(&db, &target, Some(43), false)
+                .await
+                .unwrap(),
+            "idle" => db
+                .execute_batch("UPDATE jobs SET head_turn = 'idle' WHERE id = 'writer';")
+                .await
+                .unwrap(),
+            _ => db
+                .execute_batch("UPDATE issues SET status = 'closed' WHERE id = 'i';")
+                .await
+                .unwrap(),
+        }
+        outbound::send_waiting(&orch, &urls).await.unwrap();
+        later(&db).await;
+        outbound::send_waiting(&orch, &urls).await.unwrap();
+        assert_eq!(linear.inputs().len(), before, "{change}");
+        assert!(shown(&db).await.is_empty(), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn a_question_keeps_previews_back_until_it_is_answered() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, _linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    let question = Outgoing::typed("elicitation", "ask", "Which one?");
+    store::enqueue(&db, "p", SESSION, question).await.unwrap();
+    later(&db).await;
+    read_file(&db, "a.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    assert!(shown(&db).await.is_empty());
+
+    let mut reply = body("prompted", SESSION);
+    reply["agentActivity"] = json!({ "content": { "type": "prompt", "body": "the first" } });
+    deliver(&orch, "d-2", reply).await;
+    previews::reconcile(&orch).await.unwrap();
+    assert_eq!(shown(&db).await, ["Reading a.rs"]);
+}
+
+#[tokio::test]
+async fn stop_and_resolution_end_previews() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, _linear) = linear().await;
+    working(&orch, &db, &urls).await;
+    read_file(&db, "a.rs").await;
+    previews::reconcile(&orch).await.unwrap();
+    assert_eq!(shown(&db).await, ["Reading a.rs"]);
+    let mut stop = body("prompted", SESSION);
+    stop["agentActivity"] =
+        json!({ "signal": "stop", "content": { "type": "prompt", "body": "stop" } });
+    deliver(&orch, "d-2", stop).await;
+    inbound::process_pending(&orch).await.unwrap();
+    assert!(
+        shown(&db).await.is_empty(),
+        "an unsent preview is withdrawn"
+    );
+
+    let resume = "UPDATE jobs SET status = 'running', head_turn = 'running' WHERE id = 'writer';";
+    for (sql, expected) in [
+        ("", 0),
+        (
+            "UPDATE linear_sessions SET stopped_at = NULL; UPDATE issues SET status = 'done';",
+            0,
+        ),
+        ("UPDATE issues SET status = 'active';", 1),
+    ] {
+        db.execute_batch(&format!("{resume}{sql}")).await.unwrap();
+        later(&db).await;
+        previews::reconcile(&orch).await.unwrap();
+        assert_eq!(shown(&db).await.len(), expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_ephemeral_activity_never_becomes_a_comment() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    let target = sessions::Target {
+        caller: sessions::Caller::Operator,
+        project_id: "p".into(),
+        session_id: SESSION.into(),
+    };
+    let passing = sessions::Activity {
+        content: json!({ "type": "thought", "body": "Nearly there" }),
+        ephemeral: true,
+    };
+    sessions::say(&db, &target, &passing, false).await.unwrap();
+    db.execute(
+        "UPDATE linear_outbound SET major = 1 WHERE state = 'pending'",
+        (),
+    )
+    .await
+    .unwrap();
+    linear.graphql(400, refused("INVALID_INPUT"));
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(linear.inputs().last().unwrap()["ephemeral"], true);
+    let activity = |state: &str| ("activity".to_string(), state.to_string());
+    assert_eq!(states(&db).await, [activity("sent"), activity("failed")]);
 }

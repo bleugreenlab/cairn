@@ -34,6 +34,22 @@ pub struct Progress {
     pub execution: Option<i64>,
     pub plan_confirmed: Option<bool>,
     pub pull_request: Option<PullRequest>,
+    pub report: Option<String>,
+}
+
+pub(super) const REPORT_CHARS: usize = 50_000;
+
+fn finished_with(title: &str, report: Option<&str>) -> String {
+    let Some(report) = report.map(str::trim).filter(|report| !report.is_empty()) else {
+        return format!("Finished: {title}");
+    };
+    match report.char_indices().nth(REPORT_CHARS) {
+        Some((end, _)) => format!(
+            "Finished: {title}\n\nThis report is cut to its first {REPORT_CHARS} characters. The rest is in Cairn.\n\n{}",
+            &report[..end]
+        ),
+        None => format!("Finished: {title}\n\n{report}"),
+    }
 }
 
 fn linked(text: String, pull_request: Option<&PullRequest>) -> String {
@@ -73,7 +89,8 @@ fn phase(progress: &Progress) -> Outgoing {
             .major()
         }
         "done" => {
-            return Outgoing::response(finished("done"), format!("Finished: {title}")).major()
+            let body = finished_with(&title, progress.report.as_deref());
+            return Outgoing::response(finished("done"), body).major();
         }
         "closed" => {
             return Outgoing::response(
@@ -116,6 +133,7 @@ fn phase(progress: &Progress) -> Outgoing {
                 }),
                 major: true,
                 progress: true,
+                ephemeral: false,
             },
         };
     }
@@ -251,6 +269,17 @@ async fn progress(orch: &Orchestrator, watched: &Watched) -> Result<Option<Progr
     if let Some(pull_request) = pull_request.as_mut().filter(|found| found.open) {
         pull_request.checks = checks(orch, &pull_request.job_id).await;
     }
+    let report = if status == "done" {
+        cairn_core::execution::report_resolution::confirmed_report(db, &watched.issue_id)
+            .await?
+            .map(|report| {
+                cairn_common::security::Sanitizer::exact()
+                    .text(&report)
+                    .into_owned()
+            })
+    } else {
+        None
+    };
     Ok(Some(Progress {
         number,
         title,
@@ -260,6 +289,7 @@ async fn progress(orch: &Orchestrator, watched: &Watched) -> Result<Option<Progr
         execution: execution.map(|(_, seq)| seq),
         plan_confirmed,
         pull_request,
+        report,
     }))
 }
 

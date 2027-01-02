@@ -144,7 +144,7 @@ pub async fn set_issue(
                     ],
                 )
                 .await?;
-                Ok(())
+                store::withdraw_previews_conn(conn, &target.session_id).await
             })
         })
         .await
@@ -164,11 +164,49 @@ async fn issue_to_set_conn(
     }
 }
 
+const WORK_HAS_RUN: &str = "SELECT j.id FROM jobs j JOIN issues i ON i.id = j.issue_id
+      WHERE i.id = ?1 AND i.status NOT IN ('merged', 'closed', 'done')
+        AND j.status NOT IN ('complete', 'failed', 'cancelled')
+        AND EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id) LIMIT 1";
+
+// WHY: this reads after the attachment is committed. A launch creates its run before it reads the
+// attachment, so a job starting meanwhile is found here, or reads the session itself, or both.
+pub async fn attachment_notice(
+    db: &LocalDb,
+    project_id: &str,
+    number: i64,
+) -> Result<Option<String>, String> {
+    let issue_id = db
+        .query_text(
+            "SELECT id FROM issues WHERE project_id = ?1 AND number = ?2",
+            (project_id.to_string(), number),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(issue_id) = issue_id else {
+        return Ok(None);
+    };
+    let working = db
+        .query_text(WORK_HAS_RUN, (issue_id.clone(),))
+        .await
+        .map_err(|error| error.to_string())?;
+    if working.is_none() {
+        return Ok(None);
+    }
+    let sessions = cairn_core::linear::attached_sessions(db, &issue_id).await?;
+    Ok(cairn_core::linear::render_attached_sessions(&sessions))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activity {
+    pub content: serde_json::Value,
+    pub ephemeral: bool,
+}
+
 pub async fn say(
     db: &LocalDb,
     target: &Target,
-    kind: &str,
-    content: &str,
+    activity: &Activity,
     dry_run: bool,
 ) -> Result<Queued, String> {
     if dry_run {
@@ -184,7 +222,13 @@ pub async fn say(
         let key = format!("reply:{}", uuid::Uuid::new_v4());
         db.write(|conn| {
             let target = target.clone();
-            let outgoing = Outgoing::typed(kind, key.clone(), content);
+            let outgoing = Outgoing {
+                dedupe_key: key.clone(),
+                content: activity.content.clone(),
+                major: false,
+                progress: false,
+                ephemeral: activity.ephemeral,
+            };
             Box::pin(async move {
                 target.admit_conn(conn).await?;
                 let queued = target.queue_state_conn(conn).await?;

@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::api::{self, ApiError, LinearUrls};
 use super::custody::{self, TokenError};
+use super::previews;
 use super::store::{self, now, InstallationKey, OutboundRow, SignIn};
 use cairn_core::internal::orchestrator::Orchestrator;
 
@@ -100,6 +101,9 @@ async fn send_session(
         if row.next_attempt_at.is_some_and(|at| at > now()) {
             break;
         }
+        if row.is_preview() && previews::too_soon(db, &target.session_id).await? {
+            break;
+        }
         let Some(connection) = store::connection(db, &target.project_id).await? else {
             break;
         };
@@ -153,14 +157,41 @@ impl From<TokenError> for Failure {
     }
 }
 
-// WHY: getting a token can wait on the network, and a stop or a new installation may withdraw the
-// row meanwhile.
-async fn ensure_waiting(db: &LocalDb, row: &OutboundRow) -> Result<(), Failure> {
+// WHY: getting a token can wait on the network, and a stop, a new installation or a new attachment
+// may withdraw the row meanwhile. A preview can also outlast the work it describes while it waits,
+// and only this row is withdrawn then, because a newer preview may already have replaced it.
+async fn ensure_waiting(db: &LocalDb, target: &Target, row: &OutboundRow) -> Result<(), Failure> {
+    if row.is_preview()
+        && !previews::still_current(db, &target.session_id, &row.content_json)
+            .await
+            .map_err(Failure::Later)?
+    {
+        store::withdraw(db, &row.id).await.map_err(Failure::Later)?;
+        return Err(Failure::Withdrawn);
+    }
     match store::is_waiting(db, &row.id).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(Failure::Withdrawn),
         Err(error) => Err(Failure::Later(error)),
     }
+}
+
+// WHY: timed from Linear's answer, whatever it was: a slow request may have landed late, and a
+// failed one may have landed at all.
+async fn post_spaced(
+    db: &LocalDb,
+    urls: &LinearUrls,
+    token: &str,
+    target: &Target,
+    row: &OutboundRow,
+) -> Result<(), ApiError> {
+    let outcome = post(urls, token, target, row).await;
+    if row.is_preview() {
+        if let Err(error) = store::note_preview_sent(db, &target.session_id).await {
+            log::warn!("a Linear preview's send time was not kept: {error}");
+        }
+    }
+    outcome
 }
 
 async fn attempt(
@@ -171,13 +202,14 @@ async fn attempt(
     row: &OutboundRow,
 ) -> Result<(), Failure> {
     let project_id = &target.project_id;
+    let db = &orch.db.local;
     let mut token = custody::access_token(orch, urls, project_id, sign_in, None).await?;
-    ensure_waiting(&orch.db.local, row).await?;
-    let mut outcome = post(urls, &token, target, row).await;
+    ensure_waiting(db, target, row).await?;
+    let mut outcome = post_spaced(db, urls, &token, target, row).await;
     if matches!(outcome, Err(ApiError::Unauthorized(_))) {
         token = custody::access_token(orch, urls, project_id, sign_in, Some(&token)).await?;
-        ensure_waiting(&orch.db.local, row).await?;
-        outcome = post(urls, &token, target, row).await;
+        ensure_waiting(db, target, row).await?;
+        outcome = post_spaced(db, urls, &token, target, row).await;
     }
     match outcome {
         Ok(()) => Ok(()),
@@ -214,7 +246,8 @@ async fn post(
         ApiError::Rejected(format!("the queued content is unreadable: {error}"))
     })?;
     if row.kind != "comment" {
-        return api::create_activity(urls, token, &target.session_id, &row.id, &content).await;
+        let session = &target.session_id;
+        return api::create_activity(urls, token, session, &row.id, &content, row.ephemeral).await;
     }
     let Some(issue) = &target.linear_issue_id else {
         return Err(ApiError::Rejected(
@@ -293,6 +326,7 @@ async fn give_up(
     let content: Value = serde_json::from_str(&row.content_json).unwrap_or(Value::Null);
     let fallback = (outcome == Outcome::Rejected
         && row.major
+        && !row.ephemeral
         && row.kind == "activity"
         && target.linear_issue_id.is_some())
     .then(|| serde_json::json!({ "body": comment_body(&content) }).to_string());

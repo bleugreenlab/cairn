@@ -1671,6 +1671,31 @@ fn resolve_attached_buckets_section(orch: &Orchestrator, run_id: &str) -> Option
     .flatten()
 }
 
+fn resolve_linear_sessions_section(orch: &Orchestrator, run_id: &str) -> Option<String> {
+    let dbs = orch.db.clone();
+    let run_id = run_id.to_string();
+    run_db_blocking(move || async move {
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let issue_id = db
+            .query_text(
+                "SELECT j.issue_id FROM runs r JOIN jobs j ON j.id = r.job_id
+                  WHERE r.id = ?1 AND j.parent_job_id IS NULL AND j.issue_id IS NOT NULL",
+                (run_id,),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(issue_id) = issue_id else {
+            return Ok(None);
+        };
+        let sessions = crate::linear::attached_sessions(&dbs.local, &issue_id).await?;
+        Ok::<_, String>(crate::linear::render_attached_sessions(&sessions))
+    })
+    .ok()
+    .flatten()
+}
+
 fn resolve_is_long_running(
     orch: &Orchestrator,
     execution_id: &str,
@@ -4084,7 +4109,8 @@ pub fn start_agent_session(
                 compile_advisory.as_deref(),
                 merge_authority.as_deref(),
             ));
-            if let Some(section) = attached_buckets {
+            let linear_sessions = resolve_linear_sessions_section(orch, run_id);
+            for section in [attached_buckets, linear_sessions].into_iter().flatten() {
                 content.push_str("\n\n");
                 content.push_str(&section);
             }

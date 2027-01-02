@@ -389,8 +389,28 @@ async fn a_reply_is_queued_and_says_it_is_not_delivered_yet() {
             "cannot be empty",
         ),
         (
-            json!({ "kind": "action", "content": "x" }),
+            json!({ "kind": "error", "content": "x" }),
             "not one of response",
+        ),
+        (
+            json!({ "kind": "action", "content": "x" }),
+            "content does not go with kind action",
+        ),
+        (
+            json!({ "kind": "action", "action": "Comparing" }),
+            "parameter is text to show",
+        ),
+        (
+            json!({ "kind": "thought", "content": "x", "result": "y" }),
+            "result does not go with kind thought",
+        ),
+        (
+            json!({ "kind": "response", "content": "x", "ephemeral": true }),
+            "Linear keeps every response",
+        ),
+        (
+            json!({ "kind": "elicitation", "content": "x", "ephemeral": true }),
+            "Linear keeps every elicitation",
         ),
         (
             json!({ "kind": "thought", "content": "é".repeat(250_001) }),
@@ -547,5 +567,96 @@ async fn only_the_operator_and_the_projects_own_runs_write_and_only_to_its_sessi
                 .await
                 .unwrap();
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actions_and_passing_notes_are_queued_as_linear_takes_them() {
+    let orch = fixture().await;
+    connect(&orch).await;
+    for payload in [
+        json!({ "kind": "thought", "content": "Nearly there", "ephemeral": true }),
+        json!({ "kind": "action", "action": "Comparing", "parameter": "two flows", "ephemeral": true }),
+        json!({ "kind": "action", "action": "Compared", "parameter": "two flows", "result": "Same" }),
+        json!({ "kind": "response", "content": "Done", "ephemeral": false }),
+    ] {
+        say(&orch, payload).await.unwrap();
+    }
+    let rows: Vec<(bool, Value)> = store::recent_outbound(&orch.db.local, "ses-1", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .rev()
+        .map(|row| {
+            assert!(!row.major && !row.progress);
+            (
+                row.ephemeral,
+                serde_json::from_str(&row.content_json).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (true, json!({ "type": "thought", "body": "Nearly there" })),
+            (
+                true,
+                json!({ "type": "action", "action": "Comparing", "parameter": "two flows" })
+            ),
+            (
+                false,
+                json!({ "type": "action", "action": "Compared", "parameter": "two flows", "result": "Same" })
+            ),
+            (false, json!({ "type": "response", "body": "Done" })),
+        ]
+    );
+    assert!(read(&orch, SESSION)
+        .await
+        .contains("- action · shown until the next activity · queued"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attaching_tells_an_issue_at_work_and_wakes_nobody() {
+    let orch = fixture().await;
+    connect(&orch).await;
+    sql(
+        &orch,
+        "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+           VALUES('live','p',31,'Live','active',1,1),('idle','p',32,'Idle','active',1,1),
+                 ('backlog','p',33,'Backlog','backlog',1,1),('over','p',34,'Over','merged',1,1);
+         INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+           VALUES('live-e','build','live','p','running',1,1),('idle-e','build','idle','p','running',1,1),
+                 ('over-e','build','over','p','running',1,1);
+         INSERT INTO jobs(id,project_id,issue_id,execution_id,node_name,uri_segment,status,created_at,updated_at)
+           VALUES('live-j','p','live','live-e','Builder','builder','running',1,1),
+                 ('idle-j','p','idle','idle-e','Builder','builder','idle',1,1),
+                 ('over-j','p','over','over-e','Builder','builder','running',1,1);
+         INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+           VALUES('live-r','p','live-j','live',1,1),('idle-r','p','idle-j','exited',1,1),('over-r','p','over-j','live',1,1);",
+    )
+    .await;
+    for (number, messages, notices) in [(31, 1, 1), (32, 1, 0), (33, 0, 0), (34, 0, 0)] {
+        patch(
+            &orch,
+            SESSION,
+            json!({ "issue": format!("cairn://p/prj/{number}") }),
+        )
+        .await
+        .unwrap();
+        let count = |sql: &'static str| {
+            let db = orch.db.local.clone();
+            async move { db.query_opt_i64(sql, ()).await.unwrap().unwrap() }
+        };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages WHERE channel_type='issue' AND content LIKE '%## Linear session%channels/linear/sessions/1`: Linear issue ENG-1%'").await,
+            messages,
+            "{number}"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM suppressed_wakes").await,
+            notices,
+            "{number}: only a running agent is given a notice"
+        );
+        sql(&orch, "DELETE FROM messages; DELETE FROM suppressed_wakes;").await;
     }
 }

@@ -284,12 +284,67 @@ async fn latest_confirmed_report_conn(
     conn: &TrackedConnection,
     execution_id: &str,
 ) -> DbResult<Option<String>> {
-    let Some(snapshot) =
-        cairn_workflow::inputs::load_execution_snapshot_conn(conn, execution_id).await?
+    let mut newest: Option<(i64, String)> = None;
+    for (at, id) in confirmed_reports_conn(conn, execution_id).await? {
+        if newest.as_ref().is_none_or(|(best, _)| at > *best) {
+            newest = Some((at, id));
+        }
+    }
+    Ok(newest.map(|(_, id)| id))
+}
+
+pub async fn confirmed_report(db: &LocalDb, issue_id: &str) -> Result<Option<String>, String> {
+    let issue_id = issue_id.to_string();
+    let data = db
+        .read(move |conn| {
+            let issue_id = issue_id.clone();
+            Box::pin(async move { done_report_data_conn(conn, &issue_id).await })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(data.and_then(|data| {
+        crate::execution::delegation::runtime::results::parse_nonempty_artifact_content(&data)
+    }))
+}
+
+async fn done_report_data_conn(
+    conn: &TrackedConnection,
+    issue_id: &str,
+) -> DbResult<Option<String>> {
+    let named = cairn_core_base::storage::query_opt_text_conn(
+        conn,
+        "SELECT done_artifact_uri FROM issues WHERE id = ?1 AND done_artifact_uri IS NOT NULL",
+        params![issue_id],
+    )
+    .await?;
+    let (Some(named), Some(execution_id)) =
+        (named, canonical_execution_conn(conn, issue_id).await?)
     else {
         return Ok(None);
     };
-    let mut newest: Option<(i64, String)> = None;
+    for (_, id) in confirmed_reports_conn(conn, &execution_id).await? {
+        if artifact_reference_conn(conn, &id).await?.0.as_deref() == Some(named.as_str()) {
+            return cairn_core_base::storage::query_opt_text_conn(
+                conn,
+                "SELECT data FROM artifacts WHERE id = ?1 AND data IS NOT NULL",
+                params![id.as_str()],
+            )
+            .await;
+        }
+    }
+    Ok(None)
+}
+
+async fn confirmed_reports_conn(
+    conn: &TrackedConnection,
+    execution_id: &str,
+) -> DbResult<Vec<(i64, String)>> {
+    let Some(snapshot) =
+        cairn_workflow::inputs::load_execution_snapshot_conn(conn, execution_id).await?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut confirmed = Vec::new();
     for (node_id, name) in report_terminals(&snapshot) {
         let mut rows = conn
             .query(
@@ -301,13 +356,10 @@ async fn latest_confirmed_report_conn(
             )
             .await?;
         if let Some(row) = rows.next().await? {
-            let (id, at) = (row.text(0)?, row.i64(1)?);
-            if newest.as_ref().is_none_or(|(best, _)| at > *best) {
-                newest = Some((at, id));
-            }
+            confirmed.push((row.i64(1)?, row.text(0)?));
         }
     }
-    Ok(newest.map(|(_, id)| id))
+    Ok(confirmed)
 }
 
 async fn artifact_reference_conn(

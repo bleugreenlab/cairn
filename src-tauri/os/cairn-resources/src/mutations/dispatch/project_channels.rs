@@ -3,12 +3,13 @@ use super::Writer;
 use cairn_common::contract::ChangeItem;
 use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::messages::send::{append_project_or_issue_message, MessageAuthor};
 use cairn_core_base::resource_support::home::resolve_home_relative_resource_uri;
 use cairn_core_base::resource_support::values::ResourceMutationResult;
-use cairn_ingress::linear::sessions::{self, Caller, Queued, Target};
+use cairn_ingress::linear::sessions::{self, Activity, Caller, Queued, Target};
 use cairn_ingress::linear::{routing, setup, store};
 use cairn_uri::{canonical_project, CairnResource, ResourceKind, ThreadHome};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const MAX_CONTENT_CHARS: usize = 250_000;
 
@@ -137,27 +138,8 @@ impl Write<'_> {
 
     async fn say(&self, number: i64) -> Result<String, String> {
         let target = self.target(number).await?;
-        let kind = match self.payload["kind"].as_str() {
-            Some(kind @ ("response" | "elicitation" | "thought")) => kind,
-            _ => {
-                return Err(format!(
-                    "kind {} is not one of response, elicitation or thought",
-                    self.payload["kind"]
-                ))
-            }
-        };
-        let content = self.payload["content"]
-            .as_str()
-            .filter(|content| !content.trim().is_empty())
-            .ok_or("content is the text to show in Linear and cannot be empty")?;
-        let length = content.chars().count();
-        if length > MAX_CONTENT_CHARS {
-            return Err(format!(
-                "content is {length} characters; at most {MAX_CONTENT_CHARS} can be sent"
-            ));
-        }
-        let queued =
-            sessions::say(&self.orch.db.local, &target, kind, content, self.dry_run).await?;
+        let (kind, activity) = activity(self.payload)?;
+        let queued = sessions::say(&self.orch.db.local, &target, &activity, self.dry_run).await?;
         if !self.dry_run {
             self.orch.linear.notify_outbound();
         }
@@ -188,6 +170,11 @@ impl Write<'_> {
         .await?;
         if !self.dry_run {
             self.orch.linear.notify_inbound();
+            if let Some(number) = number {
+                if let Err(error) = self.tell_running_agents(&target.project_id, number).await {
+                    log::warn!("issue {number} was not told of its Linear session: {error}");
+                }
+            }
         }
         Ok(match number {
             Some(number) => format!(
@@ -197,6 +184,84 @@ impl Write<'_> {
             None => "No Cairn issue is attached to this Linear session now".into(),
         })
     }
+
+    async fn tell_running_agents(&self, project_id: &str, number: i32) -> Result<(), String> {
+        let db = &self.orch.db.local;
+        let notice = sessions::attachment_notice(db, project_id, i64::from(number)).await?;
+        if let Some(notice) = notice {
+            append_project_or_issue_message(
+                self.orch,
+                MessageAuthor::Mcp(self.request),
+                self.project,
+                Some(number),
+                &notice,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+fn activity(payload: &Value) -> Result<(&'static str, Activity), String> {
+    let kind = match payload["kind"].as_str() {
+        Some("response") => "response",
+        Some("elicitation") => "elicitation",
+        Some("thought") => "thought",
+        Some("action") => "action",
+        _ => {
+            return Err(format!(
+                "kind {} is not one of response, elicitation, thought or action",
+                payload["kind"]
+            ))
+        }
+    };
+    let ephemeral = match &payload["ephemeral"] {
+        Value::Null => false,
+        Value::Bool(ephemeral) => *ephemeral,
+        other => return Err(format!("ephemeral is true or false, not {other}")),
+    };
+    if ephemeral && !matches!(kind, "thought" | "action") {
+        return Err(format!(
+            "Linear keeps every {kind}, so it cannot be ephemeral. Leave ephemeral out, or send a passing note as kind thought or action"
+        ));
+    }
+    let (own, foreign, form): (&[&str], &[&str], _) = if kind == "action" {
+        (
+            &["action", "parameter", "result"],
+            &["content"],
+            "{kind:\"action\", action, parameter, result?}",
+        )
+    } else {
+        (
+            &["content"],
+            &["action", "parameter", "result"],
+            "{kind, content}",
+        )
+    };
+    if let Some(key) = foreign.iter().find(|key| !payload[**key].is_null()) {
+        return Err(format!("{key} does not go with kind {kind}; write {form}"));
+    }
+    let mut content = json!({ "type": kind });
+    let mut length = 0;
+    for key in own {
+        if *key == "result" && payload[*key].is_null() {
+            continue;
+        }
+        let text = payload[*key]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                format!("{key} is text to show in Linear and cannot be empty; write {form}")
+            })?;
+        length += text.chars().count();
+        content[if *key == "content" { "body" } else { *key }] = json!(text);
+    }
+    if length > MAX_CONTENT_CHARS {
+        return Err(format!(
+            "the text is {length} characters; at most {MAX_CONTENT_CHARS} can be sent"
+        ));
+    }
+    Ok((kind, Activity { content, ephemeral }))
 }
 
 fn thread_home(project: &str, raw: &str) -> Result<ThreadHome, String> {

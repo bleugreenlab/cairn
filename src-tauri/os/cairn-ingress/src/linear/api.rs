@@ -196,12 +196,17 @@ pub async fn create_activity(
     session_id: &str,
     id: &str,
     content: &Value,
+    ephemeral: bool,
 ) -> Result<(), ApiError> {
+    let mut input = json!({ "id": id, "agentSessionId": session_id, "content": content });
+    if ephemeral {
+        input["ephemeral"] = json!(true);
+    }
     let data = graphql(
         urls,
         token,
         "mutation CairnActivity($input: AgentActivityCreateInput!) { agentActivityCreate(input: $input) { success } }",
-        json!({ "input": { "id": id, "agentSessionId": session_id, "content": content } }),
+        json!({ "input": input }),
     )
     .await?;
     succeeded(&data, "agentActivityCreate")

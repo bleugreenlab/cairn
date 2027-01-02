@@ -198,8 +198,8 @@ landing_head_seals project_id:0o branch:0o sealed_head:0o source_head:0o base_co
 mac_key_forced_removals id:0o key_id:0o installation_id:0o credential_scope:0o requested_at_ms:0o effective_at_ms:0o state:0o settled_at_ms:0o principal_json:0o appearance_json:0o
 machine_service_launches id:0o at_ms:0o machine:0o service_key:0o path:0o source:0o program:0o set_by_json:0o confinement:0o session_id:0o
 linear_inbound seq:0o project_id:0o session_id:0o delivery_key:0o action:0o payload_json:0o state:0o attempts:0o next_attempt_at:0o last_error:0o created_at:0o processed_at:0o
-linear_outbound seq:0o id:0o project_id:0o session_id:0o dedupe_key:0o kind:0o content_json:0o major:0o progress:0o state:0o attempts:0o next_attempt_at:0o last_error:0o created_at:0o sent_at:0o
-linear_sessions id:0o project_id:0o number:0o client_id:0o organization_id:0o linear_issue_id:0o linear_issue_identifier:0o linear_issue_title:0o linear_issue_url:0o actor_id:0o actor_name:0o thread_id:0o issue_id:0o attached_at:0o stopped_at:0o created_at:0o updated_at:0o
+linear_outbound seq:0o id:0o project_id:0o session_id:0o dedupe_key:0o kind:0o content_json:0o major:0o progress:0o state:0o attempts:0o next_attempt_at:0o last_error:0o created_at:0o sent_at:0o ephemeral:0o
+linear_sessions id:0o project_id:0o number:0o client_id:0o organization_id:0o linear_issue_id:0o linear_issue_identifier:0o linear_issue_title:0o linear_issue_url:0o actor_id:0o actor_name:0o thread_id:0o issue_id:0o attached_at:0o stopped_at:0o created_at:0o updated_at:0o preview_sent_at:0o
 project_linear_connections project_id:0o status:0o client_id:0o endpoint_id:0o webhook_secret_set:0o organization_id:0o organization_name:0o organization_url_key:0o app_user_id:0o handler_thread_id:0o token_expires_at:0o last_error:0o last_error_at:0o created_at:0o updated_at:0o connected_at:0o
 main_cadence_backstop id:0o next_due_unix_ms:0o
 main_cadence_interruptions project_id:0o check_name:0o platform:0o commit_sha:0o stopped_at:0o executor_id:0o build_id:0o source_commit:0o
