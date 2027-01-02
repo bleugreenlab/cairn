@@ -12574,6 +12574,11 @@ pub struct LearnedResourceEstimate {
 /// one. The code that prices machines, queues work and sends offers moved
 /// unchanged, so the runner makes the same offers and reads the same claims and
 /// declines, and an older executor gets nothing wrong.
+///
+/// cairn/11768 does not move the number. An executor's sampling of process trees
+/// compiles from several files instead of one. Its code moved unchanged, so it
+/// measures the same memory and CPU and names the same out-of-memory kills, and
+/// a runner gets nothing wrong talking to an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 229;
 
 #[cfg(test)]
