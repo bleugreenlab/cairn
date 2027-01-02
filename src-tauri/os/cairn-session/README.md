@@ -11,7 +11,7 @@ interfaces rather than on the application orchestrator.
   `RunRegistry`, and `ProcessRegistry`. [Completion types](src/agent_process/completion.rs)
   describe turn outcomes that the host applies to the workflow.
 - The provider readers take host implementations: [ClaudeHost](src/backends/claude/runtime.rs),
-  [AgyHost](src/backends/agy.rs), and [CodexHost](src/backends/codex/runtime.rs).
+  [AgyHost](src/backends/agy.rs), and [CodexHost](src/backends/codex/runtime/host.rs).
   [PoolHost](src/backends/codex/pool.rs) supplies the Codex pool's host services.
 - [TranscriptHost](src/transcripts/mod.rs) mediates event insertion, stream
   finalization, and publication. [Session storage](src/sessions/mod.rs) exposes
