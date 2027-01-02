@@ -293,13 +293,13 @@ mod tests {
             renewal.register(lease(i, None));
         }
         until("the first renewal parks", || {
-            waiting_from(&db, "runtime_admission.rs") == 1
+            waiting_from(&db, "runtime_admission/leases.rs") == 1
         })
         .await;
         let requested = db.write_transaction_count();
         tokio::time::sleep(TEST_INTERVAL * 5).await;
         assert_eq!(
-            waiting_from(&db, "runtime_admission.rs"),
+            waiting_from(&db, "runtime_admission/leases.rs"),
             1,
             "five more intervals start no second renewal"
         );

@@ -893,7 +893,7 @@ mod restart_call_tests {
             tokio::task::spawn_blocking(move || promote_call_lane(&orch, "claude-cli", None))
         };
         until("the pass's claim parks", || {
-            waiting_from(&db, "runtime_admission.rs") == 1
+            waiting_from(&db, "runtime_admission/claim.rs") == 1
         })
         .await;
         let enqueue = spawn_write(
@@ -901,7 +901,7 @@ mod restart_call_tests {
             "UPDATE runtime_admission_requests SET resource_lane='claude-cli' WHERE request_id='call-admission:late'",
         );
         until("the enqueue waits behind the claim", || {
-            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission.rs") == 1
+            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission/claim.rs") == 1
         })
         .await;
         let triggers: Vec<_> = (0..10)
@@ -914,7 +914,7 @@ mod restart_call_tests {
             assert!(!trigger.await.unwrap(), "a folded trigger starts nothing");
         }
         assert_eq!(
-            waiting_from(&db, "runtime_admission.rs"),
+            waiting_from(&db, "runtime_admission/claim.rs"),
             1,
             "ten triggers against a parked claim add no claim beside it"
         );
@@ -928,7 +928,7 @@ mod restart_call_tests {
             "cancelled",
             "the rerun claimed the call enqueued mid-pass"
         );
-        assert_eq!(waiting_from(&db, "runtime_admission.rs"), 0);
+        assert_eq!(waiting_from(&db, "runtime_admission/claim.rs"), 0);
     }
 
     struct RenewalProbe {
@@ -1055,7 +1055,7 @@ mod restart_call_tests {
         let (release, holder) = hold_the_only_write_slot(&db).await;
         let pass = promote(&orch);
         until("the claim parks on a healthy floor reading", || {
-            waiting_from(&db, "runtime_admission.rs") == 1
+            waiting_from(&db, "runtime_admission/claim.rs") == 1
         })
         .await;
         orch.engage_pipe_floor_for_test();

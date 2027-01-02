@@ -6068,7 +6068,7 @@ pub(super) mod tests {
         let (release, holder) = hold_the_only_write_slot(&db).await;
         let pass = promote(&orch);
         until("the claim parks on a healthy floor reading", || {
-            waiting_from(&db, "runtime_admission.rs") == 1
+            waiting_from(&db, "runtime_admission/claim.rs") == 1
         })
         .await;
         orch.engage_pipe_floor_for_test();
@@ -6161,7 +6161,7 @@ pub(super) mod tests {
             tokio::task::spawn_blocking(move || super::promote_private_lane_blocking(&orch, "lane"))
         };
         until("the pass's claim parks", || {
-            waiting_from(&db, "runtime_admission.rs") == 1
+            waiting_from(&db, "runtime_admission/claim.rs") == 1
         })
         .await;
         let enqueue = spawn_write(
@@ -6169,7 +6169,7 @@ pub(super) mod tests {
             "UPDATE runtime_admission_requests SET resource_lane='lane' WHERE request_id='req2'",
         );
         until("the enqueue waits behind the claim", || {
-            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission.rs") == 1
+            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission/claim.rs") == 1
         })
         .await;
         let triggers: Vec<_> = (0..10)
@@ -6184,7 +6184,7 @@ pub(super) mod tests {
             trigger.await.unwrap().unwrap();
         }
         assert_eq!(
-            waiting_from(&db, "runtime_admission.rs"),
+            waiting_from(&db, "runtime_admission/claim.rs"),
             1,
             "ten triggers against a parked claim add no claim beside it"
         );
@@ -6197,7 +6197,7 @@ pub(super) mod tests {
         settle(&orch).await;
         assert_eq!(started(&starts), 1, "the rerun started the enqueued launch");
         assert_eq!(request_state(&orch, "req2").await.0, "active");
-        assert_eq!(waiting_from(&db, "runtime_admission.rs"), 0);
+        assert_eq!(waiting_from(&db, "runtime_admission/claim.rs"), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
