@@ -553,6 +553,7 @@ checks:
     - src-tauri/cairn-exec/**
     - src-tauri/cairn-exec-bin/**
     - src-tauri/cairn-orch/src/remote_executor*.rs
+    - src-tauri/cairn-orch/src/remote_executor_manager/**
     - src-tauri/cairn-orch/src/executor_distribution.rs
     - src-tauri/os/cairn-core/src/execution/**
     - src-tauri/os/cairn-core/src/fleet/mod.rs
