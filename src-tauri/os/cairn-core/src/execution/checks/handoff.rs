@@ -13,9 +13,12 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpec, FiledRequest};
 
 mod batch_filing;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use batch_filing::testing as armed_suites_testing;
 pub use batch_filing::{
-    declares_batch_suites, file_missing_lanes, file_unrequested_batch_suites, member_batch_suites,
-    missing_lanes,
+    answer_armed_suites, declares_batch_suites, file_missing_lanes, member_batch_suites,
+    missing_lanes, ArmedSuites,
 };
 mod standing;
 pub(crate) use standing::handoff_lanes;

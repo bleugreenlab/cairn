@@ -662,25 +662,35 @@ async fn reconcile_locked(
         MergeIntentState::Armed => match judged {
             None => return Ok(None),
             Some(Readiness::Waiting(waiting_on)) => {
-                match cairn_core::execution::checks::handoff::file_unrequested_batch_suites(
+                let suites = cairn_core::execution::checks::handoff::answer_armed_suites(
                     orch,
                     &intent.job_id,
                     &request.head_sha,
                 )
                 .await
-                {
-                    Ok(filed) if filed.is_empty() => {}
-                    Ok(filed) => log::info!(
-                        "Armed merge {mr_id}: filed batch suites it waits on: {}",
-                        filed.join(", ")
-                    ),
-                    Err(error) => log::warn!(
-                        "Armed merge {mr_id}: its batch suites are filed at the next pass: {error}"
-                    ),
+                .unwrap_or_else(|error| {
+                    log::warn!(
+                        "Armed merge {mr_id}: the suites it waits on are filed at the next pass: {error}"
+                    );
+                    Default::default()
+                });
+                if !suites.filed.is_empty() {
+                    log::info!(
+                        "Armed merge {mr_id}: filed suites it waits on: {}",
+                        suites.filed.join(", ")
+                    );
                 }
-                return Ok(Some(
-                    ArmedMergeStatus::armed(&request.head_sha, waiting_on).to_string(),
-                ));
+                if suites.stranded.is_empty() {
+                    return Ok(Some(
+                        ArmedMergeStatus::armed(&request.head_sha, waiting_on).to_string(),
+                    ));
+                }
+                format!(
+                    "Merge for `{}` disarmed: nothing will run these checks again: {}. Request them, \
+                     then arm the merge again.",
+                    request.head_sha,
+                    suites.stranded.join(", ")
+                )
             }
             Some(Readiness::Disarm(reason)) => {
                 format!("Merge for `{}` disarmed: {reason}.", request.head_sha)

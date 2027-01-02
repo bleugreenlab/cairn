@@ -49,6 +49,7 @@ struct Scenario {
     bin: String,
     head: String,
     base: String,
+    held_drivers: Vec<requests::PreparationProbe>,
 }
 
 impl Scenario {
@@ -158,6 +159,7 @@ impl Scenario {
             issue_id: Some(issue),
         };
         Some(Self {
+            held_drivers: vec![requests::probe_preparation_for_test(&orch)],
             orch,
             config,
             repo,
@@ -206,10 +208,13 @@ impl Scenario {
     }
 
     async fn assert_waiting_for(&self, gate: &str) {
-        let armed = read_status(&self.orch, self.db(), &self.context.mr_id)
+        let status = read_status(&self.orch, self.db(), &self.context.mr_id)
             .await
-            .unwrap()
-            .expect("the intent should remain armed");
+            .unwrap();
+        let Some(armed) = status else {
+            let intent = merge_intents::get(self.db(), &self.context.mr_id).await;
+            panic!("the intent should remain armed: {intent:?}");
+        };
         assert_eq!(armed.head_sha, self.head);
         assert!(
             armed.waiting_on.iter().any(|reason| reason.contains(gate)),
@@ -350,7 +355,7 @@ impl Scenario {
         }
         edit(&mut result);
         result.sealed_coordinate = SealedCheckCoordinate::new(
-            &self.head,
+            &result.commit_sha,
             result.governing_revision.clone(),
             &result.tree_hash,
             &result.input_hash,
@@ -531,7 +536,7 @@ impl Scenario {
         jj_bookmark_commit(&self.bin, &config, self.repo.path(), "main")
     }
 
-    async fn restart(self) -> Self {
+    async fn restart(mut self) -> Self {
         drop(self.orch);
         let db = LocalDb::open_migrated_for_test(self.disk.path().join("cairn.turso.db"))
             .await
@@ -542,17 +547,21 @@ impl Scenario {
             MockGitClient::new(),
             &self.config,
         );
+        self.held_drivers
+            .push(requests::probe_preparation_for_test(&orch));
         cairn_pr::spawn_approved_merge_reconcile(&orch);
         Self { orch, ..self }
     }
 
-    async fn on_forge(self, forge: Forge) -> Self {
+    async fn on_forge(mut self, forge: Forge) -> Self {
         drop(self.orch);
         let db = LocalDb::open_migrated_for_test(self.disk.path().join("cairn.turso.db"))
             .await
             .unwrap();
         let orch =
             orchestrator_with_http_and_git_at(db, forge, git_that_releases_pins(), &self.config);
+        self.held_drivers
+            .push(requests::probe_preparation_for_test(&orch));
         Self { orch, ..self }
     }
 
@@ -1408,6 +1417,302 @@ async fn a_handoff_lane_kept_from_an_older_head_holds_the_merge_until_it_answers
             s.assert_disarmed("test-lane").await;
         }
     }
+}
+
+const REUSABLE_LANE: &str = r#"{"command": "true", "when": "handoff", "impact": ["change.txt"],
+    "executor": {"requiredToolchains": ["bun"]}}"#;
+
+impl Scenario {
+    async fn handoff_answered_from_another_commit() -> Option<(Self, String)> {
+        use cairn_core::execution::check_identity::{
+            expected_verdict_runtime, verdict_environment_names, verdict_runtime,
+        };
+
+        let s = Self::with_check(Some(serde_json::from_str(REUSABLE_LANE).unwrap()), false).await?;
+        let check = serde_json::from_str(REUSABLE_LANE).unwrap();
+        let environment = cairn_checkenv::verdict_environment_with_runtime(
+            &cairn_checkenv::verdict_environment_hash(verdict_environment_names(&check), |name| {
+                std::env::var(name).ok()
+            }),
+            &expected_verdict_runtime(
+                &verdict_runtime(&check),
+                &cairn_checkenv::expected_toolchain_identity_in(s.repo.path()),
+            ),
+        );
+        let handoff = s.file_handoff().await;
+        let elsewhere = s
+            .observe(true, &[], 100, |result| {
+                result.commit_sha = "another-commit".into();
+                result.governing_revision =
+                    cairn_config::project_source::ConfigRevision::InTreeCommit(
+                        "another-commit".into(),
+                    );
+                result.tree_hash = "another-tree".into();
+                result.reusable = true;
+                result.verdict_environment_hash = Some(environment);
+            })
+            .await;
+        s.settle_on(&handoff, &elsewhere).await;
+        assert_eq!(s.lane_state().await, NodeCheckState::Passed);
+        Some((s, handoff))
+    }
+
+    // WHY: The check-semantics identity is fixed for a process, so the rebuild is modelled from the
+    // other side: what is stored is re-keyed as an earlier build would have written it.
+    async fn rebuild_with_other_check_semantics(self) -> Self {
+        self.db()
+            .execute_script(
+                "DROP TRIGGER check_result_observations_immutable;
+                 UPDATE check_result_observations
+                    SET check_semantics_id = 'semantics-v1:earlier', input_hash = 'earlier-key';
+                 UPDATE check_result_cache SET input_hash = 'earlier-key';
+                 UPDATE check_requests SET input_hash = 'earlier-key';",
+            )
+            .await
+            .unwrap();
+        self.age_requests().await;
+        self.restart().await
+    }
+
+    async fn age_requests(&self) {
+        self.db()
+            .execute("UPDATE check_requests SET accepted_at_ms = 1", ())
+            .await
+            .unwrap();
+    }
+
+    async fn requests_besides(&self, known: &str) -> Vec<String> {
+        self.db()
+            .query_all(
+                "SELECT id FROM check_requests WHERE id <> ?1 AND suite = 'test-lane'",
+                params![known],
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn refiled(&self, known: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let [id] = self.requests_besides(known).await.as_slice() {
+                    return id.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the suite the merge waits on should be requested again")
+    }
+}
+
+#[tokio::test]
+async fn a_handoff_answer_a_rebuild_orphaned_is_run_again_for_the_armed_merge() {
+    for passes in [true, false] {
+        let Some((s, handoff)) = Scenario::handoff_answered_from_another_commit().await else {
+            return;
+        };
+        s.arm().await;
+        let armed = read_status(&s.orch, s.db(), &s.context.mr_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !armed.waiting_on.iter().any(|on| on.contains("test-lane")),
+            "{:?}",
+            armed.waiting_on
+        );
+
+        let s = s.rebuild_with_other_check_semantics().await;
+        let rerun = s.refiled(&handoff).await;
+        for _ in 0..2 {
+            reconcile_affected(&s.orch, &s.context.job_id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            s.requests_besides(&handoff).await,
+            std::slice::from_ref(&rerun)
+        );
+        s.assert_waiting_for("check `test-lane`").await;
+
+        s.finish_review("approved").await;
+        s.answer_request(&rerun, passes, &[], 200).await;
+        if passes {
+            s.assert_landed().await;
+        } else {
+            s.assert_disarmed("test-lane").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rebuild_runs_nothing_again_for_a_head_no_merge_waits_on() {
+    let Some((s, handoff)) = Scenario::handoff_answered_from_another_commit().await else {
+        return;
+    };
+    let s = s.rebuild_with_other_check_semantics().await;
+    reconcile_affected(&s.orch, &s.context.job_id)
+        .await
+        .unwrap();
+    assert_eq!(s.lane_state().await, NodeCheckState::Pending);
+    let settled = cairn_core::internal::execution::checks_settlement::node_checks_settlement(
+        &s.orch,
+        &s.context.job_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.verdict(), "incomplete", "{settled:?}");
+    assert!(s.requests_besides(&handoff).await.is_empty());
+}
+
+fn endings_without_a_verdict() -> [CheckRequestAnswer; 2] {
+    [
+        CheckRequestAnswer::Lost {
+            evidence: "the machine went away".into(),
+        },
+        CheckRequestAnswer::Cancelled {
+            reason: "withdrawn by its requester".into(),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn a_handoff_lane_that_ends_without_a_verdict_disarms_and_is_not_repeated() {
+    for ending in endings_without_a_verdict() {
+        let Some(s) = Scenario::handoff().await else {
+            return;
+        };
+        let handoff = s.file_handoff().await;
+        s.arm().await;
+        s.assert_waiting_for("check `test-lane`").await;
+        s.settle_request(&handoff, ending).await;
+        s.assert_disarmed("test-lane").await;
+        assert!(s.requests_besides(&handoff).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_request_filed_by_hand_that_ends_without_a_verdict_disarms_with_its_own_reason() {
+    for (ending, reason) in endings_without_a_verdict()
+        .into_iter()
+        .zip(["the machine went away", "withdrawn by its requester"])
+    {
+        let Some(s) = Scenario::handoff().await else {
+            return;
+        };
+        let by_hand = s.file_retry_from_another_execution().await;
+        s.arm().await;
+        s.assert_waiting_for("check `test-lane`").await;
+        s.settle_request(&by_hand, ending).await;
+        s.assert_disarmed(reason).await;
+        assert!(s.requests_besides(&by_hand).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_passes_while_the_merge_is_judged_lands_it() {
+    let Some(s) = Scenario::handoff().await else {
+        return;
+    };
+    s.finish_review("approved").await;
+    let s = std::sync::Arc::new(s);
+    let judged = s.clone();
+    cairn_core::execution::checks::handoff::armed_suites_testing::run_once_between_reads(
+        &s.orch,
+        &s.context.job_id,
+        async move {
+            let handoff = judged.file_handoff().await;
+            judged.answer_request(&handoff, true, &[], 100).await;
+        },
+    );
+    s.arm().await;
+    s.assert_landed().await;
+}
+
+#[tokio::test]
+async fn a_handoff_lane_a_restart_cut_off_is_filed_again_and_keeps_the_merge_armed() {
+    for ending in endings_without_a_verdict() {
+        let Some(s) = Scenario::handoff().await else {
+            return;
+        };
+        s.finish_review("approved").await;
+        let handoff = s.file_handoff().await;
+        s.arm().await;
+        s.age_requests().await;
+        let s = s.restart().await;
+        s.settle_request(&handoff, ending).await;
+        let rerun = s.refiled(&handoff).await;
+        s.assert_waiting_for("check `test-lane`").await;
+        s.answer_request(&rerun, true, &[], 200).await;
+        s.assert_landed().await;
+    }
+}
+
+#[tokio::test]
+async fn a_lane_filed_in_the_second_of_a_restart_is_placed_before_or_after_it() {
+    for (filed_at, before_the_restart) in [(100, true), (900, false)] {
+        let Some(mut s) = Scenario::handoff().await else {
+            return;
+        };
+        let handoff = s.file_handoff().await;
+        s.arm().await;
+        s.orch.boot_at -= 1;
+        let second = s.orch.boot_at * 1000;
+        s.orch.boot_at_ms = second + 800;
+        s.db()
+            .execute(
+                "UPDATE check_requests SET accepted_at_ms = ?1",
+                params![second + filed_at],
+            )
+            .await
+            .unwrap();
+        let [lost, _] = endings_without_a_verdict();
+        s.settle_request(&handoff, lost).await;
+        if before_the_restart {
+            s.refiled(&handoff).await;
+            s.assert_waiting_for("check `test-lane`").await;
+        } else {
+            s.assert_disarmed("test-lane").await;
+            assert!(s.requests_besides(&handoff).await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_review_lane_is_requested_only_once_its_producer_is_idle() {
+    let Some(s) = Scenario::new(true, false).await else {
+        return;
+    };
+    s.db()
+        .execute_script(format!(
+            "INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('producer-session', '{job}', 'claude', 'open', 1, 1, 1);
+             INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason,
+                                created_at, updated_at)
+               VALUES ('producer-turn', 'producer-session', '{job}', 1, 'running', 'initial', 1, 1);
+             UPDATE jobs SET current_turn_id = 'producer-turn' WHERE id = '{job}';",
+            job = s.context.job_id,
+        ))
+        .await
+        .unwrap();
+    s.arm().await;
+    s.assert_waiting_for("check `test-lane`").await;
+    assert!(s.requests_besides("").await.is_empty());
+
+    s.db()
+        .execute(
+            "UPDATE turns SET state = 'complete', ended_at = 2 WHERE id = 'producer-turn'",
+            (),
+        )
+        .await
+        .unwrap();
+    reconcile_affected(&s.orch, &s.context.job_id)
+        .await
+        .unwrap();
+    s.refiled("").await;
+    s.assert_waiting_for("check `test-lane`").await;
 }
 
 #[tokio::test]

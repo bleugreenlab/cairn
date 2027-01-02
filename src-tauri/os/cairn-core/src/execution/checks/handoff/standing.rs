@@ -182,6 +182,13 @@ fn lane_notice(name: &str, cadence: &str, lanes: &HandoffLanes) -> String {
         .map(short)
         .unwrap_or("an unresolved head");
     let (words, uri) = (&standing.words, &standing.uri);
+    // WHY: This notice is shown only for a lane the head's ledger holds no verdict for.
+    if standing.answers_head && standing.state == StandingState::Answered {
+        return format!(
+            "{cadence} at {at}: no verdict counts for this head now. Its request was answered \
+             earlier under other inputs or an earlier Cairn build's check rules ({words}, {uri})"
+        );
+    }
     match (standing.answers_head, standing.state.is_open()) {
         (true, true) => format!("{cadence} lane at {at}: {words} ({uri})"),
         (true, false) => format!("{cadence} at {at}: {words} ({uri})"),

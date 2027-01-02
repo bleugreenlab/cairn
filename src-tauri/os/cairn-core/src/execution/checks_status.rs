@@ -142,6 +142,31 @@ pub fn submitted_gate_refusals(
 pub struct ArmedMergeChecks {
     pub failed: Vec<String>,
     pub unverified: Vec<String>,
+    pub unrequested: Vec<String>,
+    pub recovering: Vec<String>,
+}
+
+const KINDS_A_REVIEW_WAVE_RETRIES: [CheckFailureKind; 5] = [
+    CheckFailureKind::Capacity,
+    CheckFailureKind::Infrastructure,
+    CheckFailureKind::NotPlaceable,
+    CheckFailureKind::ConfigUnreadable,
+    CheckFailureKind::UnknownExecutorName,
+];
+
+fn recovers_without_a_request(lane: &NodeCheckStatus, producer_busy: bool) -> bool {
+    if lane.is_compile_held() {
+        return true;
+    }
+    let runs_in_a_wave =
+        [CheckWhen::Write.as_str(), CheckWhen::Review.as_str()].contains(&lane.when.as_str());
+    runs_in_a_wave
+        && (producer_busy
+            || lane
+                .failure_kind
+                .as_deref()
+                .and_then(CheckFailureKind::from_stored)
+                .is_some_and(|kind| KINDS_A_REVIEW_WAVE_RETRIES.contains(&kind)))
 }
 
 pub fn armed_merge_checks(
@@ -198,12 +223,12 @@ pub async fn armed_merge_checks_at_head(
         .collect()
     };
     // WHY: Open requests are read before the ledger: a request closes only after its verdict is
-    // recorded, so the reverse order could pair a closed retry with the failure it replaced.
-    let open = if suites.is_empty() && batch.is_empty() {
-        Vec::new()
-    } else {
-        requests::open_requests_answering(&db, &coords.project_id, job_id, head).await?
-    };
+    // recorded, so the reverse order could pair a closed retry with the failure it replaced. The
+    // producer's turn and waves are read before it too, for the same reason.
+    let open = requests::open_requests_answering(&db, &coords.project_id, job_id, head).await?;
+    let producer_busy = crate::messages::delivery::head_turn_for_job_async(orch, job_id).await
+        != cairn_checks::status::settlement::HeadTurn::Idle
+        || crate::execution::checks_settlement::wave_in_flight(orch, job_id).await?;
     let lanes = node_check_statuses_at_head(orch, job_id, head)
         .await
         .ok_or_else(|| format!("the check ledger at {head} is unavailable"))?;
@@ -269,6 +294,21 @@ pub async fn armed_merge_checks_at_head(
             checks.failed.push(suite);
         }
     }
+    checks.unrequested = checks
+        .unverified
+        .iter()
+        .filter(|suite| open.iter().all(|row| row.suite != **suite))
+        .cloned()
+        .collect();
+    checks.recovering = lanes
+        .iter()
+        .chain(&handoff_lanes)
+        .filter(|lane| {
+            checks.unrequested.contains(&lane.name)
+                && recovers_without_a_request(lane, producer_busy)
+        })
+        .map(|lane| lane.name.clone())
+        .collect();
     Ok(checks)
 }
 
@@ -2341,6 +2381,7 @@ mod armed_merge_check_tests {
             ArmedMergeChecks {
                 failed: vec!["red".to_string()],
                 unverified: vec!["running".to_string()],
+                ..ArmedMergeChecks::default()
             }
         );
     }
@@ -2500,6 +2541,7 @@ mod armed_merge_check_tests {
             ArmedMergeChecks {
                 failed: Vec::new(),
                 unverified: vec!["rust-tests".to_string()],
+                ..ArmedMergeChecks::default()
             }
         );
     }

@@ -644,6 +644,26 @@ pub(crate) async fn job_has_open_handoff_lanes(db: &LocalDb, job_id: &str) -> Re
     .map_err(|error| format!("read the open handoff lanes of job {job_id}: {error}"))
 }
 
+pub(crate) async fn newest_request_at(
+    db: &LocalDb,
+    project_id: &str,
+    suite: &str,
+    head: &str,
+) -> Result<Option<CheckRequestRow>, String> {
+    db.query_opt(
+        format!(
+            "SELECT {ROW_COLUMNS} FROM check_requests INDEXED BY idx_check_requests_commit_suite
+              WHERE commit_sha=?1 AND suite=?2 AND project_id=?3
+                AND cadence IS NOT '{PIN_BUMP_CADENCE}'
+              ORDER BY accepted_at_ms DESC LIMIT 1"
+        ),
+        (head.to_string(), suite.to_string(), project_id.to_string()),
+        CheckRequestRow::from_row,
+    )
+    .await
+    .map_err(|error| format!("read the newest {suite} request at {head}: {error}"))
+}
+
 pub(crate) async fn open_requests_answering(
     db: &LocalDb,
     project_id: &str,

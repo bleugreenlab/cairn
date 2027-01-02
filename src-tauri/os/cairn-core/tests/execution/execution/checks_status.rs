@@ -518,6 +518,11 @@ pub(crate) mod complete_input_projection_tests {
                 let notice = lane.notice.as_deref().unwrap();
                 assert!(notice.contains("how it stands"), "{case}: {notice}");
                 assert_eq!(
+                    notice.contains("no verdict counts for this head"),
+                    answers && standing == StandingState::Answered,
+                    "{case}: {notice}"
+                );
+                assert_eq!(
                     notice.starts_with("not checked since handoff"),
                     expected == NotApplicable,
                     "{case}: {notice}"

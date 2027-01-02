@@ -260,6 +260,7 @@ pub struct OrchestratorBuilder {
     artifact_revision_quiet: std::time::Duration,
     automatic_compute_budget: std::time::Duration,
     boot_at: i64,
+    boot_at_ms: i64,
     startup_readiness: startup_readiness::StartupReadiness,
     quiet: bool,
     host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
@@ -518,6 +519,7 @@ impl OrchestratorBuilder {
             artifact_revision_quiet: crate::execution::artifact_revisions::DEFAULT_QUIET_PERIOD,
             automatic_compute_budget: cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET,
             boot_at: chrono::Utc::now().timestamp(),
+            boot_at_ms: chrono::Utc::now().timestamp_millis(),
             startup_readiness: startup_readiness::StartupReadiness::ready(),
             quiet: false,
             host_network: Arc::default(),
@@ -571,6 +573,7 @@ impl OrchestratorBuilder {
 
     pub fn boot_at(mut self, boot_at: i64) -> Self {
         self.boot_at = boot_at;
+        self.boot_at_ms = boot_at.saturating_mul(1000);
         self
     }
 
@@ -970,6 +973,7 @@ impl OrchestratorBuilder {
             schema_dir: self.schema_dir,
             mcp_callback_port: self.mcp_callback_port,
             boot_at: self.boot_at,
+            boot_at_ms: self.boot_at_ms,
             library: self.library,
             runtime,
             attached_ui: Arc::new(Mutex::new(AttachedUi::default())),
@@ -1735,6 +1739,8 @@ pub struct Orchestrator {
     pub schema_dir: Option<PathBuf>,
     pub mcp_callback_port: u16,
     pub boot_at: i64,
+    #[doc(hidden)]
+    pub boot_at_ms: i64,
     pub library: crate::library::LibraryContext,
     // WHY: work is often triggered from plain OS threads with no runtime context,
     // so background work runs on this handle rather than the caller's.
