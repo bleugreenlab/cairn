@@ -242,6 +242,7 @@ checks:
     # The Claude client code outside cairn-models that the contract describes.
     impact:
     - src-tauri/os/cairn-session/src/backends/claude.rs
+    - src-tauri/os/cairn-session/src/backends/claude/**
     - src-tauri/os/cairn-session/src/agent_process/toolkits.rs
     - src-tauri/os/cairn-core/src/backends/claude.rs
     - scripts/aarch64-linux-lld-cc.sh
