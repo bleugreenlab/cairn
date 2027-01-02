@@ -15,7 +15,7 @@ wire the host; [`cairn-mcp`](../cairn-mcp/src/lib.rs) handles incoming callbacks
 and reaches resources through the engine port. The transport also calls helpers in [`grants`](src/grants.rs) and
 [`navigation`](src/navigation.rs) directly.
 
-Start with [read dispatch](src/read.rs), [mutation dispatch](src/mutations/dispatch.rs),
+Start with [read dispatch](src/read/body.rs), [mutation dispatch](src/mutations/dispatch.rs),
 and the shared [resource contract](../cairn-common/src/contract/mod.rs). The
 private design reference is `docs/uri-scheme.md`.
 

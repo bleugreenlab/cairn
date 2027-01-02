@@ -24,7 +24,7 @@ pub(crate) async fn read_typed_sql(
             "{target}: {DATABASE_TARGETS}, without a query; the statement is passed on its own"
         )));
     }
-    let resolved = super::resolve_read_target(orch, request, target)
+    let resolved = super::target::resolve_read_target(orch, request, target)
         .await
         .map_err(TypedSqlError::refused)?;
     let (db, database): (Box<dyn SqlSource>, String) = match resolved.resource {
@@ -81,7 +81,9 @@ pub(crate) async fn read_typed_sql(
         Err(DbError::ReadBoundExceeded { bound, elapsed, .. }) => {
             return Err(TypedSqlError {
                 kind: TypedSqlErrorKind::BoundExceeded,
-                message: super::sql_read_bound_refusal(&database, &read.sql, bound, elapsed),
+                message: super::sql_read::sql_read_bound_refusal(
+                    &database, &read.sql, bound, elapsed,
+                ),
             })
         }
         Err(DbError::ReadInterruptedForMaintenance {
