@@ -4145,8 +4145,13 @@ fn render_holdings(
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push_str(&format!(
-                    "- As of the last walk (restored), {}: largest other {}\n",
+                    "- As of the last walk (restored), {}: {}largest other {}\n",
                     age(captured.saturating_sub(restored.measured_at_unix_ms)),
+                    if restored.quarantines_bytes == 0 {
+                        String::new()
+                    } else {
+                        format!("quarantines {}; ", bytes(restored.quarantines_bytes))
+                    },
                     if other_top.is_empty() {
                         "none".to_string()
                     } else {
@@ -9396,11 +9401,26 @@ mod storage_section_tests {
                 issue: Some("cairn://p/cairn/6757".into()),
             }],
             former_build_root_bytes: 0,
+            quarantines_bytes: 0,
         });
         let rendered = render_executor(&executor);
         assert!(
             rendered.contains(
                 "- As of the last walk (restored), 10m ago: largest other jj-stores 129.0 GiB\n"
+            ),
+            "{rendered}"
+        );
+        executor
+            .health
+            .machine
+            .restored_holdings
+            .as_mut()
+            .unwrap()
+            .quarantines_bytes = 3 * GIB;
+        let rendered = render_executor(&executor);
+        assert!(
+            rendered.contains(
+                "- As of the last walk (restored), 10m ago: quarantines 3.0 GiB; largest other jj-stores 129.0 GiB\n"
             ),
             "{rendered}"
         );

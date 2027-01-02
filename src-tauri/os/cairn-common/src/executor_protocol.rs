@@ -12483,6 +12483,14 @@ pub struct LearnedResourceEstimate {
 /// back withdraws the claim as any unsent grant does. An older executor that
 /// reports no owed memory counts as owing none, as in the model start check.
 ///
+/// cairn/11457 does not move the number. [`RestoredHoldings`] gains a defaulted
+/// `quarantinesBytes`, which only the executor page reads. An executor also
+/// sweeps quarantines under both its roots, drops ended descendants from its own
+/// resident records, and writes its local quarantine record's bytes as base64.
+/// What a runner gets wrong talking to an older executor: nothing; the page
+/// leaves the quarantine figure off the restored line, as before. An older
+/// runner ignores the field.
+///
 /// An executor sends its HTTP requests to the address its WebSocket connected to
 /// instead of resolving the runner's name again. The URLs, headers, TLS server
 /// name and certificate pin are the same, and no message or field changes. An
@@ -19703,6 +19711,8 @@ pub struct RestoredHoldings {
     pub unreclaimable: Vec<UnreclaimableHolding>,
     #[serde(default)]
     pub former_build_root_bytes: u64,
+    #[serde(default)]
+    pub quarantines_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
