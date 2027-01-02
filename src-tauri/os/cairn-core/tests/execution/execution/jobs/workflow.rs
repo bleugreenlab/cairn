@@ -234,9 +234,10 @@ mod redispatch_tests {
     async fn reset_terminalizes_turns_and_resets_run() {
         let db = migrated_db().await;
         seed_crashed_run(&db).await;
-        reset_run_for_redispatch(&db, "wf-run", "j-wf")
+        reset_run_for_redispatch(&db, "wf-run", "j-wf", "sess", "t-next")
             .await
             .unwrap();
+        assert_eq!(turn_state(&db, "t-next").await.as_deref(), Some("pending"));
         assert_eq!(
             current_run_status(&db, "wf-run").await.unwrap().as_deref(),
             Some("starting")

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::turns::create_initial_turn_db;
+use super::turns::{create_turn_conn, transition_job_to_running};
 use super::*;
 use crate::models::DelegatedOutputContract;
 
@@ -473,7 +473,7 @@ pub async fn redispatch_crashed_workflows(orch: &Orchestrator) {
         }
     }
     if redispatched > 0 {
-        log::info!("Re-dispatched {redispatched} crashed workflow run(s) on startup");
+        log::info!("Re-dispatching {redispatched} crashed workflow run(s) on startup");
     }
 }
 
@@ -501,11 +501,167 @@ async fn redispatch_one_workflow(
         return Ok(false);
     }
 
-    if latest_turn_failed(&owning, &row.job_id).await? {
+    if !workflow_owner(&owning, &row.job_id)
+        .await?
+        .is_some_and(|owner| owner.is_live())
+    {
         return Ok(false);
     }
+    if latest_turn_failed(&owning, &row.job_id).await? {
+        finish_recording_failure(orch, &row.job_id).await;
+        return Ok(false);
+    }
+    let Some(session_id) = row.session_id.clone() else {
+        return Ok(false);
+    };
 
-    respawn_workflow_run(orch, owning, row).await
+    let prepared = match prepare_respawn(orch, row).await {
+        Ok(None) => return Ok(false),
+        Ok(Some(prepared)) => Ok(prepared),
+        Err(error) => Err(error),
+    };
+    let mut attempt = begin_attempt(orch, &owning, row, session_id).await?;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        // WHY: Left unrecorded, the same refusal would repeat at every start.
+        Err(error) => {
+            settle_unstarted_attempt(orch, &owning, attempt, &error, true).await;
+            return Err(error);
+        }
+    };
+    // WHY: The start can wait minutes for a machine to reattach, and callbacks are refused until
+    // startup recovery finishes.
+    let detached = orch.clone();
+    let row = row.clone();
+    orch.spawn_detached(async move {
+        use crate::backends::workflow::{
+            start_workflow_process, StartRefusal, MACHINE_RETURN_PACE,
+        };
+        let mut announced = false;
+        loop {
+            let params = prepared.spawn_params(&row, &attempt);
+            match start_workflow_process(&detached, params, true, &mut attempt.claim).await {
+                Ok(()) => return,
+                Err(StartRefusal::Failed(error)) => {
+                    log::warn!(
+                        "workflow re-dispatch for run {} failed: {error}",
+                        row.run_id
+                    );
+                    settle_unstarted_attempt(&detached, &owning, attempt, &error, true).await;
+                    return;
+                }
+                // WHY: A failed read says nothing about the workflow, so it must not end the job.
+                Err(StartRefusal::Unreadable(error)) => {
+                    if detached.fleet.runner_stopping_since().is_some() {
+                        return;
+                    }
+                    if !std::mem::replace(&mut announced, true) {
+                        log::warn!(
+                            "workflow run {} waits to start until its state can be read: {error}",
+                            row.run_id
+                        );
+                    }
+                    tokio::time::sleep(MACHINE_RETURN_PACE).await;
+                }
+            }
+        }
+    });
+    Ok(true)
+}
+
+// WHY: A failure is written to the turn, then the run, then the job. When Cairn stops in between, the
+// execution sweep does not reach a workflow's job, and the delegated-child repair reaches it only
+// while a parent still waits.
+async fn finish_recording_failure(orch: &Orchestrator, job_id: &str) {
+    let (orch, job) = (orch.clone(), job_id.to_string());
+    let finished = tokio::task::spawn_blocking(move || {
+        match crate::execution::advancement::reduce_delegated_child_job(&orch, &job)? {
+            Some(_) => crate::execution::delegation::resume_suspended_parent_after_task_completion(
+                &orch, &job,
+            ),
+            None => Ok(()),
+        }
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    if let Err(error) = finished {
+        log::warn!("could not finish recording the failure of workflow job {job_id}: {error}");
+    }
+}
+
+struct WorkflowOwner {
+    job: crate::models::JobStatus,
+    issue_resolved: bool,
+}
+
+impl WorkflowOwner {
+    fn is_live(&self) -> bool {
+        !self.job.is_terminal() && !self.issue_resolved
+    }
+}
+
+async fn workflow_owner(db: &LocalDb, job_id: &str) -> Result<Option<WorkflowOwner>, String> {
+    use cairn_attention::runtime::RecipientHost as _;
+    let job_id = job_id.to_string();
+    let read = db
+        .read(|conn| {
+            let job_id = job_id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query("SELECT status FROM jobs WHERE id = ?1", (job_id.as_str(),))
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(None);
+                };
+                let status = row.text(0)?;
+                drop(rows);
+                let resolved = crate::attention_host::CoreRecipients
+                    .job_issue_is_resolved(conn, &job_id)
+                    .await?;
+                Ok(Some((status, resolved)))
+            })
+        })
+        .await
+        .map_err(|error| format!("could not read who owns workflow job {job_id}: {error}"))?;
+    read.map(|(status, issue_resolved)| {
+        Ok(WorkflowOwner {
+            job: status
+                .parse()
+                .map_err(|error| format!("workflow job {job_id}: {error}"))?,
+            issue_resolved,
+        })
+    })
+    .transpose()
+}
+
+pub(crate) async fn start_ended_by(
+    db: &LocalDb,
+    run_id: &str,
+    needs_live_owner: bool,
+) -> Result<Option<String>, String> {
+    let status = current_run_status(db, run_id).await?;
+    if status.as_deref() != Some("starting") {
+        return Ok(Some(format!(
+            "its run ended before its process started ({})",
+            status.as_deref().unwrap_or("missing")
+        )));
+    }
+    if !needs_live_owner {
+        return Ok(None);
+    }
+    let job_id = db
+        .query_opt_text(
+            "SELECT job_id FROM runs WHERE id = ?1",
+            (run_id.to_string(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let owner = match job_id {
+        Some(job_id) => workflow_owner(db, &job_id).await?,
+        None => None,
+    };
+    Ok((!owner.is_some_and(|owner| owner.is_live()))
+        .then(|| "its job or issue ended before its process started".to_string()))
 }
 
 // WHY: A crashed run covers both a workflow the host cut off and one that failed on its own. Only
@@ -520,11 +676,43 @@ async fn latest_turn_failed(db: &LocalDb, job_id: &str) -> Result<bool, String> 
     .map_err(|error| error.to_string())
 }
 
-async fn respawn_workflow_run(
+struct PreparedRespawn {
+    _recorded_lease: Option<cairn_config::library::RecordedLibraryLease>,
+    _view: Option<RedispatchView>,
+    repository_path: PathBuf,
+    anchor_branch: String,
+    package_path: PathBuf,
+    script_path: PathBuf,
+}
+
+impl PreparedRespawn {
+    fn spawn_params(
+        &self,
+        row: &WorkflowRunRow,
+        attempt: &Attempt,
+    ) -> crate::backends::workflow::WorkflowSpawnParams {
+        crate::backends::workflow::WorkflowSpawnParams {
+            run_id: row.run_id.clone(),
+            workflow_id: row.workflow_id.clone(),
+            project_id: row.project_id.clone(),
+            repository_path: self.repository_path.clone(),
+            anchor_branch: self.anchor_branch.clone(),
+            branch_mode: row.branch_mode.clone(),
+            package_path: self.package_path.clone(),
+            script_path: self.script_path.clone(),
+            args_json: row.args_json.clone(),
+            turn_id: attempt.turn_id.clone(),
+            session_id: Some(attempt.session_id.clone()),
+            output_name: row.output_name.clone(),
+            replace_existing: true,
+        }
+    }
+}
+
+async fn prepare_respawn(
     orch: &Orchestrator,
-    owning: Arc<LocalDb>,
     row: &WorkflowRunRow,
-) -> Result<bool, String> {
+) -> Result<Option<PreparedRespawn>, String> {
     if row.workflow_id == cairn_fleet::models::records::RETIRED_WORKFLOW {
         return Err(format!(
             "workflow run {} is a retired profile generation and is not restarted; start a new generation from Settings > Inference",
@@ -544,27 +732,13 @@ async fn respawn_workflow_run(
                     && durable.script_path == row.script_path
             })
         {
-            return Ok(false);
+            return Ok(None);
         }
         recorded.require_available(package, script)?;
         Some(lease)
     } else {
         None
     };
-    let Some(session_id) = row.session_id.clone() else {
-        return Ok(false);
-    };
-
-    reset_run_for_redispatch(&owning, &row.run_id, &row.job_id).await?;
-
-    let turn_id = ids::mint_child(&row.run_id);
-    create_initial_turn_db(
-        owning.clone(),
-        turn_id.clone(),
-        session_id.clone(),
-        row.job_id.clone(),
-    )
-    .await?;
 
     let (repository_path, _) =
         cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, &row.project_id)
@@ -579,31 +753,128 @@ async fn respawn_workflow_run(
         tokio::task::spawn_blocking(move || redispatch_package(&home, &package, &script))
             .await
             .map_err(|error| format!("workflow package view task failed: {error}"))??;
-    crate::backends::workflow::spawn_workflow_process(
-        orch,
-        crate::backends::workflow::WorkflowSpawnParams {
-            run_id: row.run_id.clone(),
-            workflow_id: row.workflow_id.clone(),
-            project_id: row.project_id.clone(),
-            repository_path: PathBuf::from(
-                repository_path.ok_or("Workflow project has no local repository path")?,
-            ),
-            anchor_branch: row
-                .anchor_branch
-                .clone()
-                .ok_or("Workflow execution anchor has no logical branch")?,
-            branch_mode: row.branch_mode.clone(),
-            package_path,
-            script_path,
-            args_json: row.args_json.clone(),
-            turn_id,
-            session_id: Some(session_id),
-            output_name: row.output_name.clone(),
-            replace_existing: true,
-        },
+    Ok(Some(PreparedRespawn {
+        _recorded_lease,
+        _view,
+        repository_path: PathBuf::from(
+            repository_path.ok_or("Workflow project has no local repository path")?,
+        ),
+        anchor_branch: row
+            .anchor_branch
+            .clone()
+            .ok_or("Workflow execution anchor has no logical branch")?,
+        package_path,
+        script_path,
+    }))
+}
+
+// WHY: The claim lasts as long as the attempt. Without it the stale-run reaper can end the run while
+// the start waits to try again or settlement waits to see whether Cairn is stopping.
+struct Attempt {
+    run_id: String,
+    session_id: String,
+    turn_id: String,
+    claim: Option<crate::orchestrator::JobLaunchClaim>,
+}
+
+async fn begin_attempt(
+    orch: &Orchestrator,
+    owning: &LocalDb,
+    row: &WorkflowRunRow,
+    session_id: String,
+) -> Result<Attempt, String> {
+    let attempt = Attempt {
+        run_id: row.run_id.clone(),
+        turn_id: ids::mint_child(&row.run_id),
+        session_id,
+        claim: Some(crate::backends::workflow::claim_launch(
+            orch,
+            &row.job_id,
+            &row.run_id,
+        )),
+    };
+    reset_run_for_redispatch(
+        owning,
+        &attempt.run_id,
+        &row.job_id,
+        &attempt.session_id,
+        &attempt.turn_id,
     )
     .await?;
-    Ok(true)
+    Ok(attempt)
+}
+
+// WHY: The turn has no run until the process starts, so failing the run alone would leave it pending.
+async fn settle_unstarted_attempt(
+    orch: &Orchestrator,
+    owning: &LocalDb,
+    attempt: Attempt,
+    error: &str,
+    next_start_reruns: bool,
+) {
+    use crate::orchestrator::lifecycle;
+    let run_id = attempt.run_id.clone();
+    if next_start_reruns {
+        let stopping = orch.clone();
+        let stopping =
+            tokio::task::spawn_blocking(move || lifecycle::runner_is_stopping(&stopping, true))
+                .await
+                .unwrap_or(false);
+        if stopping {
+            log::info!("workflow run {run_id} did not start before Cairn stopped; the next start re-runs it");
+            return;
+        }
+    }
+    let active = current_run_status(owning, &run_id)
+        .await
+        .map(|status| matches!(status.as_deref(), Some("starting" | "live")))
+        .unwrap_or(true);
+    let orch = orch.clone();
+    let Attempt {
+        run_id: settled_run,
+        session_id,
+        turn_id,
+        claim,
+    } = attempt;
+    let reason = format!("Workflow failed to start: {error}");
+    // WHY: A claimed job reads as running, so failing it under the claim would not end it.
+    drop(claim);
+    let settled = tokio::task::spawn_blocking(move || {
+        let outcome = if active {
+            crate::backends::workflow::record_workflow_failure(
+                &orch,
+                &run_id,
+                Some(&session_id),
+                &reason,
+                None,
+            );
+            crate::models::TurnState::Failed
+        } else {
+            // WHY: A stop requested before the process existed has nothing left to claim it, and
+            // would make a later restart's failure read as that stop.
+            orch.process_state.take_workflow_stop_requested(&run_id);
+            crate::models::TurnState::Cancelled
+        };
+        match lifecycle::common::settle_turn_outcome(
+            &orch,
+            &turn_id,
+            outcome,
+            None,
+            lifecycle::FailureOwner::Operator,
+        ) {
+            Ok(change) => {
+                let _ = orch.services.emitter.emit("db-change", change);
+            }
+            Err(error) => log::debug!("unstarted workflow turn {turn_id}: {error}"),
+        }
+        if active {
+            lifecycle::fail_run(&orch, &run_id, "workflow spawn failed");
+        }
+    })
+    .await;
+    if let Err(error) = settled {
+        log::error!("Settling workflow run {settled_run} that did not start failed: {error}");
+    }
 }
 
 #[doc(hidden)]
@@ -688,7 +959,39 @@ pub async fn restart_workflow(orch: &Orchestrator, workflow_job_id: &str) -> Res
         }
         None => return Err(format!("Workflow run {} not found", row.run_id)),
     }
-    respawn_workflow_run(orch, owning, &row).await.map(|_| ())
+    let owner = workflow_owner(&owning, &row.job_id).await?;
+    let Some(session_id) = row.session_id.clone() else {
+        return Ok(());
+    };
+    let Some(prepared) = prepare_respawn(orch, &row).await? else {
+        return Ok(());
+    };
+    let mut attempt = begin_attempt(orch, &owning, &row, session_id).await?;
+    // WHY: Startup re-runs only a live job, so a restarted one left `failed` would be dropped if
+    // Cairn stopped during it.
+    let reopens = owner.is_some_and(|owner| {
+        !owner.issue_resolved && owner.job != crate::models::JobStatus::Cancelled
+    });
+    let reopened = if reopens {
+        transition_job_to_running(orch, &row.job_id)
+    } else {
+        Ok(())
+    };
+    let started = match reopened {
+        Ok(()) => crate::backends::workflow::start_workflow_process(
+            orch,
+            prepared.spawn_params(&row, &attempt),
+            false,
+            &mut attempt.claim,
+        )
+        .await
+        .map_err(crate::backends::workflow::StartRefusal::into_error),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = &started {
+        settle_unstarted_attempt(orch, &owning, attempt, error, reopens).await;
+    }
+    started
 }
 
 pub(crate) async fn load_workflow_run_row_by_job(
@@ -796,12 +1099,18 @@ pub async fn reset_run_for_redispatch(
     db: &LocalDb,
     run_id: &str,
     job_id: &str,
+    session_id: &str,
+    turn_id: &str,
 ) -> Result<(), String> {
     let run_id = run_id.to_string();
     let job_id = job_id.to_string();
+    let session_id = session_id.to_string();
+    let turn_id = turn_id.to_string();
     db.write(move |conn| {
         let run_id = run_id.clone();
         let job_id = job_id.clone();
+        let session_id = session_id.clone();
+        let turn_id = turn_id.clone();
         Box::pin(async move {
             let now = chrono::Utc::now().timestamp() as i32;
             conn.execute(
@@ -839,7 +1148,15 @@ pub async fn reset_run_for_redispatch(
             let _ =
                 cairn_db::stored_status::jobs::set_no_turn_running(conn, &job_id, i64::from(now))
                     .await?;
-            Ok(())
+            create_turn_conn(
+                conn,
+                &turn_id,
+                &session_id,
+                &job_id,
+                None,
+                crate::models::TurnStartReason::Initial,
+            )
+            .await
         })
     })
     .await
@@ -1053,13 +1370,13 @@ pub async fn launch_standalone_workflow(
     if let Err(e) = start_workflow_run(orch, &prepared).await {
         // WHY: Remove the durable launch record on spawn failure so startup cannot redispatch a permanently starting workflow.
         let _ = delete_workflow_run_row(&orch.db.local, &prepared.run_id).await;
-        crate::orchestrator::session::insert_error_event(
-            orch,
-            &prepared.run_id,
-            Some(&prepared.session_id),
-            &format!("Workflow failed to start: {e}"),
-        );
-        crate::orchestrator::lifecycle::fail_run(orch, &prepared.run_id, "workflow spawn failed");
+        let attempt = Attempt {
+            run_id: prepared.run_id.clone(),
+            session_id: prepared.session_id.clone(),
+            turn_id: prepared.turn_id.clone(),
+            claim: None,
+        };
+        settle_unstarted_attempt(orch, &owning, attempt, &e, false).await;
         return Err(e);
     }
 

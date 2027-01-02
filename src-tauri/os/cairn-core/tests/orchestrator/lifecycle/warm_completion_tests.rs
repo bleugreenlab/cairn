@@ -3911,7 +3911,14 @@ mod claude_and_owned_completion {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn startup_tells_a_half_settled_failure_once_and_reruns_an_unsettled_one() {
-            for turn in ["failed", "running"] {
+            // WHY: The fixture has no repository, so a re-run fails to start; a stopping runner leaves
+            // that attempt open, which holds the run at `starting`.
+            for (turn, start_stays_open, caller_waits) in [
+                ("failed", false, true),
+                ("failed", false, false),
+                ("running", true, true),
+                ("running", false, true),
+            ] {
                 let orch = serving_workflow().await;
                 orch.db
                     .local
@@ -3928,6 +3935,17 @@ mod claude_and_owned_completion {
                     ))
                     .await
                     .unwrap();
+                if !caller_waits {
+                    orch.db
+                        .local
+                        .execute_script(
+                            "UPDATE turns SET state='complete', yield_reason=NULL WHERE id='anchor';
+                             UPDATE executions SET snapshot=json_set(snapshot,
+                               '$.delegatedPackets[0].background', json('true')) WHERE id='e-wf';",
+                        )
+                        .await
+                        .unwrap();
+                }
                 let resumes = || async {
                     orch.db
                         .local
@@ -3949,15 +3967,54 @@ mod claude_and_owned_completion {
                 })
                 .await
                 .unwrap();
+                if start_stays_open {
+                    orch.fleet.begin_runner_shutdown();
+                }
                 orch.redispatch_crashed_workflows().await;
                 orch.heal_stuck_delegated_children().await;
-                let run =
-                    scalar_text(&orch, "SELECT status FROM runs WHERE id=?1", "run-child").await;
-                if turn == "running" {
-                    assert_eq!(run.as_deref(), Some("starting"));
+                let run_status =
+                    || scalar_text(&orch, "SELECT status FROM runs WHERE id=?1", "run-child");
+                if start_stays_open {
+                    assert_eq!(run_status().await.as_deref(), Some("starting"));
                     assert_eq!(resumes().await, Some(0), "its caller still waits");
                     continue;
                 }
+                if !caller_waits {
+                    assert_eq!(
+                        scalar_text(&orch, "SELECT status FROM jobs WHERE id=?1", "j-child")
+                            .await
+                            .as_deref(),
+                        Some("failed"),
+                        "its job ends though no caller waits for it"
+                    );
+                    orch.redispatch_crashed_workflows().await;
+                    orch.heal_stuck_delegated_children().await;
+                    assert_eq!(resumes().await, Some(0));
+                    assert_eq!(
+                        orch.db
+                            .local
+                            .query_opt_i64(
+                                "SELECT COUNT(*) FROM attention_pushes WHERE recipient='j-parent' AND key='tasks:anchor'",
+                                (),
+                            )
+                            .await
+                            .unwrap(),
+                        Some(1),
+                        "its background caller hears of the failure once"
+                    );
+                    continue;
+                }
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while run_status().await.as_deref() == Some("starting")
+                    || resumes().await == Some(0)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{turn}: the caller is never told"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let run = run_status().await;
                 assert_eq!(run.as_deref(), Some("crashed"));
                 assert_eq!(resumes().await, Some(1), "its caller is told");
                 orch.redispatch_crashed_workflows().await;

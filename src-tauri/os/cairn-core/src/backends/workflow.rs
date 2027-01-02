@@ -90,26 +90,115 @@ pub struct WorkflowSpawnParams {
     pub replace_existing: bool,
 }
 
+pub(crate) const MACHINE_RETURN_PACE: Duration = Duration::from_secs(2);
+
 pub async fn spawn_workflow_process(
     orch: &Orchestrator,
     params: WorkflowSpawnParams,
 ) -> Result<(), String> {
+    start_workflow_process(orch, params, false, &mut None)
+        .await
+        .map_err(StartRefusal::into_error)
+}
+
+pub(crate) enum StartRefusal {
+    Failed(String),
+    Unreadable(String),
+}
+
+impl From<String> for StartRefusal {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl StartRefusal {
+    pub(crate) fn into_error(self) -> String {
+        match self {
+            Self::Failed(error) | Self::Unreadable(error) => error,
+        }
+    }
+}
+
+pub(crate) fn claim_launch(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+) -> crate::orchestrator::JobLaunchClaim {
+    let launch_lock = orch.job_launch_lock(job_id);
+    let _launch_guard = launch_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    orch.claim_job_launch(job_id, run_id)
+}
+
+async fn start_still_wanted(
+    run_db: &cairn_core_base::storage::LocalDb,
+    run_id: &str,
+    startup_rerun: bool,
+) -> Result<(), StartRefusal> {
+    match crate::execution::jobs::workflow::start_ended_by(run_db, run_id, startup_rerun).await {
+        Ok(None) => Ok(()),
+        Ok(Some(ended)) => Err(StartRefusal::Failed(ended)),
+        Err(error) if startup_rerun => Err(StartRefusal::Unreadable(error)),
+        Err(error) => {
+            log::warn!("workflow run {run_id} starts without checking for a stop: {error}");
+            Ok(())
+        }
+    }
+}
+
+// WHY: Just after a start the fleet refuses a home whose machine has not reattached yet instead of
+// queueing for it, so a startup re-run asks again while the refusal is one the fleet calls temporary.
+async fn acquire_for_startup_rerun(
+    orch: &Orchestrator,
+    run_db: &cairn_core_base::storage::LocalDb,
+    run_id: &str,
+    request: cairn_common::executor_protocol::ResidencyAcquireRequest,
+    fenced_spawn: bool,
+) -> Result<cairn_common::executor_protocol::ResidencyFence, StartRefusal> {
+    let mut announced = false;
+    loop {
+        start_still_wanted(run_db, run_id, true).await?;
+        match cairn_fleet::residency::acquire(orch, request.clone(), fenced_spawn).await {
+            Ok(fence) => return Ok(fence),
+            Err(refusal)
+                if refusal.verdict.is_capacity()
+                    && orch.fleet.runner_stopping_since().is_none()
+                    && cairn_fleet::unix_time_ms() < request.wait_horizon_unix_ms =>
+            {
+                if !std::mem::replace(&mut announced, true) {
+                    log::info!(
+                        "workflow run {run_id} waits for its machine: {}",
+                        refusal.diagnostic
+                    );
+                }
+                tokio::time::sleep(MACHINE_RETURN_PACE).await;
+            }
+            Err(refusal) => return Err(refusal.diagnostic.into()),
+        }
+    }
+}
+
+// WHY: The launch claim keeps the reaper and concurrent resumes out during cold provisioning. Claims
+// do not nest, so a caller that keeps the attempt open after a refusal lends its own.
+pub(crate) async fn start_workflow_process(
+    orch: &Orchestrator,
+    params: WorkflowSpawnParams,
+    startup_rerun: bool,
+    launch_claim: &mut Option<crate::orchestrator::JobLaunchClaim>,
+) -> Result<(), StartRefusal> {
     use cairn_common::executor_protocol::*;
     use cairn_common::wire_vocabulary::CellPriority;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let run_db = resolve_run_db(WORKFLOW_BACKEND_NAME, orch, &params.run_id)?;
-    // WHY: The launch claim keeps the reaper and concurrent resumes out during cold provisioning.
-    let launch_claim = match run_job_id(&run_db, &params.run_id).await? {
-        Some(job_id) => {
-            let launch_lock = orch.job_launch_lock(&job_id);
-            let _launch_guard = launch_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Some(orch.claim_job_launch(&job_id, &params.run_id))
-        }
-        None => None,
-    };
+    if launch_claim.is_none() {
+        *launch_claim = run_job_id(&run_db, &params.run_id)
+            .await
+            .map_err(StartRefusal::Unreadable)?
+            .map(|job_id| claim_launch(orch, &job_id, &params.run_id));
+    }
     let fenced = cairn_core_base::services::sandbox::sandbox_applies(
         crate::authorization::fence::fence_policy_for_run(orch, &params.run_id)
             .await
@@ -139,52 +228,53 @@ pub async fn spawn_workflow_process(
     if fenced_spawn {
         leave_home_that_cannot_fence(orch, &holder, &params.run_id).await?;
     }
-    let fence = cairn_fleet::residency::acquire(
-        orch,
-        ResidencyAcquireRequest {
-            dev_setup_memory_bytes: 0,
-            dev_home_actor: None,
-            explicit_executor_name: None,
-            holder,
-            owner_ref: None,
-            selector: None,
-            executor: None,
-            repository: RepositoryLocator::ColocatedPath {
-                project_id: params.project_id.clone(),
-                repository_id: params.project_id.clone(),
-                absolute_path: params.repository_path.to_string_lossy().into_owned(),
-            },
-            initial_base_commit: tip.clone(),
-            footprint: ResidencyFootprint {
-                memory_bytes: 256 * 1024 * 1024,
-                disk_growth_bytes: 1024 * 1024 * 1024,
-            },
-            death_policy: OwnerDeathPolicy {
-                heartbeat_timeout_ms: 30_000,
-                reclaim_grace_ms: 10_000,
-            },
-            priority: CellPriority::AgentInteractive,
-            // WHY: Cold checkout provisioning can exceed a per-run wait; use the machine-wide bound.
-            wait_horizon_unix_ms: cairn_fleet::purpose::default_wait_horizon_unix_ms(
-                &crate::config::settings::load_fleet(&orch.config_dir),
-            ),
-            waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
+    let request = ResidencyAcquireRequest {
+        dev_setup_memory_bytes: 0,
+        dev_home_actor: None,
+        explicit_executor_name: None,
+        holder,
+        owner_ref: None,
+        selector: None,
+        executor: None,
+        repository: RepositoryLocator::ColocatedPath {
+            project_id: params.project_id.clone(),
+            repository_id: params.project_id.clone(),
+            absolute_path: params.repository_path.to_string_lossy().into_owned(),
         },
-        fenced_spawn,
-    )
-    .await
-    .map_err(|refusal| refusal.diagnostic)?;
+        initial_base_commit: tip.clone(),
+        footprint: ResidencyFootprint {
+            memory_bytes: 256 * 1024 * 1024,
+            disk_growth_bytes: 1024 * 1024 * 1024,
+        },
+        death_policy: OwnerDeathPolicy {
+            heartbeat_timeout_ms: 30_000,
+            reclaim_grace_ms: 10_000,
+        },
+        priority: CellPriority::AgentInteractive,
+        // WHY: Cold checkout provisioning can exceed a per-run wait; use the machine-wide bound.
+        wait_horizon_unix_ms: cairn_fleet::purpose::default_wait_horizon_unix_ms(
+            &crate::config::settings::load_fleet(&orch.config_dir),
+        ),
+        waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
+    };
+    let fence = if startup_rerun {
+        acquire_for_startup_rerun(orch, &run_db, &params.run_id, request, fenced_spawn).await?
+    } else {
+        cairn_fleet::residency::acquire(orch, request, fenced_spawn)
+            .await
+            .map_err(|refusal| refusal.diagnostic)?
+    };
     // WHY: Reacquiring a lease preserves processes. Stop the old one before subscribing
     // so its exit cannot settle the replacement.
     if params.replace_existing {
         if let Err(error) = cairn_fleet::residency::stop(orch, &fence, &params.run_id).await {
             let _ = cairn_fleet::residency::release(orch, &fence).await;
-            return Err(error);
+            return Err(error.into());
         }
     }
     if let Err(error) = cairn_fleet::residency::refresh(orch, &fence, &tip).await {
         let _ = cairn_fleet::residency::release(orch, &fence).await;
-        return Err(error);
+        return Err(error.into());
     }
     let assets = workflow_runtime_assets(&params.package_path)?;
     let entry = params
@@ -293,7 +383,7 @@ pub async fn spawn_workflow_process(
         Ok(unfenced) => unfenced,
         Err(error) => {
             cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
-            return Err(error);
+            return Err(error.into());
         }
     };
     let sandbox_mode = if fenced && unfenced.is_none() {
@@ -313,9 +403,14 @@ pub async fn spawn_workflow_process(
         Ok(routed) => routed,
         Err(error) => {
             cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
-            return Err(format!("failed to start workflow process: {error}"));
+            return Err(format!("failed to start workflow process: {error}").into());
         }
     };
+    // WHY: Acquiring and refreshing can take minutes, long enough for a stop or a closed issue.
+    if let Err(ended) = start_still_wanted(&run_db, &params.run_id, startup_rerun).await {
+        cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
+        return Err(ended);
+    }
     let result = orch
         .fleet
         .operate_residency(
@@ -368,7 +463,7 @@ pub async fn spawn_workflow_process(
         .await;
     let ResidencyResult::State { cell } = result else {
         cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
-        return Err(format!("failed to start workflow process: {result:?}"));
+        return Err(format!("failed to start workflow process: {result:?}").into());
     };
     let Some(process_generation) = cell
         .occupancy
@@ -377,11 +472,20 @@ pub async fn spawn_workflow_process(
         .map(|p| p.generation)
     else {
         cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
-        return Err("workflow start returned no process generation".to_string());
+        return Err("workflow start returned no process generation"
+            .to_string()
+            .into());
     };
     orch.process_state
         .bind_workflow_lease(params.run_id.clone(), fence.clone());
-    drop(launch_claim);
+    // WHY: A stop settles the run before it looks for the lease. Read after binding, so a stop that
+    // found no lease is seen here and a later one finds the lease.
+    if let Err(ended) = start_still_wanted(&run_db, &params.run_id, startup_rerun).await {
+        cairn_fleet::residency::rollback(orch, &fence, &params.run_id).await;
+        orch.process_state.clear_workflow_lease(&params.run_id);
+        return Err(ended);
+    }
+    drop(launch_claim.take());
     let _ = transition_run_to_live(WORKFLOW_BACKEND_NAME, orch, &run_db, &params.run_id);
     let _ = crate::execution::jobs::start_turn(orch, &params.turn_id, &params.run_id);
     if let Some(machine) = &unfenced {
@@ -634,7 +738,7 @@ pub fn finalize_workflow_run(
     }
 }
 
-fn record_workflow_failure(
+pub(crate) fn record_workflow_failure(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,

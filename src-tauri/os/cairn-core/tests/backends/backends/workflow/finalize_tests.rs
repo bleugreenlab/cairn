@@ -13,17 +13,21 @@ async fn orchestrator() -> (Orchestrator, Arc<LocalDb>) {
             .await
             .unwrap(),
     );
+    (orchestrator_on(local.clone()), local)
+}
+
+fn orchestrator_on(local: Arc<LocalDb>) -> Orchestrator {
     let search =
         Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
     let orch = OrchestratorBuilder::new(
-        Arc::new(DbState::new(local.clone(), search)),
+        Arc::new(DbState::new(local, search)),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
         cairn_core::surface_testing::surface_ports(),
     )
     .build();
     orch.turn_end_tails.set_inline(true);
-    (orch, local)
+    orch
 }
 
 async fn seed_live_workflow(db: &LocalDb) {
@@ -52,6 +56,16 @@ async fn seed_live_workflow(db: &LocalDb) {
         )
         .await
         .unwrap();
+    let contract = serde_json::to_string(
+        &cairn_core::execution::delegation::resolve_delegated_output_contract(None).unwrap(),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET output_contract = ?1 WHERE id = 'j-wf'",
+        (contract.as_str(),),
+    )
+    .await
+    .unwrap();
 }
 
 fn exited(code: i32) -> ScriptExit {
@@ -157,12 +171,12 @@ async fn startup_leaves_a_failed_workflow_to_restart() {
     assert_eq!(run_state(&db).await.as_deref(), Some("crashed"));
     assert_eq!(record_count(&db).await, Some(1));
 
-    let _ = cairn_core::execution::jobs::restart_workflow(&orch, "j-wf").await;
-    assert_eq!(
-        run_state(&db).await.as_deref(),
-        Some("starting"),
-        "Restart still accepts it"
-    );
+    let refused = cairn_core::execution::jobs::restart_workflow(&orch, "j-wf")
+        .await
+        .unwrap_err();
+    assert!(refused.contains(NO_BRANCH), "{refused}");
+    assert_eq!(turns(&db).await, ["failed", "failed"], "Restart tried it");
+    assert_eq!(run_state(&db).await.as_deref(), Some("crashed"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -180,4 +194,208 @@ async fn startup_reruns_a_workflow_the_runner_took_down_with_it() {
 
     orch.redispatch_crashed_workflows().await;
     assert_eq!(run_state(&db).await.as_deref(), Some("starting"));
+    assert_eq!(turns(&db).await, ["interrupted", "pending"]);
+}
+
+// WHY: The fixture's project has no repository, so every start fails before a process exists.
+const NO_BRANCH: &str = "does not resolve to a committed head";
+
+async fn turns(db: &LocalDb) -> Vec<String> {
+    db.query_all(
+        "SELECT state FROM turns WHERE job_id = 'j-wf' ORDER BY sequence",
+        (),
+        |row| cairn_core_base::storage::RowExt::text(row, 0),
+    )
+    .await
+    .unwrap()
+}
+
+async fn job_state(db: &LocalDb) -> Option<String> {
+    text(
+        db,
+        "SELECT status || '/' || head_turn FROM jobs WHERE id = 'j-wf'",
+    )
+    .await
+}
+
+async fn start_cairn(db: &Arc<LocalDb>) -> Orchestrator {
+    let orch = orchestrator_on(db.clone());
+    let boot = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        cairn_core::runs::queries::reconcile_stale_runs(
+            &boot,
+            boot.services.emitter.as_ref(),
+            chrono::Utc::now().timestamp() + 1,
+            &cairn_core::internal::agent_process::orphan::RecordingProcessTable::default(),
+        )
+    })
+    .await
+    .unwrap();
+    orch.redispatch_crashed_workflows().await;
+    orch
+}
+
+// WHY: Finalization ends the run first and derives the job from it afterwards.
+async fn await_settled(db: &LocalDb) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while run_state(db).await.as_deref() == Some("starting")
+            || job_state(db).await.as_deref() != Some("failed/idle")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a start that failed ends its run and its job");
+}
+
+async fn cut_off_by_a_restart(db: &LocalDb) {
+    db.execute_script(
+        "UPDATE runs SET status = 'crashed', exit_reason = 'crash' WHERE id = 'wf-run';
+         UPDATE turns SET state = 'interrupted', end_reason = 'host_restart' WHERE id = 't-run';",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_hidden_behind_cancelled_turns_on_a_closed_issue_is_never_rerun() {
+    let (orch, db) = orchestrator().await;
+    seed_live_workflow(&db).await;
+    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", exited(1), None);
+    db.execute_script(
+        "UPDATE issues SET status = 'closed' WHERE id = 'i';
+         UPDATE jobs SET status = 'failed' WHERE id = 'j-wf';
+         INSERT INTO turns (id, session_id, job_id, sequence, state, end_reason, start_reason, created_at, updated_at)
+           VALUES ('t-old','sess','j-wf',2,'cancelled','orphaned_pending','initial',1,1),
+                  ('t-left','sess','j-wf',3,'pending',NULL,'initial',1,1);
+         UPDATE jobs SET current_turn_id = 't-left', head_turn = 'running' WHERE id = 'j-wf';",
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        start_cairn(&db).await;
+        assert_eq!(turns(&db).await, ["failed", "cancelled", "cancelled"]);
+        assert_eq!(run_state(&db).await.as_deref(), Some("crashed"));
+        assert_eq!(job_state(&db).await.as_deref(), Some("failed/idle"));
+    }
+    assert_eq!(record_count(&db).await, Some(1), "Restart can retry it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_reruns_only_work_that_is_still_live() {
+    for ended in [
+        "UPDATE issues SET status = 'closed' WHERE id = 'i'",
+        "UPDATE issues SET status = 'merged' WHERE id = 'i'",
+        "UPDATE jobs SET status = 'failed' WHERE id = 'j-wf'",
+        "UPDATE jobs SET status = 'cancelled' WHERE id = 'j-wf'",
+    ] {
+        let (orch, db) = orchestrator().await;
+        seed_live_workflow(&db).await;
+        cut_off_by_a_restart(&db).await;
+        db.execute(ended, ()).await.unwrap();
+        orch.redispatch_crashed_workflows().await;
+        assert_eq!(turns(&db).await, ["interrupted"], "{ended}");
+        assert_eq!(run_state(&db).await.as_deref(), Some("crashed"), "{ended}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rerun_that_cannot_start_fails_once_and_is_not_repeated() {
+    for (refusal, expected) in [
+        ("", NO_BRANCH),
+        (
+            "UPDATE workflow_run SET anchor_branch = NULL;",
+            "no logical branch",
+        ),
+    ] {
+        let (_orch, db) = orchestrator().await;
+        seed_live_workflow(&db).await;
+        cut_off_by_a_restart(&db).await;
+        db.execute_script(refusal).await.unwrap();
+
+        start_cairn(&db).await;
+        await_settled(&db).await;
+        assert_eq!(turns(&db).await, ["interrupted", "failed"]);
+        assert_eq!(run_state(&db).await.as_deref(), Some("crashed"));
+        assert_eq!(job_state(&db).await.as_deref(), Some("failed/idle"));
+        let reason = text(&db, "SELECT error_message FROM runs WHERE id = 'wf-run'")
+            .await
+            .unwrap();
+        assert!(reason.contains(expected), "{reason}");
+
+        start_cairn(&db).await;
+        assert_eq!(turns(&db).await, ["interrupted", "failed"]);
+        assert_eq!(record_count(&db).await, Some(1), "Restart can retry it");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_cairn_stopped_halfway_through_recording_is_finished_at_startup() {
+    for run in ["starting", "crashed"] {
+        let (_orch, db) = orchestrator().await;
+        seed_live_workflow(&db).await;
+        db.execute_script(format!(
+            "UPDATE turns SET state = 'failed' WHERE id = 't-run';
+             UPDATE runs SET status = '{run}' WHERE id = 'wf-run';"
+        ))
+        .await
+        .unwrap();
+
+        start_cairn(&db).await;
+        assert_eq!(turns(&db).await, ["failed"], "{run}: it is not run again");
+        assert_eq!(run_state(&db).await.as_deref(), Some("crashed"), "{run}");
+        assert_eq!(
+            text(
+                &db,
+                "SELECT j.status || '/' || e.status FROM jobs j JOIN executions e ON e.id = j.execution_id
+                  WHERE j.id = 'j-wf'",
+            )
+            .await
+            .as_deref(),
+            Some("failed/failed"),
+            "{run}"
+        );
+        assert_eq!(record_count(&db).await, Some(1), "Restart can retry it");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_failure_cut_off_by_cairn_is_rerun() {
+    use cairn_fleet::handle::ColocatedFleetExt as _;
+    let (orch, db) = orchestrator().await;
+    seed_live_workflow(&db).await;
+    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", exited(1), None);
+    assert_eq!(job_state(&db).await.as_deref(), Some("failed/idle"));
+
+    orch.fleet.begin_runner_shutdown();
+    let _ = cairn_core::execution::jobs::restart_workflow(&orch, "j-wf").await;
+    assert_eq!(job_state(&db).await.as_deref(), Some("running/running"));
+
+    start_cairn(&db).await;
+    assert_eq!(turns(&db).await.len(), 3, "the next start runs it again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_cut_off_by_cairn_stopping_is_left_for_the_next_start() {
+    use cairn_fleet::handle::ColocatedFleetExt as _;
+    for stop_recorded_first in [true, false] {
+        let (orch, db) = orchestrator().await;
+        seed_live_workflow(&db).await;
+        cut_off_by_a_restart(&db).await;
+        if stop_recorded_first {
+            orch.fleet.begin_runner_shutdown();
+        }
+        orch.redispatch_crashed_workflows().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        orch.fleet.begin_runner_shutdown();
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert_eq!(turns(&db).await, ["interrupted", "pending"]);
+        assert_eq!(run_state(&db).await.as_deref(), Some("starting"));
+
+        start_cairn(&db).await;
+        let after = turns(&db).await;
+        assert_eq!(after.len(), 3, "the next start runs it again: {after:?}");
+        assert_eq!(after[1], "cancelled");
+    }
 }

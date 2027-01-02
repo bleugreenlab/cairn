@@ -711,3 +711,315 @@ async fn a_workflow_restarts_unfenced_only_where_its_environment_is_on_a_listed_
     assert!(notes.is_empty());
     assert_eq!(marked, None);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Machine {
+    Attached,
+    ReturnsAfterStartup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Interruption {
+    None,
+    ClosedBeforeStartup,
+    ClosedWhileAway,
+    UnreadableWhileAway,
+    ClosedDuring(&'static str),
+    StoppedDuring(&'static str),
+}
+
+const CLOSE_ISSUE: &str = "UPDATE issues SET status = 'closed' WHERE id = 'i'";
+
+async fn startup_rerun_on(
+    machine: Machine,
+    interruption: Interruption,
+) -> (Vec<&'static str>, Option<String>) {
+    use cairn_fleet::handle::CoreFleetExt as _;
+    use std::time::Duration;
+
+    let run_id = "workflow-rerun";
+    let db = cairn_core_base::storage::migrated_test_db("workflow_startup_rerun.db").await;
+    let orch = test_orchestrator(db);
+    let checkout = tempdir().unwrap();
+    seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
+    let package = tempdir().unwrap();
+    std::fs::write(package.path().join("package.json"), "{}").unwrap();
+    let script = package.path().join("main.ts");
+    std::fs::write(&script, "export {};").unwrap();
+    orch.db
+        .local
+        .execute_script(format!(
+            "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j';
+             INSERT INTO runs(id, project_id, job_id, status, exit_reason, created_at, updated_at)
+               VALUES('{run_id}','p','j','crashed','crash',1,1);
+             INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+               VALUES('rerun-session','j','open',1,1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, end_reason, created_at, updated_at)
+               VALUES('cut-turn','rerun-session','{run_id}','j',1,'interrupted','host_restart',1,1);
+             INSERT INTO workflow_run(run_id, job_id, session_id, workflow_id, project_id, anchor_branch,
+                                      branch_mode, package_path, script_path, args_json, output_name, created_at)
+               VALUES('{run_id}','j','rerun-session','rerun','p','main','inherit','{}','{}','{{}}','return',1);
+             UPDATE issues SET status = '{}' WHERE id = 'i';",
+            package.path().display(),
+            script.display(),
+            if interruption == Interruption::ClosedBeforeStartup {
+                "closed"
+            } else {
+                "active"
+            },
+        ))
+        .await
+        .unwrap();
+    let tip = cairn_fleet::residency::resolve_logical_commit(&orch, checkout.path(), "main")
+        .await
+        .unwrap();
+    let fence = ResidencyFence {
+        holder: ResidencyHolder::Workflow {
+            run_id: run_id.into(),
+        },
+        incarnation_id: "surviving-incarnation".into(),
+        cell_epoch: 7,
+    };
+    let mut cell = test_terminal_slot(&fence);
+    cell.last_sealed_commit = Some(tip.clone());
+    let residency = cell.residency.as_mut().unwrap();
+    residency.repository = RepositoryLocator::ColocatedPath {
+        project_id: "p".into(),
+        repository_id: "p".into(),
+        absolute_path: checkout.path().to_string_lossy().into_owned(),
+    };
+    residency.current_base_commit = tip;
+    let mut process = cell.occupancy.processes.remove("main").unwrap();
+    process.kind = ResidentProcessKind::WorkflowRuntime {
+        workflow: "rerun".into(),
+    };
+    orch.fleet
+        .reserve_pending_residency_route(cairn_fleet::residency_store::ResidencyRoute {
+            holder: fence.holder.clone(),
+            repository: cell.residency.as_ref().unwrap().repository.clone(),
+            executor_id: "pi".into(),
+            pending: true,
+        })
+        .unwrap();
+
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let attach = || {
+        let pool = orch.fleet.clone();
+        let mut receiver = pool.attach_reported_remote_on_os_for_test("pi", "p", "linux");
+        let generation = pool.link_generation("pi").unwrap();
+        assert!(pool.set_executor_snapshot(
+            "pi",
+            generation,
+            FleetSnapshot {
+                cells: vec![cell.clone()],
+                ..Default::default()
+            },
+            ExecutorSubstrateReport::default(),
+        ));
+        let (logged, mut cell, process, fence) = (
+            operations.clone(),
+            cell.clone(),
+            process.clone(),
+            fence.clone(),
+        );
+        let orch = orch.clone();
+        cairn_common::task::spawn(async move {
+            while let Some(message) = receiver.recv().await {
+                let ExecutorMessage::ResidencyRequest {
+                    correlation_id,
+                    operation,
+                    ..
+                } = message
+                else {
+                    continue;
+                };
+                let mut released = None;
+                let name = match operation {
+                    ResidencyOperation::Acquire { .. } => "Acquire",
+                    ResidencyOperation::StopProcess { .. } => "StopProcess",
+                    ResidencyOperation::RefreshCheckout { .. } => "RefreshCheckout",
+                    ResidencyOperation::StartProcess { .. } => {
+                        cell.occupancy
+                            .processes
+                            .insert("workflow-rerun".into(), process.clone());
+                        "StartProcess"
+                    }
+                    ResidencyOperation::Release { .. } => {
+                        released = Some(ResidencyResult::Released {
+                            holder: fence.holder.clone(),
+                            cell_epoch: fence.cell_epoch,
+                        });
+                        "Release"
+                    }
+                    _ => continue,
+                };
+                logged.lock().unwrap().push(name);
+                if interruption == Interruption::ClosedDuring(name) {
+                    orch.db.local.execute(CLOSE_ISSUE, ()).await.unwrap();
+                } else if interruption == Interruption::StoppedDuring(name) {
+                    let _ =
+                        cairn_core::internal::orchestrator::lifecycle::stop_workflow(&orch, "j")
+                            .await;
+                }
+                pool.handle_executor_message(
+                    "pi",
+                    generation,
+                    ExecutorMessage::ResidencyResponse {
+                        correlation_id,
+                        result: released
+                            .unwrap_or_else(|| ResidencyResult::State { cell: cell.clone() }),
+                    },
+                );
+            }
+        })
+    };
+    let run_status = || async {
+        orch.db
+            .local
+            .query_text("SELECT status FROM runs WHERE id = ?1", (run_id,))
+            .await
+            .unwrap()
+    };
+
+    let early = (machine == Machine::Attached).then(attach);
+    tokio::time::timeout(Duration::from_secs(2), orch.redispatch_crashed_workflows())
+        .await
+        .expect("startup does not wait for the machine");
+    let late = if machine == Machine::ReturnsAfterStartup {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(run_status().await.as_deref(), Some("starting"));
+        let job_status = |status: &'static str| {
+            orch.db
+                .local
+                .execute("UPDATE jobs SET status = ?1 WHERE id = 'j'", (status,))
+        };
+        match interruption {
+            Interruption::ClosedWhileAway => {
+                orch.db.local.execute(CLOSE_ISSUE, ()).await.unwrap();
+            }
+            Interruption::UnreadableWhileAway => {
+                job_status("not a status").await.unwrap();
+            }
+            _ => {}
+        }
+        let executor = attach();
+        if interruption == Interruption::UnreadableWhileAway {
+            orch.db
+                .local
+                .execute(
+                    "UPDATE runs SET started_at = 1, start_mode = 'resume' WHERE id = ?1",
+                    (run_id,),
+                )
+                .await
+                .unwrap();
+            // WHY: Longer than the two-second pause between tries, so a reap lands inside one.
+            for _ in 0..50 {
+                let reaper = orch.clone();
+                let reaped = tokio::task::spawn_blocking(move || {
+                    cairn_core::runs::reap::reap_stale_runs(&reaper)
+                })
+                .await
+                .unwrap();
+                assert_eq!(reaped, 0, "the attempt still owns its run");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(run_status().await.as_deref(), Some("starting"));
+            assert!(operations.lock().unwrap().is_empty());
+            job_status("running").await.unwrap();
+        }
+        Some(executor)
+    } else {
+        None
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while orch
+            .db
+            .local
+            .query_text(
+                "SELECT state FROM turns WHERE job_id = 'j' ORDER BY sequence DESC LIMIT 1",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref()
+            == Some("pending")
+            || run_status().await.as_deref() == Some("starting")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let status = run_status().await;
+    assert_eq!(
+        orch.process_state.has_process(run_id),
+        Some(status.as_deref() == Some("live")),
+        "{interruption:?}"
+    );
+    assert!(
+        !orch.process_state.take_workflow_stop_requested(run_id),
+        "a settled stop is not left to claim a later failure"
+    );
+    for executor in [early, late].into_iter().flatten() {
+        executor.abort();
+    }
+    let operations = operations.lock().unwrap().clone();
+    (operations, status)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn startup_starts_an_interrupted_workflow_and_waits_for_its_machine_to_return() {
+    for (machine, interruption) in [
+        (Machine::Attached, Interruption::None),
+        (Machine::ReturnsAfterStartup, Interruption::None),
+        (
+            Machine::ReturnsAfterStartup,
+            Interruption::UnreadableWhileAway,
+        ),
+    ] {
+        let (operations, status) = startup_rerun_on(machine, interruption).await;
+        assert_eq!(
+            operations,
+            ["Acquire", "StopProcess", "RefreshCheckout", "StartProcess"],
+            "{machine:?} {interruption:?}"
+        );
+        assert_eq!(
+            status.as_deref(),
+            Some("live"),
+            "{machine:?} {interruption:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_start_that_loses_to_a_closed_issue_or_a_stop_leaves_no_process() {
+    for at in ["RefreshCheckout", "StartProcess"] {
+        for (interruption, ended) in [
+            (Interruption::ClosedDuring(at), "crashed"),
+            (Interruption::StoppedDuring(at), "exited"),
+        ] {
+            let (operations, status) = startup_rerun_on(Machine::Attached, interruption).await;
+            let mut expected = vec!["Acquire", "StopProcess", "RefreshCheckout"];
+            if at == "StartProcess" {
+                expected.push("StartProcess");
+            }
+            expected.extend(["StopProcess", "Release"]);
+            assert_eq!(operations, expected, "{interruption:?}");
+            assert_eq!(status.as_deref(), Some(ended), "{interruption:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn startup_never_starts_a_workflow_whose_issue_closed_before_or_during_the_wait() {
+    for (machine, interruption) in [
+        (Machine::Attached, Interruption::ClosedBeforeStartup),
+        (Machine::ReturnsAfterStartup, Interruption::ClosedWhileAway),
+    ] {
+        let (operations, status) = startup_rerun_on(machine, interruption).await;
+        assert!(operations.is_empty(), "{machine:?}: {operations:?}");
+        assert_eq!(status.as_deref(), Some("crashed"), "{machine:?}");
+    }
+}
