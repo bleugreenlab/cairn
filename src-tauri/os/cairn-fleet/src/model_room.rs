@@ -153,8 +153,23 @@ pub fn resident_room(
     }
 }
 
+// WHY: A reserving model waits for owed memory before it starts, so bound work cannot crowd it,
+// and holding that work could deadlock with the live process that binds it. A starting model is
+// already taking its memory, and its load ends.
+pub fn residents_beside_a_start(residents: &[MachineModelResident]) -> Vec<MachineModelResident> {
+    if !residents.iter().any(|r| r.unified && r.phase == "starting") {
+        return Vec::new();
+    }
+    residents
+        .iter()
+        .filter(|r| r.phase == "starting" || r.phase == "healthy")
+        .cloned()
+        .collect()
+}
+
 pub fn resident_misfit(
     available_bytes: u64,
+    owed_bytes: u64,
     demand_bytes: u64,
     residents: &[MachineModelResident],
     gpu_allocated: Option<u64>,
@@ -163,7 +178,12 @@ pub fn resident_misfit(
     if room == ResidentRoom::default() {
         return None;
     }
-    let effective = available_bytes.saturating_sub(room.unmet_bytes);
+    // WHY: Interactive work is exempt from owed memory, so owed counts only against the room a
+    // loading model has still to take.
+    let owed_beside_load = if room.unmet_bytes > 0 { owed_bytes } else { 0 };
+    let effective = available_bytes
+        .saturating_sub(room.unmet_bytes)
+        .saturating_sub(owed_beside_load);
     let relieved = available_bytes.saturating_add(room.held_bytes);
     if demand_bytes <= effective || demand_bytes > relieved {
         return None;
@@ -2159,5 +2179,61 @@ mod placement_tests {
             ..model_resident("reserving", 20)
         }];
         assert_eq!(model_room_rejection(&sp1, Some(&learned), false), None);
+    }
+
+    #[test]
+    fn owed_memory_and_a_loading_model_share_one_free_reading() {
+        let (_, mut studio) = fleet_entry("bginf-studio", "macos", 0, &[]);
+        measured(&mut studio, 0.1, 110 << 30, 500 << 30);
+        let learned = |gib| demand(gib, ResourceReservationSource::Learned);
+        let refused = |owed_gib: u64, phase: &str, gib| {
+            let mut entry = studio.clone();
+            std::sync::Arc::make_mut(&mut entry.health)
+                .admission
+                .owed_memory_bytes = Some(owed_gib << 30);
+            entry.model_residents = vec![model_resident(phase, 50)];
+            model_room_rejection(&entry, Some(&learned(gib)), false).is_some()
+        };
+        assert!(!refused(0, "reserving", 30), "60 GiB is left by the model");
+        assert!(!refused(40, "healthy", 30), "70 GiB is left by owed work");
+        assert!(refused(40, "reserving", 30), "20 GiB is left by both");
+        assert!(!refused(40, "reserving", 20));
+        assert!(
+            refused(100, "reserving", 30),
+            "owing more never turns the refusal into an admission"
+        );
+        assert!(
+            !refused(100, "healthy", 30),
+            "owed memory alone is the announced room's to judge"
+        );
+    }
+
+    #[test]
+    fn bound_work_waits_only_for_a_model_that_is_starting() {
+        let (_, mut studio) = fleet_entry("bginf-studio", "macos", 0, &[]);
+        measured(&mut studio, 0.1, 110 << 30, 500 << 30);
+        let learned = demand(20, ResourceReservationSource::Learned);
+        for (phase, refused) in [
+            ("reserving", false),
+            ("starting", true),
+            ("healthy", false),
+            ("failed", false),
+        ] {
+            studio.model_residents = vec![model_resident(phase, 100)];
+            assert_eq!(
+                model_room_rejection(&studio, Some(&learned), true).is_some(),
+                refused,
+                "{phase}"
+            );
+        }
+        studio.model_residents = vec![
+            model_resident("reserving", 80),
+            model_resident("starting", 20),
+        ];
+        assert_eq!(
+            model_room_rejection(&studio, Some(&learned), true),
+            None,
+            "only the starting model's 20 GiB counts against bound work"
+        );
     }
 }

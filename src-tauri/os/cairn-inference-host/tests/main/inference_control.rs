@@ -326,7 +326,7 @@ fn load_peak_is_reserved_until_healthy() {
             }
         );
         assert_eq!(
-            resident_misfit(10 << 30, 4 << 30, &residents, Some(settled_bytes)).is_some(),
+            resident_misfit(10 << 30, 0, 4 << 30, &residents, Some(settled_bytes)).is_some(),
             !healthy
         );
     }

@@ -162,6 +162,7 @@ pub(crate) async fn drive(
     now: Ms,
     workspace_fence: &BTreeSet<String>,
     withheld: &BTreeMap<DeploymentId, String>,
+    mut residents: HashMap<String, Vec<MachineModelResident>>,
 ) {
     let heads = host.heads();
     let mut held_back: BTreeMap<String, u64> = BTreeMap::new();
@@ -289,6 +290,14 @@ pub(crate) async fn drive(
         let acted = match on {
             None => {
                 hold_back(&mut held_back, id, false);
+                // WHY: The launch waits on its workers before the pass reads phases again, and
+                // bound work is exempt from a model placement still sees as reserving.
+                for published in residents.values_mut().flatten() {
+                    if published.deployment == id.as_str() {
+                        published.phase = "starting".into();
+                    }
+                }
+                host.publish(residents.clone());
                 host.inference().launch(db, heads, id, now).await
             }
             Some(on) => host.inference().note_waiting(db, id, on, now).await,
@@ -442,13 +451,8 @@ pub(crate) async fn pass_locked(
             (id.clone(), per_machine.unwrap_or_default())
         })
         .collect();
-    host.publish(machine_residents(
-        &inventory,
-        &plan,
-        &phases,
-        &footprints,
-        &pins,
-    ));
+    let residents = machine_residents(&inventory, &plan, &phases, &footprints, &pins);
+    host.publish(residents.clone());
     let readings = heads.readings();
     drive(
         db,
@@ -461,6 +465,7 @@ pub(crate) async fn pass_locked(
         now,
         &book.workspace_fence,
         &plan.withheld,
+        residents,
     )
     .await;
     let phases = deployment_phases(db).await?;

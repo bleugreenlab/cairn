@@ -445,7 +445,7 @@ mod tests {
         let held = model_held_bytes(&unread, &residents);
         assert_eq!(held, None);
         assert_eq!(resident_room(&residents, held).unmet_bytes, 40 * GIB);
-        assert!(resident_misfit(30 * GIB, 8 * GIB, &residents, held).is_some());
+        assert!(resident_misfit(30 * GIB, 0, 8 * GIB, &residents, held).is_some());
     }
 
     fn resident(phase: &str, held_gib: Option<u64>, unified: bool) -> MachineModelResident {
@@ -478,7 +478,7 @@ mod tests {
             phase,
             held_bytes,
             ..
-        }) = resident_misfit(110 * GIB, 20 * GIB, &loading, Some(0))
+        }) = resident_misfit(110 * GIB, 0, 20 * GIB, &loading, Some(0))
         else {
             panic!("the loading model is the reason");
         };
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(phase, "reserving");
         assert_eq!(held_bytes, 100 * GIB);
         assert_eq!(
-            resident_misfit(110 * GIB, 8 * GIB, &loading, Some(0)),
+            resident_misfit(110 * GIB, 0, 8 * GIB, &loading, Some(0)),
             None,
             "what the model leaves is still room"
         );
@@ -500,7 +500,7 @@ mod tests {
     fn a_healthy_resident_with_room_admits_a_batch_beside_it() {
         let healthy = [resident("healthy", Some(100), true)];
         assert_eq!(
-            resident_misfit(20 * GIB, 16 * GIB, &healthy, Some(100 * GIB)),
+            resident_misfit(20 * GIB, 0, 16 * GIB, &healthy, Some(100 * GIB)),
             None
         );
         assert_eq!(
@@ -509,12 +509,12 @@ mod tests {
             "its memory is already out of the measured free memory, read or not"
         );
         assert_eq!(
-            resident_misfit(20 * GIB, 16 * GIB, &healthy, None),
+            resident_misfit(20 * GIB, 0, 16 * GIB, &healthy, None),
             None,
             "an unread GPU never counts a healthy model twice"
         );
         assert!(matches!(
-            resident_misfit(20 * GIB, 64 * GIB, &healthy, Some(100 * GIB)),
+            resident_misfit(20 * GIB, 0, 64 * GIB, &healthy, Some(100 * GIB)),
             Some(PlacementRejectionReason::ModelResident { .. })
         ));
     }
@@ -523,7 +523,7 @@ mod tests {
     fn a_misfit_evicting_would_not_relieve_is_not_the_resident_s() {
         let healthy = [resident("healthy", Some(100), true)];
         assert_eq!(
-            resident_misfit(20 * GIB, 200 * GIB, &healthy, Some(100 * GIB)),
+            resident_misfit(20 * GIB, 0, 200 * GIB, &healthy, Some(100 * GIB)),
             None,
             "120 GiB would not hold it either: an ordinary memory misfit"
         );
@@ -543,6 +543,7 @@ mod tests {
         assert_eq!(
             resident_misfit(
                 20 * GIB,
+                0,
                 24 * GIB,
                 std::slice::from_ref(&pinned),
                 Some(101 * GIB)
@@ -557,14 +558,14 @@ mod tests {
         let both = [pinned.clone(), idle];
         assert_eq!(resident_room(&both, Some(117 * GIB)).held_bytes, 16 * GIB);
         let Some(PlacementRejectionReason::ModelResident { model, pinned, .. }) =
-            resident_misfit(20 * GIB, 30 * GIB, &both, Some(117 * GIB))
+            resident_misfit(20 * GIB, 0, 30 * GIB, &both, Some(117 * GIB))
         else {
             panic!("evicting the idle model makes room");
         };
         assert_eq!(model, "Qwen/Qwen3-Embedding-8B");
         assert!(!pinned);
         assert_eq!(
-            resident_misfit(20 * GIB, 40 * GIB, &both, Some(117 * GIB)),
+            resident_misfit(20 * GIB, 0, 40 * GIB, &both, Some(117 * GIB)),
             None,
             "36 GiB would not hold it: the pinned model's memory is no relief"
         );
@@ -613,7 +614,7 @@ mod tests {
     fn a_discrete_vram_resident_never_refuses_a_batch() {
         let vram = [resident("reserving", Some(20), false)];
         assert_eq!(resident_room(&vram, Some(0)), ResidentRoom::default());
-        assert_eq!(resident_misfit(8 * GIB, 6 * GIB, &vram, Some(0)), None);
+        assert_eq!(resident_misfit(8 * GIB, 0, 6 * GIB, &vram, Some(0)), None);
     }
 
     #[test]
@@ -629,7 +630,7 @@ mod tests {
         assert!(demand_unmeasured);
         let healthy = [resident("healthy", None, true)];
         assert_eq!(
-            resident_misfit(20 * GIB, 8 * GIB, &healthy, Some(90 * GIB)),
+            resident_misfit(20 * GIB, 0, 8 * GIB, &healthy, Some(90 * GIB)),
             None
         );
         assert_eq!(unmeasured_misfit(&healthy, Some(90 * GIB)), None);

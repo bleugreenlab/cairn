@@ -17,6 +17,24 @@ use cairn_common::executor_protocol::{ExecutorMessage, PlacementRejectionReason}
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn room_refusal(
+    machine: &ExecutorConnectionState,
+    pending: &Pending,
+    executor_id: &str,
+    now_unix_ms: u64,
+) -> Option<PlacementRejectionReason> {
+    let request = &pending.request;
+    let bound_here = crate::connection::bound_to(request, executor_id);
+    let demand = pending
+        .resolved
+        .get(executor_id)
+        .map_or(&request.resource_reservation, |resolved| {
+            &resolved.reservation
+        });
+    crate::connection::capacity_rejection(machine, demand, now_unix_ms, bound_here)
+        .or_else(|| model_room_rejection(machine, Some(demand), bound_here))
+}
+
 fn admit_pair(
     (connections, groups): (
         &HashMap<String, ExecutorConnectionState>,
@@ -60,20 +78,11 @@ fn admit_pair(
         refused_on.push(executor_id.to_string());
         return false;
     }
-    let pinned_here = pending.request.pinned_executor_id.as_deref() == Some(executor_id);
-    let demand = pending
-        .resolved
-        .get(executor_id)
-        .map_or(&pending.request.resource_reservation, |resolved| {
-            &resolved.reservation
-        });
     if peer_protocol_rejection(machine.peer_protocol, scope).is_some() {
         refused_on.push(executor_id.to_string());
         return false;
     }
-    match crate::connection::capacity_rejection(machine, demand, now_unix_ms)
-        .or_else(|| model_room_rejection(machine, Some(demand), pinned_here))
-    {
+    match room_refusal(machine, pending, executor_id, now_unix_ms) {
         None => true,
         Some(reason) => {
             if matches!(
@@ -369,6 +378,9 @@ fn home_shortfall(
             return HomeShortfall::Unavailable(format!("{name}: {}", reason.describe()));
         }
         None => {}
+    }
+    if let Some(reason) = room_refusal(machine, pending, home, now) {
+        return HomeShortfall::Unavailable(format!("{name}: {}", reason.describe()));
     }
     let deferred = pending
         .resolved
@@ -680,8 +692,10 @@ impl<H> FleetRuntime<H> {
                 room.slots.width = room.slots.width.min(slots.width);
             }
             if reserved.memory_bytes > 0 {
-                let remaining = crate::connection::capacity_memory_room(machine)
-                    .map_or(0, |(_, _, _, remaining)| remaining);
+                // WHY: One room serves every entry, so it leaves out the growth bound work is
+                // exempt from; admission holds the rest to it.
+                let remaining =
+                    crate::connection::capacity_memory_room_for_bound_work(machine).unwrap_or(0);
                 let budget =
                     room.memory_budget
                         .get_or_insert(cairn_common::executor_protocol::Allowance {
@@ -782,17 +796,16 @@ impl<H> FleetRuntime<H> {
                     return None;
                 }
                 let pending = placing.pending.get(id)?;
-                let home_ready = connections
-                    .get(home)
-                    .is_some_and(|machine| !machine.sender.is_closed())
-                    && placing
-                        .return_candidates
-                        .get(id)
-                        .is_some_and(|(priced_at, candidate)| {
-                            epoch(connections, &placing.facts, home) == Some(*priced_at)
-                                && !candidate.key.deferred
-                                && placing.core.can_take_room(id, home, candidate, now)
-                        });
+                let home_ready = connections.get(home).is_some_and(|machine| {
+                    !machine.sender.is_closed()
+                        && room_refusal(machine, pending, home, now).is_none()
+                }) && placing.return_candidates.get(id).is_some_and(
+                    |(priced_at, candidate)| {
+                        epoch(connections, &placing.facts, home) == Some(*priced_at)
+                            && !candidate.key.deferred
+                            && placing.core.can_take_room(id, home, candidate, now)
+                    },
+                );
                 if home_ready
                     && !candidates.iter().any(|(peer, candidate)| {
                         connections
@@ -2605,22 +2618,9 @@ pub fn account_rows<H>(
                                 }
                                 _ => {
                                     let held_off = core.held_off_by(entry_id, executor_id, now);
-                                    let demand = pending.resolved.get(executor_id).map_or(
-                                        &pending.request.resource_reservation,
-                                        |resolved| &resolved.reservation,
-                                    );
-                                    let pinned_here = pending.request.pinned_executor_id.as_deref()
-                                        == Some(executor_id.as_str());
                                     match (
                                         held_off,
-                                        crate::connection::capacity_rejection(machine, demand, now)
-                                            .or_else(|| {
-                                                model_room_rejection(
-                                                    machine,
-                                                    Some(demand),
-                                                    pinned_here,
-                                                )
-                                            }),
+                                        room_refusal(machine, pending, executor_id, now),
                                     ) {
                                         (Some(better), _) => CheckCandidateStatus::WaitsFor {
                                             executor_name: name_of(better),
@@ -3412,7 +3412,8 @@ impl<H> FleetRuntime<H> {
             ) {
                 Ok(()) => true,
                 Err(error) => {
-                    if !error.blockers.is_empty()
+                    if error.no_room
+                        || !error.blockers.is_empty()
                         || matches!(
                             &error.reason,
                             PlacementRejectionReason::NotPublishEligible { .. }
@@ -4037,6 +4038,9 @@ impl<H> FleetRuntime<H> {
                         now,
                     })
                     .await;
+                if let Some(resolved) = home_figures.resolved.remove(home) {
+                    figured.resolved.insert(home.clone(), resolved);
+                }
                 figured.return_candidate = home_figures
                     .candidates
                     .remove(home)

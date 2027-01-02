@@ -702,25 +702,69 @@ impl SurveyMachine for ExecutorConnectionState {
     }
 }
 
+pub fn bound_to(request: &cairn_common::executor_protocol::CellRequest, executor_id: &str) -> bool {
+    request.pinned_executor_id.as_deref() == Some(executor_id)
+        && !cairn_common::executor_protocol::PinBasis::is_warmth(request.pin_basis.as_ref())
+}
+
 pub fn model_room_rejection(
     entry: &ExecutorConnectionState,
     demand: Option<&ResourceReservation>,
-    pinned_here: bool,
+    bound_here: bool,
 ) -> Option<PlacementRejectionReason> {
-    if pinned_here || entry.model_residents.is_empty() {
+    model_room_rejection_for_claim(entry, demand, bound_here, None)
+}
+
+fn posted_claim<'a>(
+    entry: &'a ExecutorConnectionState,
+    claim: &cairn_common::executor_protocol::CellRequest,
+) -> Option<&'a cairn_common::executor_protocol::OwingWork> {
+    entry.health.admission.owing.iter().find(|row| {
+        matches!(
+            &row.subject,
+            cairn_common::executor_protocol::LiveUsageSubject::Command {
+                request_id,
+                attempt_id,
+            } if *request_id == claim.request_id && *attempt_id == claim.attempt_id
+        )
+    })
+}
+
+pub(crate) fn model_room_rejection_for_claim(
+    entry: &ExecutorConnectionState,
+    demand: Option<&ResourceReservation>,
+    bound_here: bool,
+    claim: Option<&cairn_common::executor_protocol::CellRequest>,
+) -> Option<PlacementRejectionReason> {
+    let beside_start;
+    let residents = if bound_here {
+        beside_start = crate::model_room::residents_beside_a_start(&entry.model_residents);
+        &beside_start
+    } else {
+        &entry.model_residents
+    };
+    if residents.is_empty() {
         return None;
     }
-    let gpu_allocated =
-        crate::model_room::model_held_bytes(&entry.health.host, &entry.model_residents);
+    let gpu_allocated = crate::model_room::model_held_bytes(&entry.health.host, residents);
     let Some(demand) = demand
         .filter(|demand| demand.source != ResourceReservationSource::Unmeasured)
         .map(|demand| demand.memory_bytes)
         .filter(|bytes| *bytes > 0)
     else {
-        return crate::model_room::unmeasured_misfit(&entry.model_residents, gpu_allocated);
+        return crate::model_room::unmeasured_misfit(residents, gpu_allocated);
     };
     let available = entry.health.machine.memory.value()?.available_bytes;
-    crate::model_room::resident_misfit(available, demand, &entry.model_residents, gpu_allocated)
+    let own_owed = claim
+        .and_then(|claim| posted_claim(entry, claim))
+        .map_or(0, |row| row.owed_bytes());
+    let owed = entry
+        .health
+        .admission
+        .owed_memory_bytes
+        .unwrap_or(0)
+        .saturating_sub(own_owed);
+    crate::model_room::resident_misfit(available, owed, demand, residents, gpu_allocated)
 }
 
 pub fn entry_refuses(entry: &ExecutorConnectionState, resident: bool) -> bool {
@@ -949,30 +993,59 @@ pub fn idle_fallback(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelGrowth {
+    Ignored,
+    Started,
+    All,
+}
+
 pub fn capacity_memory_room(entry: &ExecutorConnectionState) -> Option<(u64, u64, u64, u64)> {
-    capacity_memory_room_excluding(entry, 0, true)
+    capacity_memory_room_excluding(entry, 0, ModelGrowth::All)
+}
+
+pub fn capacity_memory_room_for_bound_work(entry: &ExecutorConnectionState) -> Option<u64> {
+    capacity_memory_room_excluding(entry, 0, ModelGrowth::Started)
+        .map(|(_, _, _, remaining)| remaining)
 }
 
 pub fn capacity_memory_room_for_inference(entry: &ExecutorConnectionState) -> Option<u64> {
-    capacity_memory_room_excluding(entry, 0, false).map(|(_, _, _, remaining)| remaining)
+    capacity_memory_room_excluding(entry, 0, ModelGrowth::Ignored)
+        .map(|(_, _, _, remaining)| remaining)
 }
 
 fn capacity_memory_room_excluding(
     entry: &ExecutorConnectionState,
     claim_owed_bytes: u64,
-    reserve_model_growth: bool,
+    growth: ModelGrowth,
 ) -> Option<(u64, u64, u64, u64)> {
     use cairn_common::executor_protocol::ADMISSION_MEMORY_FLOOR_BYTES as FLOOR;
 
     let memory = entry.health.machine.memory.value()?;
     let ceiling = capacity_memory_ceiling(entry, entry.capacity_reservation.memory_bytes)?;
-    let (occupied, model_owed) = capacity_memory_usage(entry, memory.used_bytes());
+    let started: Vec<_>;
+    let models = if growth == ModelGrowth::Started {
+        started = entry
+            .model_residents
+            .iter()
+            .filter(|model| model.phase != "reserving")
+            .cloned()
+            .collect();
+        &started
+    } else {
+        &entry.model_residents
+    };
+    let (occupied, model_owed) = capacity_memory_usage(entry, models, memory.used_bytes());
     let owed = entry
         .health
         .admission
         .owed_memory_bytes?
         .saturating_sub(claim_owed_bytes)
-        .saturating_add(if reserve_model_growth { model_owed } else { 0 });
+        .saturating_add(if growth == ModelGrowth::Ignored {
+            0
+        } else {
+            model_owed
+        });
     let remaining = memory
         .available_bytes
         .saturating_sub(FLOOR)
@@ -1014,7 +1087,8 @@ pub fn capacity_memory_drain_blocker(entry: &ExecutorConnectionState) -> Option<
     ) else {
         return Some("waiting for host memory and outstanding growth measurements".into());
     };
-    let (occupied, model_owed) = capacity_memory_usage(entry, memory.used_bytes());
+    let (occupied, model_owed) =
+        capacity_memory_usage(entry, &entry.model_residents, memory.used_bytes());
     let owed = owed.saturating_add(model_owed);
     let available = memory.available_bytes.saturating_sub(FLOOR);
     if memory.available_bytes >= FLOOR
@@ -1028,10 +1102,13 @@ pub fn capacity_memory_drain_blocker(entry: &ExecutorConnectionState) -> Option<
     ))
 }
 
-fn capacity_memory_usage(entry: &ExecutorConnectionState, host_used: u64) -> (u64, u64) {
-    let models = &entry.model_residents;
+fn capacity_memory_usage(
+    entry: &ExecutorConnectionState,
+    models: &[cairn_common::executor_protocol::MachineModelResident],
+    host_used: u64,
+) -> (u64, u64) {
     let host = &entry.health.host;
-    if let Some(usage) = measured_capacity_usage(entry) {
+    if let Some(usage) = measured_capacity_usage(entry, models) {
         return usage;
     }
     (
@@ -1041,7 +1118,10 @@ fn capacity_memory_usage(entry: &ExecutorConnectionState, host_used: u64) -> (u6
     )
 }
 
-fn measured_capacity_usage(entry: &ExecutorConnectionState) -> Option<(u64, u64)> {
+fn measured_capacity_usage(
+    entry: &ExecutorConnectionState,
+    models: &[cairn_common::executor_protocol::MachineModelResident],
+) -> Option<(u64, u64)> {
     use cairn_common::executor_protocol::MACHINE_READING_STALE_AFTER_MS;
 
     let host = &entry.health.host;
@@ -1051,7 +1131,7 @@ fn measured_capacity_usage(entry: &ExecutorConnectionState) -> Option<(u64, u64)
     let mut occupied = *unit.value().filter(|_| fresh(unit.measured_at_unix_ms))?;
     let mut owed = 0_u64;
     let mut seen = HashSet::new();
-    for model in entry.model_residents.iter().filter(|model| model.unified) {
+    for model in models.iter().filter(|model| model.unified) {
         if model.phase == "reserving" {
             owed = owed.saturating_add(model.held_bytes?);
             continue;
@@ -1156,14 +1236,16 @@ pub fn capacity_rejection(
     entry: &ExecutorConnectionState,
     demand: &ResourceReservation,
     now: u64,
+    bound_here: bool,
 ) -> Option<PlacementRejectionReason> {
-    capacity_rejection_for_claim(entry, demand, now, None)
+    capacity_rejection_for_claim(entry, demand, now, bound_here, None)
 }
 
 pub(crate) fn capacity_rejection_for_claim(
     entry: &ExecutorConnectionState,
     demand: &ResourceReservation,
     now: u64,
+    bound_here: bool,
     claim: Option<&cairn_common::executor_protocol::CellRequest>,
 ) -> Option<PlacementRejectionReason> {
     if entry.work_policy_pending() {
@@ -1173,21 +1255,16 @@ pub(crate) fn capacity_rejection_for_claim(
     if reserved == Default::default() {
         return None;
     }
-    let posted_claim = claim.and_then(|claim| {
-        entry.health.admission.owing.iter().find(|row| {
-            matches!(
-                &row.subject,
-                cairn_common::executor_protocol::LiveUsageSubject::Command {
-                    request_id,
-                    attempt_id,
-                } if *request_id == claim.request_id && *attempt_id == claim.attempt_id
-            )
-        })
-    });
+    let posted_claim = claim.and_then(|claim| posted_claim(entry, claim));
     let detail = if reserved.memory_bytes > 0 {
         let requested = demand.memory_charge_bytes().max(1);
         let own_owed = posted_claim.map_or(0, |row| row.owed_bytes());
-        match capacity_memory_room_excluding(entry, own_owed, true) {
+        let growth = if bound_here {
+            ModelGrowth::Started
+        } else {
+            ModelGrowth::All
+        };
+        match capacity_memory_room_excluding(entry, own_owed, growth) {
             Some((total, ceiling, occupied, remaining)) => {
                 if requested > remaining {
                     Some(format!(
@@ -2618,7 +2695,7 @@ mod capacity_lease_tests {
             memory_bytes: 15 * GIB,
             ..Default::default()
         };
-        assert!(capacity_rejection(&entry, &demand, 1).is_some());
+        assert!(capacity_rejection(&entry, &demand, 1, false).is_some());
 
         let health = Arc::make_mut(&mut entry.health);
         health.admission.owed_memory_bytes = Some(GIB);
@@ -2627,14 +2704,15 @@ mod capacity_lease_tests {
             capacity_memory_room(&entry),
             Some((32 * GIB, 22 * GIB, 6 * GIB, 15 * GIB))
         );
-        assert!(capacity_rejection(&entry, &demand, 1).is_none());
+        assert!(capacity_rejection(&entry, &demand, 1, false).is_none());
         assert!(capacity_rejection(
             &entry,
             &ResourceReservation {
                 concurrency_units: 4,
                 ..demand.clone()
             },
-            1
+            1,
+            false
         )
         .is_some());
         assert!(capacity_rejection(
@@ -2643,9 +2721,48 @@ mod capacity_lease_tests {
                 memory_bytes: 16 * GIB,
                 ..demand
             },
-            1
+            1,
+            false
         )
         .is_some());
+    }
+
+    #[test]
+    fn a_capacity_lease_holds_bound_work_only_to_a_started_models_growth() {
+        use cairn_common::executor_protocol::{MachineMemory, ResourceReservation};
+        use cairn_common::wire_vocabulary::Measurement;
+
+        const GIB: u64 = 1 << 30;
+        let now = crate::unix_time_ms();
+        let (_, mut entry) = fleet_entry_at("capacity-lease", "linux", 0, &[], now);
+        entry.capacity_reservation.memory_bytes = 8 * GIB;
+        let health = Arc::make_mut(&mut entry.health);
+        health.machine.memory = Measurement::measured(
+            now,
+            MachineMemory {
+                total_bytes: 96 * GIB,
+                available_bytes: 80 * GIB,
+            },
+        );
+        health.admission.owed_memory_bytes = Some(10 * GIB);
+        let refused = |entry: &ExecutorConnectionState, gib: u64, bound| {
+            let demand = ResourceReservation {
+                memory_bytes: gib * GIB,
+                ..Default::default()
+            };
+            capacity_rejection(entry, &demand, now, bound).is_some()
+        };
+        for unit_measured in [false, true] {
+            Arc::make_mut(&mut entry.health).host.executor_unit_memory =
+                unit_measured.then(|| Measurement::measured(now, 16 * GIB));
+            entry.model_residents = vec![model_resident("reserving", 50)];
+            assert!(refused(&entry, 20, false), "10 GiB is left");
+            assert!(!refused(&entry, 20, true), "60 GiB is left without it");
+            assert!(refused(&entry, 61, true), "the lease and owed memory hold");
+        }
+        Arc::make_mut(&mut entry.health).host.executor_unit_memory = None;
+        entry.model_residents = vec![model_resident("starting", 50)];
+        assert!(refused(&entry, 20, true));
     }
 
     #[test]

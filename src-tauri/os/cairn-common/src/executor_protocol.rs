@@ -12476,6 +12476,13 @@ pub struct LearnedResourceEstimate {
 /// the edge. Their page says this read is not reported, and a fenced command
 /// there keeps the reads it had.
 ///
+/// The runner holds warm-home work, and work bound to a machine whose model is
+/// starting, to the room a loading model still needs, and subtracts the owed
+/// memory an executor already reports from that room. It decides this before it
+/// sends an offer or a grant, and no message or field changes. A grant it holds
+/// back withdraws the claim as any unsent grant does. An older executor that
+/// reports no owed memory counts as owing none, as in the model start check.
+///
 /// An executor sends its HTTP requests to the address its WebSocket connected to
 /// instead of resolving the runner's name again. The URLs, headers, TLS server
 /// name and certificate pin are the same, and no message or field changes. An

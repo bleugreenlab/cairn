@@ -308,6 +308,7 @@ impl<H> Default for FleetRuntime<H> {
 
 pub struct AdmissionSendError {
     pub invalid_launch: bool,
+    pub no_room: bool,
     pub diagnostic: String,
     pub blockers: Vec<DrainBlocker>,
     pub reason: PlacementRejectionReason,
@@ -328,6 +329,7 @@ impl<H> FleetRuntime<H> {
         if let Err(diagnostic) = validate_launch_frame(&message) {
             return Err(Box::new(AdmissionSendError {
                 invalid_launch: true,
+                no_room: false,
                 reason: PlacementRejectionReason::Declined {
                     reason: cairn_common::executor_protocol::DeclineReason::Constraint,
                     detail: Some(diagnostic.clone()),
@@ -344,6 +346,7 @@ impl<H> FleetRuntime<H> {
                 drop(projection);
                 let error = Box::new(AdmissionSendError {
                     invalid_launch: false,
+                    no_room: false,
                     reason: refusal.reason,
                     diagnostic: refusal.diagnostic,
                     blockers: refusal.blockers,
@@ -359,6 +362,7 @@ impl<H> FleetRuntime<H> {
         else {
             return Err(Box::new(AdmissionSendError {
                 invalid_launch: false,
+                no_room: false,
                 diagnostic: "selected executor connection generation changed before admission"
                     .into(),
                 blockers: Vec::new(),
@@ -373,6 +377,7 @@ impl<H> FleetRuntime<H> {
             ) {
                 return Err(Box::new(AdmissionSendError {
                     invalid_launch: false,
+                    no_room: false,
                     diagnostic: reason.describe(),
                     reason,
                     blockers: Vec::new(),
@@ -383,6 +388,7 @@ impl<H> FleetRuntime<H> {
             let diagnostic = "executor capacity reservation changed before admission";
             return Err(Box::new(AdmissionSendError {
                 invalid_launch: false,
+                no_room: false,
                 diagnostic: diagnostic.into(),
                 reason: PlacementRejectionReason::Declined {
                     reason: cairn_common::executor_protocol::DeclineReason::Constraint,
@@ -403,11 +409,37 @@ impl<H> FleetRuntime<H> {
             } => (&request.resource_reservation, Some(request)),
             _ => (&request.resource_reservation, None),
         };
-        if let Some(reason) =
-            crate::connection::capacity_rejection_for_claim(entry, demand, unix_time_ms(), claim)
+        // WHY: A model can start between an assignment and its send. A claimed batch is already
+        // in the owed memory a reserving model waits on, so only a started one holds it back.
+        let started_models_only =
+            claim.is_some() || crate::connection::bound_to(request, executor_id);
+        let model_room = || {
+            matches!(
+                message,
+                ExecutorMessage::Offer { .. } | ExecutorMessage::Granted { .. }
+            )
+            .then(|| {
+                crate::connection::model_room_rejection_for_claim(
+                    entry,
+                    Some(demand),
+                    started_models_only,
+                    claim,
+                )
+            })
+            .flatten()
+        };
+        if let Some(reason) = crate::connection::capacity_rejection_for_claim(
+            entry,
+            demand,
+            unix_time_ms(),
+            started_models_only,
+            claim,
+        )
+        .or_else(model_room)
         {
             let error = Box::new(AdmissionSendError {
                 invalid_launch: false,
+                no_room: true,
                 diagnostic: reason.describe(),
                 reason,
                 blockers: Vec::new(),
@@ -440,6 +472,7 @@ impl<H> FleetRuntime<H> {
             ) {
                 return Err(Box::new(AdmissionSendError {
                     invalid_launch: false,
+                    no_room: false,
                     diagnostic: reason.describe(),
                     blockers: Vec::new(),
                     reason,
@@ -449,6 +482,7 @@ impl<H> FleetRuntime<H> {
         sender.send(message).map_err(|_| {
             Box::new(AdmissionSendError {
                 invalid_launch: false,
+                no_room: false,
                 diagnostic: "executor link closed before admission".into(),
                 blockers: Vec::new(),
                 reason: PlacementRejectionReason::Drained,

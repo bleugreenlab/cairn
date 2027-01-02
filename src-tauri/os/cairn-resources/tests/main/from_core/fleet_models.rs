@@ -31,6 +31,7 @@ mod host {
         models: ModelPlacement,
         pools: Vec<Pool>,
         published: Mutex<HashMap<String, Vec<MachineModelResident>>>,
+        before_any_start: Mutex<HashMap<String, Vec<MachineModelResident>>>,
     }
 
     impl Host for FakeHost {
@@ -50,6 +51,9 @@ mod host {
             BTreeMap::new()
         }
         fn publish(&self, by_machine: HashMap<String, Vec<MachineModelResident>>) {
+            if self.heads.starts().is_empty() {
+                *self.before_any_start.lock().unwrap() = by_machine.clone();
+            }
             *self.published.lock().unwrap() = by_machine;
         }
     }
@@ -395,6 +399,49 @@ mod host {
             store::load_every_request(&db).await.unwrap().len(),
             requests.len()
         );
+    }
+
+    #[tokio::test]
+    async fn bound_work_is_held_before_a_start_is_sent() {
+        use cairn_common::executor_protocol::{
+            MachineMemory, ResourceReservation, ResourceReservationSource,
+        };
+        use cairn_common::wire_vocabulary::Measurement;
+
+        let db = sparks_db("models-host-start-published").await;
+        footprint(&db, 100).await;
+        let host = sparks();
+        host.heads.attach(SP1, 110, 0);
+        host.heads.attach(SP2, 110, 0);
+        request_with(&db, &host, DSV4F, None, "agent-1", None, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(host.heads.starts(), [DSV4F]);
+
+        let seen = host.before_any_start.lock().unwrap().clone();
+        for machine in [SP1, SP2] {
+            let (_, mut entry) =
+                cairn_fleet::testing::fleet_entry_at(machine, "linux", 0, &[], 1_000);
+            std::sync::Arc::make_mut(&mut entry.health).machine.memory = Measurement::measured(
+                1_000,
+                MachineMemory {
+                    total_bytes: 122 * GIB,
+                    available_bytes: 110 * GIB,
+                },
+            );
+            entry.model_residents = seen[machine].clone();
+            let demand = ResourceReservation {
+                memory_bytes: 20 * GIB,
+                source: ResourceReservationSource::Learned,
+                ..ResourceReservation::default()
+            };
+            assert!(
+                cairn_fleet::connection::model_room_rejection(&entry, Some(&demand), true)
+                    .is_some(),
+                "{machine} still read {} when the start was sent",
+                entry.model_residents[0].phase
+            );
+        }
     }
 
     #[tokio::test]

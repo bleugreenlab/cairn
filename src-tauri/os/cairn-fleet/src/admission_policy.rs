@@ -248,6 +248,79 @@ mod tests {
     }
 
     #[test]
+    fn a_claimed_batch_is_granted_beside_a_reserving_model_and_not_a_starting_one() {
+        for leased in [false, true] {
+            claimed_batch_beside_a_model(leased);
+        }
+    }
+
+    fn claimed_batch_beside_a_model(leased: bool) {
+        use crate::{
+            connection::selected_executor,
+            runtime::FleetRuntime,
+            testing::{fleet_entry_at, measured_at, model_resident},
+        };
+        use cairn_common::executor_protocol::{
+            LiveUsageSubject, OwingWork, ResourceReservation, ResourceReservationSource,
+        };
+        const GIB: u64 = 1 << 30;
+        let fleet = FleetRuntime::<()>::default().open_admission_for_test();
+        let now = crate::unix_time_ms();
+        let (id, mut entry) = fleet_entry_at("studio", "macos", 0, &[], now);
+        measured_at(&mut entry, 0.1, 60 * GIB, 500 * GIB, now);
+        let (sender, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        entry.sender = sender;
+        entry.capacity_reservation.memory_bytes = if leased { GIB } else { 0 };
+        let selected = selected_executor(&entry);
+        fleet.connections.lock().insert(id.clone(), entry);
+        let mut send = |phase: &str, held_gib: u64, own_gib: u64, demand_gib: u64| {
+            let mut message = launch_frames().remove(0);
+            let ExecutorMessage::Granted { request, .. } = &mut message else {
+                unreachable!()
+            };
+            request.resource_reservation = ResourceReservation {
+                memory_bytes: demand_gib * GIB,
+                source: ResourceReservationSource::Learned,
+                ..ResourceReservation::default()
+            };
+            let request = request.clone();
+            {
+                let mut connections = fleet.connections.lock();
+                let entry = connections.get_mut(&id).unwrap();
+                entry.model_residents = vec![model_resident(phase, held_gib)];
+                let admission = &mut std::sync::Arc::make_mut(&mut entry.health).admission;
+                admission.owed_memory_bytes = Some(own_gib * GIB);
+                admission.owing = vec![OwingWork {
+                    subject: LiveUsageSubject::Command {
+                        request_id: request.request_id.clone(),
+                        attempt_id: request.attempt_id.clone(),
+                    },
+                    cell_id: "slot-1".into(),
+                    command: None,
+                    charge_bytes: own_gib * GIB,
+                    resident_bytes: None,
+                    phase: None,
+                }];
+            }
+            let sent = fleet.send_new_admission(&selected, &request, false, message);
+            assert_eq!(inbox.try_recv().is_ok(), sent.is_ok());
+            sent.map_err(|error| error.no_room)
+        };
+        assert!(send("reserving", 50, 20, 20).is_ok());
+        assert_eq!(send("starting", 50, 20, 20), Err(true));
+        assert!(
+            send("starting", 30, 20, 20).is_ok(),
+            "30 GiB is left, and the 20 GiB owed is the batch's own"
+        );
+        assert_eq!(
+            send("starting", 38, 20, 20),
+            if leased { Err(true) } else { Ok(()) },
+            "22 GiB is left, and a lease's floor and reservation take 3 of it"
+        );
+        assert!(send("healthy", 50, 20, 20).is_ok());
+    }
+
+    #[test]
     fn oversized_launch_never_enters_admission_channel() {
         use crate::{
             connection::selected_executor, runtime::FleetRuntime, testing::fleet_entry_at,

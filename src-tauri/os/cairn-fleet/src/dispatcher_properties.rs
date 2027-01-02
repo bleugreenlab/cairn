@@ -1654,6 +1654,229 @@ async fn detached_handoff_after_peer_loss(other_peer: bool) {
     assert!(placing.warm_handoffs.is_empty());
 }
 
+fn models_on(fleet: &Fleet, id: &str, phase: &str, held_gib: u64) {
+    let name = fleet.executor_public_name(id).unwrap();
+    fleet.models.replace_residents(
+        &mut fleet.connections.lock(),
+        std::collections::HashMap::from([(
+            name,
+            vec![crate::testing::model_resident(phase, held_gib)],
+        )]),
+    );
+}
+
+fn lease_memory(fleet: &Fleet, id: &str) {
+    let mut connections = fleet.connections.lock();
+    let entry = connections.get_mut(id).unwrap();
+    entry.capacity_reservation.memory_bytes = GIB;
+    Arc::make_mut(&mut entry.health).admission.owed_memory_bytes = Some(0);
+}
+
+fn measured_batch(id: &str) -> CellRequest {
+    let mut request = movable(id);
+    request.resource_reservation.source =
+        cairn_common::executor_protocol::ResourceReservationSource::Declared;
+    request
+}
+
+#[tokio::test]
+async fn a_warm_batch_leaves_a_home_whose_room_a_model_reserves() {
+    for leased in [false, true] {
+        warm_batch_leaves_a_reserving_home(leased).await;
+    }
+}
+
+async fn warm_batch_leaves_a_reserving_home(leased: bool) {
+    use cairn_common::executor_protocol::{CellUnavailableReason, PinBasis};
+
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, _home_frames) = attach_measured(&fleet, "home");
+    let (_, _peer_frames) = attach_measured(&fleet, "peer");
+    if leased {
+        lease_memory(&fleet, "home");
+    }
+    announce_and_refigure(&fleet, "home", room(8, 500));
+    announce_and_refigure(&fleet, "peer", room(8, 500));
+    let pinned = |id: &str, basis: PinBasis| {
+        let mut request = measured_batch(id);
+        request.pinned_executor_id = Some("home".into());
+        request.pin_basis = Some(basis);
+        request
+    };
+
+    models_on(&fleet, "home", "healthy", 58);
+    assert_eq!(
+        lands(&fleet, &pinned("beside-healthy", PinBasis::Warmth))
+            .await
+            .unwrap(),
+        "home",
+        "the counterfactual: a healthy model's memory is already out of the reading"
+    );
+
+    models_on(&fleet, "home", "reserving", 58);
+    announce_and_refigure(&fleet, "home", room(8, 500));
+    let mut request = pinned("beside-reserving", PinBasis::Warmth);
+    let outcome = lands(&fleet, &request)
+        .await
+        .expect_err("2 GiB is left beside the model's 58");
+    let CellOutcome::Unavailable {
+        reason:
+            CellUnavailableReason::HomeCannotPlace {
+                alternative_executor_id,
+                shortfall,
+                ..
+            },
+        ..
+    } = outcome
+    else {
+        panic!("the home releases it: {outcome:?}");
+    };
+    assert_eq!(alternative_executor_id, "peer");
+    assert!(
+        shortfall.describe().contains(if leased {
+            "capacity lease"
+        } else {
+            "DeepSeek-V4-Flash"
+        }),
+        "{}",
+        shortfall.describe()
+    );
+
+    request.attempt_id = "detached".into();
+    request.pinned_executor_id = None;
+    request.pin_basis = None;
+    request.avoided_executor_ids.push("home".into());
+    assert_eq!(lands(&fleet, &request).await.unwrap(), "peer");
+
+    let bound = pinned(
+        "bound",
+        PinBasis::Bound {
+            by: "terminal `dev` is running in this job's working tree".into(),
+        },
+    );
+    assert_eq!(lands(&fleet, &bound).await.unwrap(), "home");
+}
+
+#[tokio::test]
+async fn a_bound_assignment_is_not_offered_once_its_model_starts() {
+    for leased in [false, true] {
+        bound_assignment_meets_a_started_model(leased).await;
+    }
+}
+
+async fn bound_assignment_meets_a_started_model(leased: bool) {
+    use crate::placement_dispatch::{OfferSend, PlacementOffer};
+
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, mut frames) = attach_measured(&fleet, "home");
+    if leased {
+        lease_memory(&fleet, "home");
+    }
+    announce_and_refigure(&fleet, "home", room(8, 500));
+    models_on(&fleet, "home", "reserving", 58);
+    let mut request = measured_batch("bound");
+    request.pinned_executor_id = Some("home".into());
+    request.pin_basis = Some(cairn_common::executor_protocol::PinBasis::Bound {
+        by: "terminal `dev` is running in this job's working tree".into(),
+    });
+    let host = Host::default();
+    let (joined, _waiter, deliveries) = join(&fleet, &request, &host).await;
+    let mut deliveries = Some(deliveries.unwrap());
+    let mut offers = || {
+        std::iter::from_fn(|| frames.try_recv().ok())
+            .filter(|frame| matches!(frame, ExecutorMessage::Offer { .. }))
+            .count()
+    };
+
+    for (phase_at_send, offered) in [("starting", false), ("healthy", true)] {
+        let placement = fleet
+            .await_assignment(&joined.entry_id, &request, None, &mut deliveries, &host)
+            .await
+            .unwrap();
+        assert_eq!(placement.selected.executor_id, "home");
+        models_on(&fleet, "home", phase_at_send, 58);
+        let mut attempt = request.clone();
+        if let Some(resolved) = placement.reservation {
+            attempt.resource_reservation = resolved.reservation;
+        }
+        let mut decision = placement.decision;
+        let sent = fleet.send_placement_offer(
+            PlacementOffer {
+                entry_id: &joined.entry_id,
+                request: &attempt,
+                selected: &placement.selected,
+                headroom: placement.headroom,
+                shared_charge_id: placement.shared_charge_id,
+            },
+            &mut decision,
+            |_| {},
+        );
+        assert_eq!(matches!(sent, OfferSend::Sent), offered, "{phase_at_send}");
+        assert_eq!(offers(), usize::from(offered), "{phase_at_send}");
+        if !offered {
+            assert!(matches!(
+                deliveries.as_mut().unwrap().try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert!(fleet.lock_placing().core.is_waiting(&joined.entry_id));
+            models_on(&fleet, "home", "healthy", 58);
+            announce_and_refigure(&fleet, "home", room(8, 500));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_warm_batch_with_no_peer_waits_for_the_model_and_runs_at_home() {
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, _home_frames) = attach_measured(&fleet, "home");
+    announce_and_refigure(&fleet, "home", room(8, 500));
+    models_on(&fleet, "home", "reserving", 58);
+    let mut request = measured_batch("alone");
+    request.pinned_executor_id = Some("home".into());
+    request.pin_basis = Some(cairn_common::executor_protocol::PinBasis::Warmth);
+    let (_joined, _waiter, deliveries) = join(&fleet, &request, &Host::default()).await;
+    let mut deliveries = deliveries.unwrap();
+    assert!(matches!(
+        deliveries.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    models_on(&fleet, "home", "healthy", 58);
+    announce_and_refigure(&fleet, "home", room(8, 500));
+    assert!(matches!(
+        next_delivery(&mut deliveries).await,
+        crate::placement_state::Delivery::Assigned(assignment)
+            if assignment.executor_id == "home"
+    ));
+}
+
+#[tokio::test]
+async fn a_detached_batch_returns_home_only_once_the_model_leaves_it_room() {
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, _home_frames) = attach_measured(&fleet, "home");
+    let (_, _peer_frames) = attach_measured(&fleet, "peer");
+    announce_and_refigure(&fleet, "home", room(8, 500));
+    announce_and_refigure(&fleet, "peer", room(0, 500));
+
+    for (phase, returns) in [("reserving", false), ("healthy", true)] {
+        models_on(&fleet, "home", phase, 58);
+        let mut request = measured_batch(phase);
+        request.avoided_executor_ids.push("home".into());
+        let home = fleet.watch_home_return(&request, "home");
+        let (_joined, _waiter, deliveries) = join(&fleet, &request, &Host::default()).await;
+        let delivery = deliveries.unwrap().try_recv();
+        assert_eq!(
+            matches!(
+                delivery,
+                Ok(crate::placement_state::Delivery::PeersExhausted)
+            ),
+            returns,
+            "{phase}: {delivery:?}"
+        );
+        assert_eq!(home.requested(), returns, "{phase}");
+    }
+}
+
 async fn released_with_a_competitor<'a>(
     fleet: &'a Arc<Fleet>,
     host: &Host,

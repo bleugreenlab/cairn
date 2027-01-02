@@ -2044,10 +2044,7 @@ impl<H> FleetRuntime<H> {
             object_routes: Vec::new(),
         };
         let object_route = self.attach_object_route(orch, request, selected, &mut message);
-        if self
-            .send_new_admission(selected, placement, false, message)
-            .is_err()
-        {
+        if let Err(refusal) = self.send_new_admission(selected, placement, false, message) {
             drop(object_route);
             drop(dispatch);
             if matches!(
@@ -2055,6 +2052,13 @@ impl<H> FleetRuntime<H> {
                 Some(queue::EntryState::Queued)
             ) {
                 return Ok(None);
+            }
+            if refusal.no_room {
+                return Err(Box::new(residency_core_failure(
+                    ResidencyFailureKind::Admission,
+                    refusal.diagnostic.clone(),
+                    Some(unsent_grant_outcome(*refusal)),
+                )));
             }
             return Err(Box::new(residency_core_failure(
                 ResidencyFailureKind::Admission,
@@ -4449,6 +4453,7 @@ fn authorize_accepted_command_scratch(
         let diagnostic = "the accepted scratch selector has no matching dispatch grant".to_owned();
         Box::new(crate::runtime::AdmissionSendError {
             invalid_launch: false,
+            no_room: false,
             blockers: Vec::new(),
             reason: cairn_common::executor_protocol::PlacementRejectionReason::Declined {
                 reason: cairn_common::executor_protocol::DeclineReason::Constraint,
@@ -5396,18 +5401,7 @@ impl<'runtime, H> EntryDropGuard<'runtime, H> {
                     )));
                 }
             }
-            let outcome = if refusal.invalid_launch {
-                CellOutcome::Unavailable {
-                    reason: CellUnavailableReason::AdmissionRejected {
-                        reason:
-                            cairn_common::executor_protocol::AdmissionRejectionReason::RequestTooLarge,
-                    },
-                    diagnostic: refusal.diagnostic,
-                }
-            } else {
-                executor_unavailable(refusal.diagnostic)
-            };
-            let mut executed: ExecutedRequest = outcome.into();
+            let mut executed: ExecutedRequest = unsent_grant_outcome(*refusal).into();
             executed.account.placement = Some(placement);
             return Err(Box::new(executed));
         }
@@ -5416,6 +5410,42 @@ impl<'runtime, H> EntryDropGuard<'runtime, H> {
 }
 
 use cairn_common::executor_protocol::ProcessBatch;
+
+fn unsent_grant_outcome(refusal: crate::runtime::AdmissionSendError) -> CellOutcome {
+    use cairn_common::executor_protocol::AdmissionRejectionReason;
+
+    let reason = if refusal.invalid_launch {
+        AdmissionRejectionReason::RequestTooLarge
+    } else if refusal.no_room {
+        AdmissionRejectionReason::QueueFull
+    } else {
+        return executor_unavailable(refusal.diagnostic);
+    };
+    CellOutcome::Unavailable {
+        reason: CellUnavailableReason::AdmissionRejected { reason },
+        diagnostic: refusal.diagnostic,
+    }
+}
+
+#[test]
+fn only_a_grant_refused_for_room_is_waited_out() {
+    let waits = |invalid_launch, no_room| {
+        crate::placement::classify_cell_outcome(
+            &unsent_grant_outcome(crate::runtime::AdmissionSendError {
+                invalid_launch,
+                no_room,
+                diagnostic: "refused".into(),
+                blockers: Vec::new(),
+                reason: cairn_common::executor_protocol::PlacementRejectionReason::Drained,
+            }),
+            crate::placement::LinkRestoration::NotRestoring,
+        )
+        .is_capacity()
+    };
+    assert!(waits(false, true));
+    assert!(!waits(false, false));
+    assert!(!waits(true, false));
+}
 
 pub trait CommandExecutionObserver: CommandGrantObserver + WithdrawalHost {
     fn claim_check_at_grant<'a>(
