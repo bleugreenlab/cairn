@@ -106,20 +106,46 @@ fn repository_named_by(line: &str) -> Option<String> {
     None
 }
 
-fn normalise_repository(url: &str) -> Option<String> {
-    let url = url.split(['?', '#']).next()?.trim_end_matches('/');
+pub fn normalise_repository(url: &str) -> Option<String> {
+    let url = url.trim().split(['?', '#']).next()?.trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
-    let path = if let Some((_, rest)) = url.split_once("://") {
-        rest.split_once('/')?.1
-    } else if url.contains('@') {
-        url.split_once(':')?.1
+    let (canonical, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        let (authority, path) = rest.split_once('/')?;
+        let (user, host) = match authority.rsplit_once('@') {
+            Some((user, host)) => (Some(user), host),
+            None => (None, authority),
+        };
+        let host = host.to_ascii_lowercase();
+        let canonical = match user.filter(|_| !scheme.starts_with("http")) {
+            Some(user) => format!("{scheme}://{user}@{host}/{path}"),
+            None => format!("{scheme}://{host}/{path}"),
+        };
+        (canonical, path)
     } else {
-        return None;
+        let (user, rest) = url.split_once('@')?;
+        let (host, path) = rest.split_once(':')?;
+        (format!("{user}@{}:{path}", host.to_ascii_lowercase()), path)
     };
-    if path.trim_matches('/').is_empty() {
+    (!path.trim_matches('/').is_empty()).then_some(canonical)
+}
+
+pub fn anonymous_url(repository: &str) -> Option<String> {
+    let repository = normalise_repository(repository)?;
+    if repository.starts_with("https://") || repository.starts_with("http://") {
+        return Some(repository);
+    }
+    if url_host(&repository)? != "github.com" {
         return None;
     }
-    Some(url.to_string())
+    let path = match repository.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => repository.split_once(':')?.1,
+    };
+    Some(format!(
+        "https://github.com/{}",
+        path.trim_start_matches('/')
+    ))
 }
 
 fn quoted_url(line: &str) -> Option<&str> {
@@ -222,6 +248,43 @@ mod tests {
         ] {
             assert_eq!(credential_failure(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn one_repository_has_one_name_and_an_anonymous_address() {
+        let https = "https://github.com/Owner/repo";
+        for (url, canonical, anonymous) in [
+            ("HTTPS://GitHub.com/Owner/repo.git/", https, Some(https)),
+            (
+                "https://user:token@github.com/Owner/repo",
+                https,
+                Some(https),
+            ),
+            (
+                "ssh://git@GitHub.com/Owner/repo.git",
+                "ssh://git@github.com/Owner/repo",
+                Some(https),
+            ),
+            (
+                "git@GitHub.com:Owner/repo.git",
+                "git@github.com:Owner/repo",
+                Some(https),
+            ),
+            (
+                "git@gitlab.com:Owner/repo",
+                "git@gitlab.com:Owner/repo",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                normalise_repository(url).as_deref(),
+                Some(canonical),
+                "{url}"
+            );
+            assert_eq!(anonymous_url(url).as_deref(), anonymous, "{url}");
+        }
+        assert_eq!(normalise_repository("https://github.com/"), None);
+        assert_eq!(normalise_repository("owner/repo"), None);
     }
 
     #[test]

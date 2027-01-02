@@ -6126,6 +6126,12 @@ impl<H: Send + 'static> FleetRuntime<H> {
             });
         }
         host.memory_facts_posted(executor_id);
+        if self.retire_public_requirements(&changes.public_repositories, executor_id) {
+            let machines: Vec<String> = self.connections.lock().keys().cloned().collect();
+            for machine in machines {
+                host.machine_facts_posted(&machine);
+            }
+        }
         true
     }
 }

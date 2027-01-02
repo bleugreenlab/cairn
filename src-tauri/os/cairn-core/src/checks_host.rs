@@ -405,12 +405,11 @@ impl ChecksHost for Orchestrator {
 
     fn project_requirements_under(
         &self,
-        project_id: &str,
         policy: &ExecutionProjectPolicy,
         project_path: &Path,
     ) -> ProjectPlacementRequirements {
         self.fleet
-            .project_requirements_with_policy(project_id, policy, project_path)
+            .project_requirements_with_policy(policy, project_path)
     }
 
     fn occupancy_for(&self, scope: PlacementScope<'_>) -> MachineOccupancy {

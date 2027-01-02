@@ -55,6 +55,12 @@ pub(crate) const EXECUTOR_REPAIRED: KeySpec = KeySpec::new(
     KeyType::Bool,
     "true re-arms checks suppressed on this machine and clears its preparation refusals; not a MISSING build-prerequisite verdict",
 );
+pub(crate) const EXECUTOR_REPROBE_GITHUB: KeySpec = KeySpec::with_aliases(
+    "reprobeGithub",
+    &["reprobe_github"],
+    KeyType::Bool,
+    "true has an attached machine measure its GitHub access again now; the page shows the new result when it arrives",
+);
 pub(crate) const REBASE_RESOLUTION: KeySpec = KeySpec::new(
     "resolution",
     KeyType::Str,

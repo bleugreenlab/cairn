@@ -179,6 +179,7 @@ pub fn fleet_entry_at(
         peer_protocol: cairn_common::executor_protocol::PeerProtocol::CURRENT,
         colocated: id == COLOCATED_EXECUTOR_ID,
         preparation_refusals: HashMap::new(),
+        learned_repositories: Arc::default(),
         link_clock: Arc::default(),
         offer_silence: None,
         offer_answers: 0,
@@ -640,6 +641,7 @@ pub fn project_needs(setup_toolchains: &[&str], scripts: &[&str]) -> ProjectPlac
         prerequisite_scripts: scripts.iter().map(|s| s.to_string()).collect(),
         setup_identity: SETUP.into(),
         capabilities: Vec::new(),
+        includes_learned: false,
     }
 }
 

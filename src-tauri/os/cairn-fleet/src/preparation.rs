@@ -359,6 +359,7 @@ mod tests {
                     role: MachineRole::General,
                     publish_kinds: &[],
                     preparation_refusals: &Default::default(),
+                    learned_repositories: &Default::default(),
                     colocated: false,
                     peer: PeerProtocol::CURRENT,
                 },
@@ -686,19 +687,18 @@ impl<H> FleetRuntime<H> {
         declared: &[ProjectCapability],
         project_path: &str,
     ) -> ProjectPlacementRequirements {
-        let mut capabilities = declared.to_vec();
-        capabilities.extend(self.learned_requirements.capabilities(&request.project_id));
-        if runs_project_setup(&request.repository) {
-            project_placement_requirements(setup_commands, &capabilities, Path::new(project_path))
+        let mut requirements = if runs_project_setup(&request.repository) {
+            project_placement_requirements(setup_commands, declared, Path::new(project_path))
         } else {
-            let declared =
-                project_placement_requirements(&[], &capabilities, Path::new(project_path));
+            let declared = project_placement_requirements(&[], declared, Path::new(project_path));
             ProjectPlacementRequirements {
                 prerequisite_scripts: declared.prerequisite_scripts,
                 capabilities: declared.capabilities,
                 ..ProjectPlacementRequirements::default()
             }
-        }
+        };
+        requirements.includes_learned = true;
+        requirements
     }
 
     #[inline(never)]
@@ -1090,26 +1090,30 @@ use crate::eligibility::{
     build_prerequisite_deficiency, github_credential_deficiency, setup_toolchain_deficiency,
 };
 
-pub const GITHUB_PROBE_REPOSITORY_LIMIT: usize = 4;
+pub const GITHUB_PROBE_REPOSITORY_LIMIT: usize = 16;
 
-pub fn github_probe_repositories(
-    learned: &[crate::learned_requirements::LearnedRequirement],
-    projects_served: &[String],
-) -> Vec<String> {
+pub fn github_probe_repositories(entry: &ExecutorConnectionState) -> Vec<String> {
     let mut repositories: Vec<String> = Vec::new();
-    for requirement in learned {
-        let Some(repository) = requirement.evidence_repository.as_ref() else {
+    for (project_id, learned) in entry.learned_repositories.iter() {
+        if !crate::connection::serves_project(entry, project_id) {
             continue;
-        };
-        if requirement.capability == ProjectCapability::GithubCredential
-            && crate::eligibility::projects_serve(projects_served, &requirement.project_id)
-            && cairn_common::git_credential::url_host(repository).as_deref() == Some("github.com")
-            && !repositories.contains(repository)
-        {
-            repositories.push(repository.clone());
+        }
+        for repository in learned.iter().flatten() {
+            if cairn_common::git_credential::url_host(repository).as_deref() == Some("github.com")
+                && !repositories.contains(repository)
+            {
+                repositories.push(repository.clone());
+            }
         }
     }
-    repositories.truncate(GITHUB_PROBE_REPOSITORY_LIMIT);
+    if repositories.len() > GITHUB_PROBE_REPOSITORY_LIMIT {
+        let omitted = repositories.split_off(GITHUB_PROBE_REPOSITORY_LIMIT);
+        log::warn!(
+            "executor {} probes {GITHUB_PROBE_REPOSITORY_LIMIT} GitHub repositories at most; its machine-wide credential state stands for {}",
+            entry.identity.executor_id,
+            omitted.join(", ")
+        );
+    }
     repositories
 }
 
@@ -1136,6 +1140,7 @@ pub fn project_eligibility(
                         capabilities,
                         project_id,
                         &requirements,
+                        &entry.learned_repositories,
                     ))
                     .collect();
             let mut unapplied_refusals = Vec::new();
@@ -1164,14 +1169,11 @@ pub fn project_eligibility(
 
 impl<H> FleetRuntime<H> {
     pub fn github_probe_repositories(&self, executor_id: &str) -> Vec<String> {
-        let served = self
-            .connections
+        self.connections
             .lock()
             .get(executor_id)
-            .filter(|entry| !entry.colocated)
-            .map(|entry| entry.advertisement.capabilities.projects_served.clone())
-            .unwrap_or_default();
-        github_probe_repositories(&self.learned_requirements.all(), &served)
+            .map(github_probe_repositories)
+            .unwrap_or_default()
     }
 }
 
@@ -1761,7 +1763,7 @@ mod checkout_preparation_tests {
     }
 
     #[tokio::test]
-    async fn preparation_stamps_declared_and_learned_capabilities_on_every_checkout() {
+    async fn preparation_stamps_declared_capabilities_and_machines_hold_learned_repositories() {
         let project = tempfile::tempdir().unwrap();
         let path = project.path().to_str().unwrap();
         let pool = FleetRuntime::<()>::default().open_admission_for_test();
@@ -1792,30 +1794,24 @@ mod checkout_preparation_tests {
         let mut live = spillable_request();
         live.repository = live_checkout();
         pool.stamp_project_requirements(&mut live, &[], &[], path);
-        assert_eq!(
-            live.project_requirements.capabilities,
-            [ProjectCapability::GithubCredential],
-            "learned, on a live checkout"
+        assert!(live.project_requirements.capabilities.is_empty());
+        assert!(
+            live.project_requirements.includes_learned,
+            "a live checkout is held to what was learned"
         );
-        pool.stamp_project_requirements(
-            &mut managed,
-            &[],
-            &[ProjectCapability::GithubCredential],
-            path,
-        );
+        for (id, served) in [("serves", live.project_id.as_str()), ("elsewhere", "other")] {
+            let (id, mut entry) = fleet_entry(id, "linux", 0, &[]);
+            entry.advertisement.make_mut().capabilities.projects_served = vec![served.into()];
+            pool.connections.lock().insert(id, entry);
+        }
+        pool.stamp_learned_repositories();
         assert_eq!(
-            managed.project_requirements.capabilities,
-            [ProjectCapability::GithubCredential],
-            "declared and learned, once"
-        );
-        assert_eq!(
-            github_probe_repositories(&pool.learned_project_requirements(), &[]),
+            pool.github_probe_repositories("serves"),
             ["https://github.com/bleugreen/tm-cards"],
             "the learned repository is what the probe checks"
         );
         assert!(
-            github_probe_repositories(&pool.learned_project_requirements(), &["other".into()])
-                .is_empty(),
+            pool.github_probe_repositories("elsewhere").is_empty(),
             "a machine that does not serve the project probes nothing for it"
         );
     }

@@ -12,7 +12,6 @@ pub trait RequirementsFleetInternal {
     ) -> Result<ProjectPlacementRequirements, String>;
     fn project_requirements_with_policy(
         &self,
-        project_id: &str,
         policy: &cairn_config::project_settings::ExecutionProjectPolicy,
         project_path: &Path,
     ) -> ProjectPlacementRequirements;
@@ -32,12 +31,11 @@ impl RequirementsFleetInternal for Fleet {
             )
             .and_then(|context| context.live_config(home)?.execution_policy())
             .map_err(|error| crate::eligibility::project_config_refusal(&error))?;
-        Ok(self.project_requirements_with_policy(project_id, &policy, project_path))
+        Ok(self.project_requirements_with_policy(&policy, project_path))
     }
 
     fn project_requirements_with_policy(
         &self,
-        project_id: &str,
         policy: &cairn_config::project_settings::ExecutionProjectPolicy,
         project_path: &Path,
     ) -> ProjectPlacementRequirements {
@@ -46,11 +44,7 @@ impl RequirementsFleetInternal for Fleet {
             &policy.requires,
             project_path,
         );
-        requirements
-            .capabilities
-            .extend(self.learned_requirements.capabilities(project_id));
-        requirements.capabilities.sort();
-        requirements.capabilities.dedup();
+        requirements.includes_learned = true;
         requirements
     }
 }

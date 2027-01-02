@@ -347,6 +347,8 @@ async fn the_github_credential_floor_holds_against_more_room() {
                 state,
                 measured_at_unix_ms: unix_time_ms(),
                 probed_repositories: Vec::new(),
+                repositories: Vec::new(),
+                accepts_requests: false,
             });
         }
     };
@@ -384,6 +386,175 @@ async fn the_github_credential_floor_holds_against_more_room() {
     };
     let landed = lands(&fleet, &private).await;
     assert_eq!(landed.ok().as_deref(), Some("credential"));
+}
+
+#[tokio::test]
+async fn a_machine_is_judged_by_the_repositories_each_project_needs() {
+    use cairn_common::executor_protocol::{
+        GithubRepositoryAccess, GithubRepositoryEvidence, PlacementRejectionReason,
+    };
+    const PUBLIC: &str = "https://github.com/bleugreen/turso";
+    const PRIVATE: &str = "https://github.com/bleugreen/tm-cards";
+    let absent = || GithubCredentialState::Absent {
+        reason: "no credential helper answers".into(),
+    };
+    let available = || GithubCredentialState::Available {
+        account: None,
+        verified_against: None,
+        note: None,
+    };
+    let refused = || GithubRepositoryAccess::Refused {
+        reason: "could not read Username".into(),
+    };
+    let unsettled = || GithubRepositoryAccess::Unsettled {
+        reason: "timed out".into(),
+    };
+    for (case, state, learned, access, refuses) in [
+        (
+            "a public repository GitHub is refusing",
+            absent(),
+            Some(PUBLIC),
+            Some(GithubRepositoryAccess::Public {
+                note: Some("could not read Username".into()),
+            }),
+            false,
+        ),
+        (
+            "a private one",
+            absent(),
+            Some(PRIVATE),
+            Some(refused()),
+            true,
+        ),
+        (
+            "a token that covers other repositories",
+            available(),
+            Some(PRIVATE),
+            Some(refused()),
+            true,
+        ),
+        (
+            "access without a helper",
+            absent(),
+            Some(PRIVATE),
+            Some(GithubRepositoryAccess::Readable),
+            false,
+        ),
+        (
+            "nothing settled",
+            absent(),
+            Some(PRIVATE),
+            Some(unsettled()),
+            false,
+        ),
+        (
+            "an executor that reports no repositories",
+            absent(),
+            Some(PRIVATE),
+            None,
+            true,
+        ),
+        ("no repository was named", absent(), None, None, true),
+    ] {
+        let (_, mut entry) = fleet_entry_at("m", "linux", 0, &[], unix_time_ms());
+        entry
+            .advertisement
+            .make_mut()
+            .capabilities
+            .github_credential = Some(GithubCredentialEvidence {
+            state,
+            measured_at_unix_ms: 1,
+            probed_repositories: Vec::new(),
+            repositories: access
+                .map(|access| GithubRepositoryEvidence {
+                    repository: learned.unwrap().into(),
+                    access,
+                })
+                .into_iter()
+                .collect(),
+            accepts_requests: false,
+        });
+        entry.learned_repositories =
+            Arc::new([("p".to_string(), vec![learned.map(str::to_string)])].into());
+        let mut request = movable("lane");
+        request.project_id = "p".into();
+        request.project_requirements.includes_learned = true;
+        let verdict = |request: &CellRequest| {
+            matches!(
+                crate::connection::candidate_rejection(
+                    &entry,
+                    crate::eligibility::PlacementScope::of(request),
+                    unix_time_ms()
+                ),
+                Some(PlacementRejectionReason::GithubCredentialMissing { .. })
+            )
+        };
+        assert_eq!(verdict(&request), refuses, "{case}");
+        request.project_requirements.includes_learned = false;
+        assert!(!verdict(&request), "{case}: work preparation never stamped");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forgetting_a_requirement_reaches_work_already_waiting() {
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("learned-queued.db").await);
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    fleet.learned_requirements.attach(db).await.unwrap();
+    fleet
+        .learn_project_requirement(
+            "p",
+            ProjectCapability::GithubCredential,
+            Some("https://github.com/bleugreen/turso".into()),
+            "local",
+            "observation",
+        )
+        .await;
+    for (id, state) in [
+        (
+            "with",
+            GithubCredentialState::Available {
+                account: None,
+                verified_against: None,
+                note: None,
+            },
+        ),
+        (
+            "without",
+            GithubCredentialState::Absent {
+                reason: "no credential helper answers".into(),
+            },
+        ),
+    ] {
+        machine(
+            &fleet,
+            id,
+            "linux",
+            |entry| {
+                entry
+                    .advertisement
+                    .make_mut()
+                    .capabilities
+                    .github_credential = Some(GithubCredentialEvidence {
+                    state,
+                    measured_at_unix_ms: unix_time_ms(),
+                    probed_repositories: Vec::new(),
+                    repositories: Vec::new(),
+                    accepts_requests: false,
+                });
+            },
+            room(0, 400),
+        );
+    }
+    fleet.stamp_learned_repositories();
+    let mut request = movable("waiting");
+    request.project_id = "p".into();
+    request.project_requirements.includes_learned = true;
+    let (joined, _waiter, deliveries) = join(&fleet, &request, &Host::default()).await;
+    let _deliveries = deliveries.unwrap();
+    candidacy(&fleet, &joined.entry_id, &["with"]).await;
+    fleet.forget_learned_requirement("p", None).await.unwrap();
+    fleet.refigure_after_all_facts(take_snapshot_hook);
+    candidacy(&fleet, &joined.entry_id, &["with", "without"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3434,6 +3605,10 @@ fn placement_facts_move_exactly_when_a_machines_placement_facts_do() {
         .preparation_refusals
         .insert("another".into(), refusal("first"));
     assert_ne!(placement_facts(&refused), facts, "a refusal for a new key");
+
+    let mut learned = base.clone();
+    learned.learned_repositories = Arc::new([("p".to_string(), vec![None])].into());
+    assert_ne!(placement_facts(&learned), facts, "a learned repository");
 
     let mut beat = base.clone();
     let mut next = (*beat.advertisement).clone();

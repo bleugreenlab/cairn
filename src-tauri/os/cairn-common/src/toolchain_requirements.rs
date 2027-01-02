@@ -298,6 +298,7 @@ pub fn project_placement_requirements(
             .map(|(_, path)| path.to_string())
             .collect(),
         capabilities,
+        includes_learned: false,
     }
 }
 

@@ -1260,6 +1260,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             publish_kinds: Vec::new(),
             model_residents: Vec::new(),
             preparation_refusals: HashMap::new(),
+            learned_repositories: Arc::default(),
             link_clock: Arc::default(),
             offer_silence: None,
             offer_answers: 0,
@@ -1302,6 +1303,8 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 &mut self.preparation_refusals.lock().unwrap(),
                 &mut connection,
             );
+            connection.learned_repositories =
+                Arc::new(self.learned_requirements.github_repositories());
             // WHY: read under the table lock `hydrate_machine_roles` also holds, so an adoption
             // is either seen here or restamps this entry once inserted.
             connection.machine_role = self.machine_role(&executor_id);

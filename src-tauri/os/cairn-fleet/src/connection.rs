@@ -132,6 +132,7 @@ pub struct ExecutorConnectionState {
     pub publish_kinds: Vec<cairn_common::executor_protocol::PublicationKind>,
     pub model_residents: Vec<MachineModelResident>,
     pub preparation_refusals: HashMap<String, preparation::PreparationRefusal>,
+    pub learned_repositories: Arc<crate::learned_requirements::LearnedRepositories>,
     pub link_clock: Arc<link_clock::LinkClock>,
     pub offer_silence: Option<crate::eligibility::OfferSilence>,
     pub offer_answers: u64,
@@ -299,6 +300,7 @@ pub struct AdvertisementChanges {
     pub isolation_changed: bool,
     pub containment_changed: bool,
     pub recovered: bool,
+    pub public_repositories: Vec<String>,
 }
 
 impl<H> crate::runtime::FleetRuntime<H> {
@@ -378,7 +380,25 @@ impl<H> crate::runtime::FleetRuntime<H> {
         {
             self.remember_remote_advertised_name(executor_id, &advertisement.identity.display_name);
         }
+        let public_repositories = advertisement
+            .capabilities
+            .github_credential
+            .iter()
+            .flat_map(|evidence| evidence.public_repositories())
+            .map(str::to_string)
+            .collect();
+        let measured_at = |advertisement: &ExecutorAdvertisement| {
+            advertisement
+                .capabilities
+                .github_credential
+                .as_ref()
+                .map(|evidence| evidence.measured_at_unix_ms)
+        };
+        let github_measured = measured_at(&advertisement) != measured_at(&entry.advertisement);
         entry.advertisement.replace(advertisement);
+        if github_measured {
+            crate::learned_requirements::request_missing_repositories(entry);
+        }
         entry.last_progress_unix_ms = unix_time_ms();
         update(entry);
         let recovered = was_stale
@@ -390,6 +410,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
             isolation_changed,
             containment_changed,
             recovered,
+            public_repositories,
         })
     }
 
@@ -646,6 +667,7 @@ pub fn candidate_rejection_with_isolation(
             role: entry.machine_role,
             publish_kinds: &entry.publish_kinds,
             preparation_refusals: &entry.preparation_refusals,
+            learned_repositories: &entry.learned_repositories,
             colocated: entry.colocated,
             peer: entry.peer_protocol,
         },

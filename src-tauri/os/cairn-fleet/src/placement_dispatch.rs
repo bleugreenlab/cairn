@@ -1070,6 +1070,7 @@ pub fn placement_facts(entry: &ExecutorConnectionState) -> u64 {
     let mut refused: Vec<&String> = entry.preparation_refusals.keys().collect();
     refused.sort();
     refused.hash(&mut hasher);
+    entry.learned_repositories.hash(&mut hasher);
     entry
         .health
         .build_volume

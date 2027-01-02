@@ -12489,6 +12489,17 @@ pub struct LearnedResourceEstimate {
 /// older executor still resolves the name for each new connection, and the runner
 /// serves both alike.
 ///
+/// cairn/11659 does not move the number. [`GithubCredentialEvidence`] gains a
+/// defaulted `repositories` list and a defaulted `acceptsRequests`. An older
+/// executor sends neither, so the runner judges it by its one machine-wide state;
+/// an older runner ignores both. [`ExecutorMessage::GithubProbeRequest`] replaces
+/// the repositories an attached executor probes and has it probe at once. The
+/// runner sends it only to an executor whose evidence says `acceptsRequests`, so
+/// an older one never receives a message it cannot decode and keeps probing the
+/// repositories `Ready` named, on its own schedule.
+/// [`ProjectPlacementRequirements`] gains a defaulted `includesLearned`, which
+/// only the runner's placement reads.
+///
 /// A runner tells the colocated executor it launches which process to watch, in
 /// an environment variable, and that executor stops when the process dies. No
 /// message or field changes, and a remote executor never receives the variable.
@@ -13686,6 +13697,33 @@ pub struct GithubCredentialEvidence {
     pub measured_at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub probed_repositories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<GithubRepositoryEvidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepts_requests: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubRepositoryEvidence {
+    pub repository: String,
+    pub access: GithubRepositoryAccess,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum GithubRepositoryAccess {
+    Public {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    Readable,
+    Refused {
+        reason: String,
+    },
+    Unsettled {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -13714,6 +13752,31 @@ impl GithubCredentialEvidence {
             GithubCredentialState::Absent { reason } => Some(reason),
             _ => None,
         }
+    }
+
+    pub fn access(&self, repository: &str) -> Option<&GithubRepositoryAccess> {
+        self.repositories
+            .iter()
+            .find(|measured| measured.repository == repository)
+            .map(|measured| &measured.access)
+    }
+
+    pub fn public_repositories(&self) -> impl Iterator<Item = &str> {
+        self.repositories
+            .iter()
+            .filter(|measured| matches!(measured.access, GithubRepositoryAccess::Public { .. }))
+            .map(|measured| measured.repository.as_str())
+    }
+
+    pub fn is_settled(&self) -> bool {
+        matches!(self.state, GithubCredentialState::Available { .. })
+            && self.repositories.iter().all(|measured| {
+                matches!(
+                    measured.access,
+                    GithubRepositoryAccess::Public { note: None }
+                        | GithubRepositoryAccess::Readable
+                )
+            })
     }
 }
 
@@ -14545,6 +14608,8 @@ pub struct ProjectPlacementRequirements {
     pub setup_identity: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<ProjectCapability>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub includes_learned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -14587,6 +14652,7 @@ impl ProjectPlacementRequirements {
             && self.prerequisite_scripts.is_empty()
             && self.setup_identity.is_empty()
             && self.capabilities.is_empty()
+            && !self.includes_learned
     }
 }
 
@@ -25163,7 +25229,7 @@ impl PlacementRejectionReason {
             ),
             Self::WaitingForRoom { account } => format!("waiting for its room: {account}"),
             Self::GithubCredentialMissing { reason, .. } => format!(
-                "has no GitHub credential and this project fetches a private repository ({reason})"
+                "has no GitHub credential that can fetch what this project needs ({reason})"
             ),
             Self::PreparationToolchainMissing {
                 project_id,
@@ -27435,6 +27501,9 @@ pub enum ExecutorMessage {
         change: WarmRootChange,
     },
     WarmRootsRequest {},
+    GithubProbeRequest {
+        repositories: Vec<String>,
+    },
     ListenerUpdated {
         listener: ExecutorListenerAdvertisement,
     },

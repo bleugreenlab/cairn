@@ -2182,10 +2182,17 @@ pub(crate) fn render_executor_with_kills(
         github_credential_summary(capabilities, executor.captured_at_unix_ms)
     ));
     if let Some(evidence) = &capabilities.github_credential {
-        if !evidence.probed_repositories.is_empty() {
+        if evidence.repositories.is_empty() && !evidence.probed_repositories.is_empty() {
             out.push_str(&format!(
                 "  - Probed against: {}\n",
                 evidence.probed_repositories.join(", ")
+            ));
+        }
+        for measured in &evidence.repositories {
+            out.push_str(&format!(
+                "  - {}: {}\n",
+                measured.repository,
+                github_access_summary(&measured.access)
             ));
         }
     }
@@ -8311,6 +8318,25 @@ fn github_credential_summary(
     }
 }
 
+fn github_access_summary(
+    access: &cairn_common::executor_protocol::GithubRepositoryAccess,
+) -> String {
+    use cairn_common::executor_protocol::GithubRepositoryAccess;
+    match access {
+        GithubRepositoryAccess::Public { note: None } => "public".into(),
+        GithubRepositoryAccess::Public { note: Some(note) } => {
+            format!("public, but fetching it fails now ({})", one_line(note))
+        }
+        GithubRepositoryAccess::Readable => "private, readable".into(),
+        GithubRepositoryAccess::Refused { reason } => {
+            format!("not readable by this account ({})", one_line(reason))
+        }
+        GithubRepositoryAccess::Unsettled { reason } => {
+            format!("not settled ({})", one_line(reason))
+        }
+    }
+}
+
 const PUBLISH_CUSTODY_LINE: &str = "  - Custody: the release secret lives in this account's home (~/.config/cairn-publish/release.env). A publication leg runs in an ordinary cell whose fence restricts writes, not reads, so the account boundary measured here, not the fence, is what keeps the secret\n";
 
 fn publishes_line(
@@ -8421,7 +8447,7 @@ pub(crate) fn render_project_requirements(
     }
     lines.sort();
     format!(
-        "## Project requirements\n\nWhat each project's work needs of a machine beyond its toolchains. A machine that measured itself without one is not eligible for that project; one that has not measured is.\n\n{}\n\n",
+        "## Project requirements\n\nWhat each project's work needs of a machine beyond its toolchains. A machine that cannot read a repository named here is not eligible for that project; one that has not measured it is. A repository measured public is dropped from this list, and `forgetLearnedRequirement` drops one by hand.\n\n{}\n\n",
         lines.join("\n")
     )
 }
@@ -8441,8 +8467,7 @@ fn ineligibility_summary(refusals: &[PlacementRejectionReason]) -> Option<String
                     .to_string()
             }
             PlacementRejectionReason::GithubCredentialMissing { .. } => {
-                "it fetches a private GitHub repository and this machine has no credential"
-                    .to_string()
+                "it fetches a GitHub repository this machine has no credential for".to_string()
             }
             other => other.describe(),
         })
@@ -11012,6 +11037,8 @@ pub(crate) mod tests {
                     state,
                     measured_at_unix_ms: CAPTURED_AT - 12 * 60_000,
                     probed_repositories: vec![tm_cards.into()],
+                    repositories: Vec::new(),
+                    accepts_requests: false,
                 });
             executor
         };
@@ -11054,6 +11081,26 @@ pub(crate) mod tests {
         let page = render_executor(&sp1);
         assert!(
             page.contains(&format!("  - Probed against: {tm_cards}\n")),
+            "{page}"
+        );
+        let mut each = sp1;
+        each.health
+            .advertisement
+            .capabilities
+            .github_credential
+            .as_mut()
+            .unwrap()
+            .repositories = vec![cairn_common::executor_protocol::GithubRepositoryEvidence {
+            repository: tm_cards.into(),
+            access: cairn_common::executor_protocol::GithubRepositoryAccess::Refused {
+                reason: "no access".into(),
+            },
+        }];
+        let page = render_executor(&each);
+        assert!(
+            page.contains(&format!(
+                "  - {tm_cards}: not readable by this account (no access)\n"
+            )),
             "{page}"
         );
     }

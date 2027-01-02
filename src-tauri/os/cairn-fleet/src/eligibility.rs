@@ -469,17 +469,36 @@ pub fn github_credential_deficiency(
     capabilities: &ExecutorCapabilities,
     project_id: &str,
     requirements: &ProjectPlacementRequirements,
+    learned: &crate::learned_requirements::LearnedRepositories,
 ) -> Option<PlacementRejectionReason> {
-    if !requirements
+    use cairn_common::executor_protocol::GithubRepositoryAccess;
+    let evidence = capabilities.github_credential.as_ref()?;
+    let without_credential = || evidence.absent_reason().map(str::to_string);
+    let declared = requirements
         .capabilities
         .contains(&ProjectCapability::GithubCredential)
-    {
-        return None;
-    }
-    let reason = capabilities.github_credential.as_ref()?.absent_reason()?;
+        .then(without_credential)
+        .flatten();
+    let learned = learned
+        .get(project_id)
+        .filter(|_| requirements.includes_learned);
+    let reason = declared.or_else(|| {
+        learned?.iter().find_map(|repository| {
+            let Some(repository) = repository else {
+                return without_credential();
+            };
+            match evidence.access(repository) {
+                Some(GithubRepositoryAccess::Refused { reason }) => {
+                    Some(format!("{repository}: {reason}"))
+                }
+                Some(_) => None,
+                None => without_credential(),
+            }
+        })
+    })?;
     Some(PlacementRejectionReason::GithubCredentialMissing {
         project_id: project_id.to_string(),
-        reason: reason.to_string(),
+        reason,
     })
 }
 
@@ -871,6 +890,7 @@ pub struct CandidateFacts<'a> {
     pub role: MachineRole,
     pub publish_kinds: &'a [PublicationKind],
     pub preparation_refusals: &'a HashMap<String, PreparationRefusal>,
+    pub learned_repositories: &'a crate::learned_requirements::LearnedRepositories,
     pub colocated: bool,
     pub peer: PeerProtocol,
 }
@@ -1017,6 +1037,7 @@ pub fn structural_candidate_rejection(
         facts.capabilities,
         scope.project_id,
         scope.project_requirements,
+        facts.learned_repositories,
     ) {
         Some(reason)
     } else if let Some(refusal) = applicable_refusal(

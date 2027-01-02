@@ -378,6 +378,7 @@ mod placement_forecast_tests {
         prerequisite_scripts: Vec::new(),
         setup_identity: String::new(),
         capabilities: Vec::new(),
+        includes_learned: false,
     };
 
     fn forecast_repository() -> RepositoryLocator {

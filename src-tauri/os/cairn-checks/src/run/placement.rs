@@ -58,11 +58,7 @@ pub async fn plan_infra_scopes(
         absolute_path: inputs.repository.to_string(),
     };
     let project_requirements = if let Some(policy) = inputs.workspace_policy {
-        host.project_requirements_under(
-            inputs.project_id,
-            policy,
-            std::path::Path::new(inputs.repository),
-        )
+        host.project_requirements_under(policy, std::path::Path::new(inputs.repository))
     } else {
         match host.project_requirements(inputs.project_id, std::path::Path::new(inputs.repository))
         {
@@ -151,7 +147,7 @@ pub fn review_placement_occupancy(
         absolute_path: repository.to_string(),
     };
     let project_requirements = if let Some(policy) = workspace_policy {
-        host.project_requirements_under(project_id, policy, Path::new(repository))
+        host.project_requirements_under(policy, Path::new(repository))
     } else {
         host.project_requirements(project_id, Path::new(repository))?
     };
@@ -398,11 +394,7 @@ impl CheckPatience {
                 populate: sealed.populate.clone(),
                 requires: sealed.requires.clone(),
             };
-            host.project_requirements_under(
-                &batch.project_id,
-                &policy,
-                Path::new(&batch.repository),
-            )
+            host.project_requirements_under(&policy, Path::new(&batch.repository))
         } else {
             match host.project_requirements(&batch.project_id, Path::new(&batch.repository)) {
                 Ok(requirements) => requirements,

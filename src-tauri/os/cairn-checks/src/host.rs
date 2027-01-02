@@ -153,7 +153,6 @@ pub trait ChecksHost: Send + Sync {
     ) -> Result<ProjectPlacementRequirements, String>;
     fn project_requirements_under(
         &self,
-        project_id: &str,
         policy: &ExecutionProjectPolicy,
         project_path: &Path,
     ) -> ProjectPlacementRequirements;

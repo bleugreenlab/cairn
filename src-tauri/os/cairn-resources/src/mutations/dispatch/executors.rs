@@ -3,6 +3,7 @@ use cairn_common::contract::ChangeItem;
 use cairn_core::internal::callback::types::{ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::resource_support::values::ResourceMutationResult;
+use cairn_fleet::handle::AssignmentsFleetInternal as _;
 #[cfg(test)]
 use cairn_fleet::handle::ListenerFleetExt as _;
 use cairn_fleet::management;
@@ -26,6 +27,8 @@ struct ConfigureRequest {
     #[serde(alias = "machine_services")]
     machine_services: Option<management::MachineServiceChanges>,
     repaired: Option<bool>,
+    #[serde(alias = "reprobe_github")]
+    reprobe_github: Option<bool>,
     #[serde(alias = "expected_generation")]
     expected_generation: Option<u64>,
     #[serde(alias = "build_root", default, deserialize_with = "present_or_null")]
@@ -47,6 +50,7 @@ impl ConfigureRequest {
             || self.refs.is_some()
             || self.role.is_some()
             || self.repaired.is_some()
+            || self.reprobe_github.is_some()
             || self.build_root.is_some()
             || self.memory_diagnostic.is_some()
             || self.weight_roots.is_some()
@@ -62,6 +66,7 @@ impl ConfigureRequest {
             || self.role.is_some()
             || self.machine_services.is_some()
             || self.repaired.is_some()
+            || self.reprobe_github.is_some()
             || self.build_root.is_some()
             || self.weight_roots.is_some()
             || self.object_mirror.is_some()
@@ -89,6 +94,80 @@ where
 {
     <Option<management::MemoryDiagnosticSelection> as serde::Deserialize>::deserialize(deserializer)
         .map(Some)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ForgetLearnedRequirement {
+    project: String,
+    repository: Option<String>,
+}
+
+async fn forget_learned_requirement(
+    orch: &Orchestrator,
+    request: &ForgetLearnedRequirement,
+    dry_run: bool,
+) -> Result<String, String> {
+    use cairn_common::git_credential::normalise_repository;
+    let project_id = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT id FROM projects WHERE id = ?1 OR LOWER(key) = LOWER(?1)",
+            (request.project.clone(),),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
+        )
+        .await
+        .map_err(|error| format!("look up project {}: {error}", request.project))?
+        .unwrap_or_else(|| request.project.clone());
+    let repository = request
+        .repository
+        .as_deref()
+        .map(|url| {
+            normalise_repository(url).ok_or_else(|| format!("{url} is not a repository URL"))
+        })
+        .transpose()?;
+    let rows = if dry_run {
+        orch.fleet
+            .learned_project_requirements()
+            .into_iter()
+            .filter(|row| {
+                row.project_id == project_id
+                    && (repository.is_none() || row.evidence_repository == repository)
+            })
+            .collect()
+    } else {
+        let rows = orch
+            .fleet
+            .forget_learned_requirement(&project_id, repository.as_deref())
+            .await?;
+        orch.fleet.machine_facts_posted_all();
+        rows
+    };
+    if rows.is_empty() {
+        return Err(format!(
+            "project {} has no such learned requirement; cairn://executors lists them under Project requirements",
+            request.project
+        ));
+    }
+    let named: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{} for {}",
+                row.capability,
+                row.evidence_repository
+                    .as_deref()
+                    .unwrap_or("an unnamed repository")
+            )
+        })
+        .collect();
+    Ok(format!(
+        "{} that project {} requires {}. Work already waiting is placed without it. A dependency that really is private is learned again when a fetch of it next fails",
+        if dry_run { "Would forget" } else { "Forgot" },
+        request.project,
+        named.join(", ")
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -459,6 +538,35 @@ pub(super) async fn dispatch(
             }
         }
         (CairnResource::Executors, ChangeMode::Patch) => {
+            if let Some(forget) = item
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("forgetLearnedRequirement"))
+            {
+                if item
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.as_object())
+                    .is_none_or(|payload| payload.len() != 1)
+                {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        "forgetLearnedRequirement must be supplied alone",
+                    ));
+                }
+                let request = serde_json::from_value(forget.clone()).map_err(|error| {
+                    build_failure(
+                        index,
+                        item,
+                        format!("invalid forgetLearnedRequirement: {error}; it takes {{project, repository?}}"),
+                    )
+                })?;
+                return forget_learned_requirement(orch, &request, dry_run)
+                    .await
+                    .map(Some)
+                    .map_err(|error| build_failure(index, item, error));
+            }
             if let Some(groups) = item
                 .payload
                 .as_ref()
@@ -588,7 +696,7 @@ pub(super) async fn dispatch(
                         index,
                         item,
                         format!(
-                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice or nodeProfile alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, buildRoot, weightRoots ([absolute paths]), memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
+                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice or nodeProfile alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, reprobeGithub, buildRoot, weightRoots ([absolute paths]), memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
                             cairn_common::executor_protocol::MachineRole::ALL
                                 .map(cairn_common::executor_protocol::MachineRole::as_str)
                                 .join(", ")
@@ -641,13 +749,14 @@ pub(super) async fn dispatch(
                 && request.role.is_none()
                 && request.machine_services.is_none()
                 && request.repaired.is_none()
+                && request.reprobe_github != Some(true)
                 && request.build_root.is_none()
                 && request.weight_roots.is_none()
             {
                 return Err(build_failure(
                     index,
                     item,
-                    "a patch changes newName, runtimePolicy, draining, role, machineServices, repaired, buildRoot, or weightRoots; none was supplied",
+                    "a patch changes newName, runtimePolicy, draining, role, machineServices, repaired, reprobeGithub, buildRoot, or weightRoots; none was supplied",
                 ));
             }
             let executor_id = management::resolve_executor_reference(orch, name)
@@ -701,6 +810,9 @@ pub(super) async fn dispatch(
                     planned.push(format!(
                         "declare {name} repaired, re-arming every check suppressed on its environment or a fleet scope that includes it and forgetting the out-of-memory kills held against it"
                     ));
+                }
+                if request.reprobe_github == Some(true) {
+                    planned.push(format!("have {name} measure its GitHub access again"));
                 }
                 if let Some(build_root) = &request.build_root {
                     planned.push(match build_root {
@@ -796,6 +908,21 @@ pub(super) async fn dispatch(
                     applied.push(format!(
                         "declared repaired (repair {epoch}) — every check infrastructure-suppressed on this machine's environment or a fleet scope that includes it runs again, it is eligible again for projects it had failed to prepare, and the out-of-memory kills it held against {suites} suite(s) and their commands are forgotten; a MISSING build-prerequisite verdict still stands until the machine re-attaches"
                     ));
+                }
+                if request.reprobe_github == Some(true) {
+                    orch.fleet
+                        .request_github_probe(&executor_id)
+                        .map_err(|error| {
+                            build_failure(
+                                index,
+                                item,
+                                format!("{name} was not asked to probe GitHub: {error}"),
+                            )
+                        })?;
+                    applied.push(
+                        "asked to measure its GitHub access again; its page shows the result when it arrives"
+                            .to_string(),
+                    );
                 }
                 let mut warnings = Vec::new();
                 if let Some(new_name) = &request.new_name {
@@ -2142,6 +2269,65 @@ mod enrollment_door_tests {
             assert!(answer.get("failures").is_none(), "{answer}");
         }
         assert_eq!((door.connected().await, door.cards().await), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_learned_requirement_is_forgotten_by_project_and_repository() {
+        let door = Door::new().await;
+        let callback = door.callback();
+        let repository = "https://github.com/bleugreen/turso";
+        door.orch
+            .fleet
+            .learned_requirements
+            .attach(door.orch.db.local.clone())
+            .await
+            .unwrap();
+        door.orch
+            .fleet
+            .learn_project_requirement(
+                PROJECT,
+                cairn_common::executor_protocol::ProjectCapability::GithubCredential,
+                Some(repository.into()),
+                "colocated",
+                "observation",
+            )
+            .await;
+        let patch = |payload: serde_json::Value, dry_run: bool| {
+            let mut change = item(payload);
+            change.mode = ChangeMode::Patch;
+            let (orch, callback) = (&door.orch, &callback);
+            async move {
+                dispatch(
+                    orch,
+                    callback,
+                    0,
+                    &change,
+                    dry_run,
+                    &CairnResource::Executors,
+                )
+                .await
+            }
+        };
+        let named = json!({"forgetLearnedRequirement": {"project": PROJECT, "repository": format!("{repository}.git")}});
+        let held = || door.orch.fleet.learned_project_requirements().len();
+        patch(named.clone(), true).await.unwrap();
+        assert_eq!(held(), 1, "a preview changes nothing");
+        patch(
+            json!({"forgetLearnedRequirement": {"project": PROJECT}, "confirm": true}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        patch(
+            json!({"forgetLearnedRequirement": {"project": PROJECT, "repository": "https://github.com/bleugreen/other"}}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(held(), 1);
+        let said = patch(named, false).await.unwrap().unwrap();
+        assert!(said.contains(repository), "{said}");
+        assert_eq!(held(), 0);
     }
 
     #[tokio::test]

@@ -49,6 +49,9 @@ fn every_message_variant() -> Vec<ExecutorMessage> {
             result: LinuxInferenceWitnessReply::Incomplete,
         },
         ExecutorMessage::WarmRootsRequest {},
+        ExecutorMessage::GithubProbeRequest {
+            repositories: vec!["https://github.com/bleugreen/tm-cards".into()],
+        },
         ExecutorMessage::Ready {
             protocol_version: EXECUTOR_PROTOCOL_VERSION,
             identity: advertisement.identity.clone(),
@@ -871,7 +874,7 @@ fn every_message_variant() -> Vec<ExecutorMessage> {
     ]
 }
 
-const MESSAGE_VARIANTS: usize = 83;
+const MESSAGE_VARIANTS: usize = 84;
 fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
     use ExecutorMessage::*;
     match message {
@@ -958,6 +961,7 @@ fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         InferenceWitnessResponse { .. } => 80,
         CancelPreStart { .. } => 81,
         PreStartCancelled { .. } => 82,
+        GithubProbeRequest { .. } => 83,
     }
 }
 
